@@ -266,10 +266,16 @@ def score_jepa_queries(
         zu = z_enc_t[torch.from_numpy(u_idx[start:end]).to(device)]
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
-        zp = jepa.predict_latent(zv, zu, rt, at)
-        dz = zp - zv
-        dh = jepa.probe_delta(dz).squeeze(-1).abs()
-        scores[start:end] = (dz.norm(dim=-1) + dh).cpu().numpy()
+        feat_c = torch.cat([zv, zu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
+        o_probs = F.softmax(jepa.probe_outcome(feat_c), dim=-1)
+        exp_score = torch.zeros(end - start, device=device, dtype=zv.dtype)
+        for k_idx in range(3):
+            ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
+            zp_k = jepa.predict_latent(zv, zu, rt, at, ok)
+            dz_k = zp_k - zv
+            dh_k = jepa.probe_delta(dz_k).squeeze(-1).abs()
+            exp_score += o_probs[:, k_idx] * (dz_k.norm(dim=-1) + dh_k)
+        scores[start:end] = exp_score.cpu().numpy()
     return scores
 
 
