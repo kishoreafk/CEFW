@@ -104,6 +104,65 @@ from cefw_act.scripts.run_v4_gates import (
     strata_names_for,
 )
 
+# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
+# Self-count columns masked identically for ALL world-model/policy encoders on AD:
+#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
+#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
+AD_LEAK_COLS = [9, 43, 94, 128]
+
+
+class MaskedEgoCacheProxy:
+    """Masks self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
+
+    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on AD.
+    Frozen scorer calls extract_local_2hop_tensors -> forwarded unmasked to _base.
+    """
+
+    def __init__(self, base_cache, zero_cols):
+        self._base = base_cache
+        self._zero_cols = list(zero_cols)
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def _mask(self, arr: np.ndarray) -> np.ndarray:
+        out = arr.copy()
+        out[..., self._zero_cols] = 0.0
+        return out
+
+    def get_ego_summaries(self, node_ids):
+        return self._mask(self._base.get_ego_summaries(node_ids))
+
+    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
+        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
+
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
+
+    def clone(self):
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
+
+    def add_edges(self, new_edges):
+        return self._base.add_edges(new_edges)
+
+
+def _mask_replay_dict(d: dict, zero_cols) -> dict:
+    out = {}
+    for k, v in d.items():
+        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
+            a = v.copy()
+            a[:, zero_cols] = 0.0
+            out[k] = a
+        else:
+            out[k] = v
+    return out
+
 
 def run_locked_episode(
     policy_name: str,
