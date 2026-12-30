@@ -22,6 +22,7 @@ from cefw_act.models.edit_world_model import (
     compute_effective_rank,
     compute_retrieval_recall_at_k,
     outcome_val_to_idx,
+    prepare_val_tensors,
 )
 
 
@@ -165,8 +166,9 @@ def train_ema_jepa_baseline(
         (l1 + l2).backward()
         probe_opt.step()
 
+    val_tensors = prepare_val_tensors(val_data, device)
     model.eval()
-    metrics = evaluate_ema_jepa(model, val_data, device)
+    metrics = evaluate_ema_jepa(model, val_data, device, val_tensors=val_tensors)
     return model, metrics
 
 
@@ -175,12 +177,14 @@ def evaluate_ema_jepa(
     model: EMAGraphJEPA,
     val_data: Dict[str, np.ndarray],
     device: torch.device,
+    val_tensors: Optional[Dict[str, torch.Tensor]] = None,
 ) -> dict:
     model.eval()
-    vxv = torch.from_numpy(val_data["cls_xv"]).to(device)
-    vxu = torch.from_numpy(val_data["cls_xu"]).to(device)
-    vrel = torch.from_numpy(val_data["cls_rel"]).to(device)
-    vanc = torch.from_numpy(val_data["cls_anc"]).to(device)
+    vt = val_tensors if val_tensors is not None else prepare_val_tensors(val_data, device)
+    vxv = vt["cls_xv"]
+    vxu = vt["cls_xu"]
+    vrel = vt["cls_rel"]
+    vanc = vt["cls_anc"]
     y_cls = val_data["cls_outcome"]
 
     zv = model.encode(vxv)
@@ -189,12 +193,12 @@ def evaluate_ema_jepa(
     o_pred = model.probe_outcome(feat_c).argmax(dim=-1).cpu().numpy() - 1
     acc = float((o_pred == y_cls).mean())
 
-    txv = torch.from_numpy(val_data["tr_xv"]).to(device)
-    txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)
-    txu = torch.from_numpy(val_data["tr_xu"]).to(device)
-    trel = torch.from_numpy(val_data["tr_rel"]).to(device)
-    tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
-    toid = torch.from_numpy(outcome_val_to_idx(val_data["tr_outcome"])).to(device)
+    txv = vt["tr_xv"]
+    txv_full = vt["tr_xv_full"]
+    txu = vt["tr_xu"]
+    trel = vt["tr_rel"]
+    tanc = vt["tr_anc"]
+    toid = vt["tr_oidx"]
     tdelta_true = val_data["tr_delta_eta"]
 
     ztv = model.encode(txv)
