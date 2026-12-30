@@ -71,6 +71,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 
 
 def jaccard_topk(a: np.ndarray, b: np.ndarray, k: int = 50) -> float:
@@ -462,14 +463,17 @@ def main() -> int:
         )
         print(f"  Scorer G_0 val: {scorer_metrics} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}")
 
-        # Build offline masked-edge replay dataset from G_0 ONLY (train + cal genes)
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        # Build offline masked-edge replay dataset from G_0 ONLY (train genes strictly)
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_cache_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.disease_offset),
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4500,
             neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+            forbidden_genes=forbidden_genes,
         )
 
         # 1) CEFW-Act World Model
