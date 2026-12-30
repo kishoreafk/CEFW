@@ -36,6 +36,7 @@ from cefw_act.data.primekg_strip import (
     match_disease_nodes,
     strip_disease_and_2hop_drugs,
 )
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
