@@ -34,7 +34,7 @@ def build_masked_edge_replay_data(
     target_rel_types: Optional[Sequence[int]] = None,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
-    use_amp: bool = True,
+    degree_matched_neg: bool = True,
     forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Build exact masked-edge replay train/val splits strictly from observed G_0.
@@ -78,16 +78,23 @@ def build_masked_edge_replay_data(
 
     # Exact delta_eta when removing observed edge e from G_0:
     # delta_eta_true = eta(v; G_0) - eta(v; G_0 \ {e})
-    skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
-    neg_deltas = exact_counterfactual_logit_shifts(
-        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512, use_amp=use_amp
-    )
-    delta_true = (-neg_deltas).astype(np.float32)  # eta(with e) - eta(without e)
+    if n_pos > 0:
+        skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
+        neg_deltas = exact_counterfactual_logit_shifts(
+            scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512
+        )
+        delta_true = (-neg_deltas).astype(np.float32)  # eta(with e) - eta(without e)
 
-    # Build ego summaries for factual masked edges (batched & cached on G_0)
-    x_v_masked = ego_cache.get_masked_summaries(dsts, srcs, rels, ancs)
-    x_v_full = ego_cache.get_ego_summaries(dsts.tolist())
-    x_u = ego_cache.get_ego_summaries(srcs.tolist())
+        # Build ego summaries for factual masked edges (batched & cached on G_0)
+        x_v_masked = ego_cache.get_masked_summaries(dsts, srcs, rels, ancs)
+        x_v_full = ego_cache.get_ego_summaries(dsts.tolist())
+        x_u = ego_cache.get_ego_summaries(srcs.tolist())
+    else:
+        neg_deltas = np.zeros(0, dtype=np.float32)
+        delta_true = np.zeros(0, dtype=np.float32)
+        x_v_masked = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
+        x_v_full = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
+        x_u = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
     o_pos = np.where(signs >= 0, 1, -1).astype(np.int64)
 
     # Counterfactual sign-flipped edges evaluated on frozen scorer (for balanced +/-1 transition learning)
@@ -131,11 +138,34 @@ def build_masked_edge_replay_data(
         zip(obs_edges.src.tolist(), obs_edges.dst.tolist(), obs_edges.rel_type.tolist(), obs_edges.ancestry.tolist())
     )
     t_lo, t_hi = tissue_range
-    neg_srcs, neg_dsts, neg_rels_list, neg_ancs = [], [], [], []
-    for r_id in rel_types:
-        pos_mask_r = (rels == r_id)
-        n_pos_r = int(pos_mask_r.sum())
-        if n_pos_r == 0:
+    t_choices = np.arange(t_lo, t_hi, dtype=np.int64)
+    t_probs = None
+    if tissue_matched_neg and len(t_choices) > 0 and n_pos > 0:
+        t_counts = np.array([int(np.sum(srcs == t)) for t in t_choices], dtype=np.float64)
+        if t_counts.sum() > 0:
+            t_probs = t_counts / t_counts.sum()
+    allowed_dst_arr = np.asarray(allowed_dst_genes, dtype=np.int64)
+    g_probs = None
+    if degree_matched_neg and len(allowed_dst_arr) > 0 and n_pos > 0:
+        dst_counts = np.zeros(len(allowed_dst_arr), dtype=np.float64)
+        gene_to_pos = {int(g): idx for idx, g in enumerate(allowed_dst_arr)}
+        for d in dsts:
+            idx = gene_to_pos.get(int(d))
+            if idx is not None:
+                dst_counts[idx] += 1.0
+        if dst_counts.sum() > 0:
+            eps = max(1e-3, 0.05 * float(dst_counts.sum()) / float(len(allowed_dst_arr)))
+            g_weights = dst_counts + eps
+            g_probs = g_weights / g_weights.sum()
+
+    neg_srcs, neg_dsts, neg_ancs = [], [], []
+    attempts = 0
+    while len(neg_srcs) < n_neg and attempts < n_neg * 20 and len(allowed_dst_arr) > 0 and len(t_choices) > 0:
+        attempts += 1
+        t_id = int(rng.choice(t_choices, p=t_probs)) if t_probs is not None else int(rng.integers(t_lo, t_hi))
+        g_id = int(rng.choice(allowed_dst_arr, p=g_probs)) if g_probs is not None else int(rng.choice(allowed_dst_arr))
+        a_id = int(node_ancestry[t_id])
+        if (t_id, g_id, target_rel_type, a_id) in obs_key_set:
             continue
         n_neg_r = int(round(n_pos_r * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
         if n_neg_r <= 0:
