@@ -462,7 +462,8 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
@@ -471,7 +472,7 @@ def main() -> int:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c, ov_c)
         ego_raw_0 = make_ego_cache(oracle, cfg)
         ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
 
