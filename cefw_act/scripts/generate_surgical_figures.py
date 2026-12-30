@@ -10,7 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-REPORTS = Path("/home/antigravity/cefw_act/reports")
+REPORTS = Path(__file__).resolve().parents[1] / "reports"
 
 
 def main() -> int:

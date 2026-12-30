@@ -195,11 +195,12 @@ def summarize_disease(data: dict) -> dict:
 
 
 def main() -> int:
+    default_reports_dir = Path(__file__).resolve().parents[1] / "reports"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ad-json", default="/home/antigravity/cefw_act/reports/surg_ad_15seed.json")
-    ap.add_argument("--t2d-json", default="/home/antigravity/cefw_act/reports/surg_t2d_15seed.json")
-    ap.add_argument("--out-audit", default="/home/antigravity/cefw_act/reports/g2_ad_surgical_audit.json")
-    ap.add_argument("--out-verdict", default="/home/antigravity/cefw_act/reports/g2_surgical_verdict.json")
+    ap.add_argument("--ad-json", default=str(default_reports_dir / "surg_ad_15seed.json"))
+    ap.add_argument("--t2d-json", default=str(default_reports_dir / "surg_t2d_15seed.json"))
+    ap.add_argument("--out-audit", default=str(default_reports_dir / "g2_ad_surgical_audit.json"))
+    ap.add_argument("--out-verdict", default=str(default_reports_dir / "g2_surgical_verdict.json"))
     args = ap.parse_args()
 
     out = {}

@@ -18,6 +18,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from cefw_act.data.split_verifier import verify_disjoint_splits
+
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
     x_c = np.clip(x, -30.0, 30.0)
@@ -369,8 +371,34 @@ class ConformalShortlistTracker:
         round_idx: int,
         group_names: Optional[Dict[int, str]] = None,
         cand_shift_weights: Optional[np.ndarray] = None,
+        *,
+        cal_genes: Optional[np.ndarray] = None,
+        cand_genes: Optional[np.ndarray] = None,
     ) -> ConformalSnapshot:
         """Compute round-t non-exchangeable conformal shortlist and compare calibrators."""
+        if len(cal_logits) == 0 or len(cand_logits) == 0:
+            raise AssertionError(
+                f"[ConformalShortlistTracker.calibrate_and_evaluate] cal and cand splits must be non-empty "
+                f"(cal={len(cal_logits)}, cand={len(cand_logits)})"
+            )
+        if not (len(cal_logits) == len(cal_labels) == len(cal_groups)):
+            raise AssertionError(
+                "[ConformalShortlistTracker.calibrate_and_evaluate] mismatched calibration array lengths"
+            )
+        if not (len(cand_logits) == len(cand_labels) == len(cand_groups)):
+            raise AssertionError(
+                "[ConformalShortlistTracker.calibrate_and_evaluate] mismatched candidate array lengths"
+            )
+        if cal_genes is not None or cand_genes is not None:
+            if cal_genes is None or cand_genes is None:
+                raise AssertionError(
+                    "[ConformalShortlistTracker.calibrate_and_evaluate] both cal_genes and cand_genes must be provided"
+                )
+            verify_disjoint_splits(
+                {"cal_genes": cal_genes, "cand_genes": cand_genes},
+                require_non_empty=True,
+                context="ConformalShortlistTracker.calibrate_and_evaluate",
+            )
         if self._cal_round_weights is None or len(self._cal_round_weights) != len(cal_labels):
             self.reset(len(cal_labels))
         if group_names is None:
@@ -521,39 +549,18 @@ def compute_density_ratio_weights(
             mc = (cal_g == g) & (cal_bin == b)
             if not np.any(mc):
                 continue
-            mt = (cand_g == g) & (cand_bin == b)
-            p_cand = (float(mt.sum()) + 0.5) / (n_cand + 0.5 * n_cells)
-            p_cal = (float(mc.sum()) + 0.5) / (n_cal + 0.5 * n_cells)
-            w[mc] = p_cand / p_cal
+            p_cand = (mt.sum() + 0.5) / (n_cand + 0.5 * len(groups) * (len(edges) + 1))
+            p_cal = (mc.sum() + 0.5) / (n_cal + 0.5 * len(groups) * (len(edges) + 1))
+            w[mc] = np.clip(p_cand / p_cal, 0.25, 4.0)
+    return w
 
-    # Incorporate conditional observed-degree shift p_cand(deg_bin | g) / p_cal(deg_bin | g)
-    if cal_degrees is not None and cand_degrees is not None:
-        cal_d = np.log1p(np.maximum(np.asarray(cal_degrees, dtype=np.float64), 0.0))
-        cand_d = np.log1p(np.maximum(np.asarray(cand_degrees, dtype=np.float64), 0.0))
-        pooled_d = np.concatenate([cal_d, cand_d])
-        d_edges = np.unique(np.quantile(pooled_d, [0.25, 0.5, 0.75]))
-        if len(d_edges) > 0 and float(pooled_d.max() - pooled_d.min()) > 1e-12:
-            cal_dbin = np.digitize(cal_d, d_edges)
-            cand_dbin = np.digitize(cand_d, d_edges)
-            n_d_bins = len(d_edges) + 1
-            for g in groups:
-                mg_cal = cal_g == g
-                mg_cand = cand_g == g
-                ng_cal = float(mg_cal.sum())
-                ng_cand = float(mg_cand.sum())
-                if ng_cal <= 0 or ng_cand <= 0:
-                    continue
-                for db in range(n_d_bins):
-                    mc = mg_cal & (cal_dbin == db)
-                    if not np.any(mc):
-                        continue
-                    mt = mg_cand & (cand_dbin == db)
-                    p_d_cand = (float(mt.sum()) + 0.5) / (ng_cand + 0.5 * n_d_bins)
-                    p_d_cal = (float(mc.sum()) + 0.5) / (ng_cal + 0.5 * n_d_bins)
-                    w[mc] *= p_d_cand / p_d_cal
 
-    lo, hi = float(clip_bounds[0]), float(clip_bounds[1])
-    return np.clip(w, lo, hi)
+def fit_degree_threshold(obs_degree: np.ndarray) -> float:
+    """Fit a single frozen degree threshold (median) on non-candidate genes."""
+    deg = np.asarray(obs_degree, dtype=np.float64)
+    if deg.size == 0:
+        return 0.0
+    return float(np.median(deg))
 
 
 def compute_degree_cutoff(obs_degree: np.ndarray) -> float:
@@ -564,16 +571,17 @@ def compute_degree_cutoff(obs_degree: np.ndarray) -> float:
 def make_group_ids(
     node_ancestry: np.ndarray,
     obs_degree: np.ndarray,
-    deg_threshold: Optional[float] = None,
+    is_conflict_obs: np.ndarray,
+    deg_threshold: float,
 ) -> Tuple[np.ndarray, Dict[int, str]]:
-    """Create interpretable multivalid strata from observable metadata only (zero leakage!)."""
+    """Create interpretable multivalid strata from observable metadata using a frozen degree threshold."""
     if deg_threshold is None:
         deg_med = compute_degree_cutoff(obs_degree)
     else:
         deg_med = float(deg_threshold)
     low_deg = (obs_degree <= deg_med).astype(np.int64)
     # 4 groups: (ancestry in {EUR=0, SAS=1}) x (degree in {high=0, low=1})
-    groups = node_ancestry.astype(np.int64) * 2 + low_deg
+    groups = np.asarray(node_ancestry, dtype=np.int64) * 2 + low_deg
     names = {
         0: "EUR_high_deg",
         1: "EUR_low_deg",
