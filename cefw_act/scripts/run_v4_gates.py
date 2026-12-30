@@ -177,7 +177,7 @@ def run_tabular_probe(oracle, tr_fit, tr_val) -> dict:
     }
 
 
-def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
+def make_ego_cache(oracle, cfg: dict, device: Optional[torch.device] = None) -> EgoSubgraphCache:
     return EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,
@@ -188,6 +188,7 @@ def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
         causal_rel_types=CAUSAL_REL_TYPES,
+        device=device,
     )
 
 

@@ -127,6 +127,18 @@ class MaskedEgoCacheProxy:
     def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
         return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
 
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
+
+    def clone(self):
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
+
     def add_edges(self, new_edges):
         return self._base.add_edges(new_edges)
 
@@ -185,11 +197,7 @@ def fit_loto_outcome_temp_matched(
     ancs = obs.ancestry[cand_idx]
     o_pos = np.where(obs.sign[cand_idx] >= 0, 1, -1).astype(np.int64)
 
-    xv_pos = np.stack(
-        [ego_wm.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
+    xv_pos = ego_wm.get_masked_summaries(dsts, srcs, rels, ancs)
     xu_pos = ego_wm.get_ego_summaries(srcs.tolist())
 
     obs_key_set = set(zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist()))
@@ -324,10 +332,11 @@ def run_locked_episode(
     diversity_rho: float = 0.5,
     primary_gamma: float = 0.80,
     save_trace: bool = False,
+    ego_raw_0=None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
-    ego_raw = make_ego_cache(oracle, cfg)
+    ego_raw = ego_raw_0.clone() if ego_raw_0 is not None else make_ego_cache(oracle, cfg, device=device)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 
     go_model = VariationalEIGProxy(ego_dim=ego_raw.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
@@ -629,7 +638,7 @@ def main() -> int:
             torch.cuda.manual_seed_all(seed)
 
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
-        ego_raw_0 = make_ego_cache(oracle, cfg)
+        ego_raw_0 = make_ego_cache(oracle, cfg, device=device)
         ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
 
         scorer = ChannelDecoupledSignedHGT(
@@ -700,6 +709,7 @@ def main() -> int:
                 device=device, seed=seed, zero_cols=zero_cols,
                 diversity_rho=args.diversity_rho, primary_gamma=args.primary_gamma,
                 save_trace=(pol in trace_pols),
+                ego_raw_0=ego_raw_0,
             )
             pol_res[pol] = ep
             if tr is not None:

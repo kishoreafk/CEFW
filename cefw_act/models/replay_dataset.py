@@ -66,16 +66,12 @@ def build_masked_edge_replay_data(
     # delta_eta_true = eta(v; G_0) - eta(v; G_0 \ {e})
     skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
     neg_deltas = exact_counterfactual_logit_shifts(
-        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=128
+        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512
     )
     delta_true = (-neg_deltas).astype(np.float32)  # eta(with e) - eta(without e)
 
-    # Build ego summaries for factual masked edges
-    x_v_masked = np.stack(
-        [ego_cache.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
+    # Build ego summaries for factual masked edges (batched & cached on G_0)
+    x_v_masked = ego_cache.get_masked_summaries(dsts, srcs, rels, ancs)
     x_v_full = ego_cache.get_ego_summaries(dsts.tolist())
     x_u = ego_cache.get_ego_summaries(srcs.tolist())
     o_pos = np.where(signs >= 0, 1, -1).astype(np.int64)
@@ -96,17 +92,14 @@ def build_masked_edge_replay_data(
         # eta(G_0 \ {e} + e_flip) - eta(G_0 \ {e}) = [eta(G_0 \ {e} + e_flip) - eta(G_0)] - [eta(G_0 \ {e}) - eta(G_0)]
         d_swap = exact_counterfactual_logit_shifts(
             scorer, ego_cache, f_dsts.tolist(),
-            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=128
+            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512
         )
         d_flip_true = (d_swap - neg_deltas[flip_sub]).astype(np.float32)
 
         f_xv_masked = x_v_masked[flip_sub]
         f_xu = x_u[flip_sub]
-        f_xv_full = np.stack(
-            [ego_cache._compute_node_summary(
-                int(d), extra_edge=ex, skip_edge=sk
-            ) for d, ex, sk in zip(f_dsts, f_extra, f_skip)],
-            axis=0,
+        f_xv_full = ego_cache.compute_node_summaries_batch(
+            f_dsts, extra_edges=f_extra, skip_edges=f_skip
         )
         f_o = np.where(f_signs >= 0, 1, -1).astype(np.int64)
     else:
