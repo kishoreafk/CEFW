@@ -37,6 +37,7 @@ from cefw_act.models.edit_world_model import (
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.acquisition.witness_policy import score_cefw_act_queries
+from cefw_act.reproducibility import split_train_val_genes
 
 
 def get_mem_stats() -> dict:
@@ -116,10 +117,10 @@ def main() -> int:
         num_heads=cfg["base_scorer"]["num_heads"],
         dropout=cfg["base_scorer"]["dropout"],
     )
-    n_fit = int(len(oracle.train_genes) * 0.8)
+    tr_fit, tr_val = split_train_val_genes(oracle.train_genes, seed)
     scorer, scorer_metrics = train_base_scorer(
         scorer, oracle.node_features, oracle.node_type, oracle.obs_edges,
-        oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.true_label, cfg["base_scorer"], device,
+        tr_fit, tr_val, oracle.true_label, cfg["base_scorer"], device,
     )
     print(f"[Stage 1] Frozen Signed-HGT metrics: {scorer_metrics}")
 
