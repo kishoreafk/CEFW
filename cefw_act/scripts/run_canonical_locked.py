@@ -78,12 +78,16 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
     train_loto_outcome_folds,
 )
-from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_g2_g3_surgical import (
+from cefw_act.models.calibration import (
     _sigmoid_np,
     _softmax_np,
-    audit_u0_per_study,
     compute_3class_cal_metrics,
+    fit_loto_outcome_temp_matched,
+)
+from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
+from cefw_act.scripts.run_g2_g3_surgical import (
+    audit_u0_per_study,
     fit_scorer_temperature,
 )
 from cefw_act.scripts.run_v4_gates import (
@@ -601,7 +605,8 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
@@ -610,7 +615,7 @@ def main() -> int:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(seed)
 
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c, ov_c)
         ego_raw_0 = make_ego_cache(oracle, cfg)
         ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
 
@@ -634,13 +639,16 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
         tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_raw_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
             max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+            forbidden_genes=forbidden_genes,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
@@ -650,6 +658,7 @@ def main() -> int:
         t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
             oracle, ego_wm_0, allowed, cfg["world_model"], device,
             seed=seed, loto_epochs=args.loto_epochs, tissue_matched_neg=True,
+            forbidden_genes=forbidden_genes,
         )
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
