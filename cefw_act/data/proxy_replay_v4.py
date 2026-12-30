@@ -429,25 +429,28 @@ class RealT2Dv4Oracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        aggregate_train_only_node_features(
-            node_features=self.node_features,
-            obs_edges_0=self.obs_edges_0,
-            train_genes=self.train_genes,
-            num_genes=self.num_genes,
-            core_dim=core_dim,
-            tissue_to_nid=tissue_to_nid,
-            obs_tissues=self.obs_tissues,
-            heldout_tissues=self.heldout_tissues,
-            tissue_core_end=23,
-            ctx_genes=ctx_genes,
-            eur_panel_id=self.eur_panel_id,
-            eur_core_end=31,
-            esm2_start=47,
-            esm2_pca_dim=self.esm2_pca_dim,
-            gtex_mat=gtex_mat,
-            t_to_col=t_to_col,
-            eqtl_to_gtex=EQTL_TO_GTEX_V10,
-        )
+        for cid, glist in ctx_genes.items():
+            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
+        m_eur = (self.obs_edges_0.src == self.eur_panel_id) & (self.obs_edges_0.dst < self.num_genes)
+        if m_eur.sum() > 0:
+            self.node_features[self.eur_panel_id, :31] = self.node_features[self.obs_edges_0.dst[m_eur], :31].mean(axis=0)
+            if self.esm2_pca_dim > 0:
+                self.node_features[self.eur_panel_id, 47:core_dim] = self.node_features[self.obs_edges_0.dst[m_eur], 47:core_dim].mean(axis=0)
+        for t_name in self.obs_tissues:
+            nid = tissue_to_nid[t_name]
+            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
+            if m_t.sum() > 0:
+                self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
+                if self.esm2_pca_dim > 0:
+                    self.node_features[nid, 47:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 47:core_dim].mean(axis=0)
+        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
+        for t_name in self.heldout_tissues:
+            self.node_features[tissue_to_nid[t_name], :23] = train_mean_23
+
+        obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
+        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        # Raw static count shortcut column: obs_deg (core_dim + 4)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(
@@ -827,6 +830,8 @@ class RealADv4Oracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        # Raw static count shortcut columns: obs_t_counts (dim 9), node_ancestry (core_dim + 3), obs_deg (core_dim + 4)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (9, core_dim + 3, core_dim + 4)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(

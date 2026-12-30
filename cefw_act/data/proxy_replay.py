@@ -332,6 +332,7 @@ class RealT2DProxyReplayOracle:
         # Compute observed node degree feature from G_0 ONLY
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, feat_z.shape[1] + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (feat_z.shape[1] + 4,)
 
         # Build candidate-incident real hidden oracle pool U_0 (held-out tissues + Pan-UKBB CSA + null pairs)
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)

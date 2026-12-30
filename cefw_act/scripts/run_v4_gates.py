@@ -205,88 +205,11 @@ def make_ego_cache(oracle, cfg: dict, device: Optional[torch.device] = None) -> 
         node_type=oracle.node_type,
         node_ancestry=oracle.node_ancestry,
         edges=oracle.obs_edges,
-        num_rel_types=4,
+        num_rel_types=getattr(oracle, "num_rel_types", 4),
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
         causal_rel_types=CAUSAL_REL_TYPES,
-        device=device,
-    )
-
-
-def _run_g0_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg: dict) -> dict:
-    seed_worker_rng(seed, device)
-    disease = worker_cfg["disease"]
-    cfg = worker_cfg["cfg"]
-    esm2_pca_dim = worker_cfg["esm2_pca_dim"]
-    esm2_map = shared_data["esm2_map"]
-    pkg_c = shared_data["pkg_c"]
-    gtex_c = shared_data["gtex_c"]
-
-    oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c)
-    tr_rng = np.random.default_rng(seed + 101)
-    tr_perm = tr_rng.permutation(oracle.train_genes)
-    n_fit = int(len(tr_perm) * 0.8)
-    tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
-
-    scorer = ChannelDecoupledSignedHGT(
-        in_dim=oracle.feature_dim,
-        hidden_dim=cfg["base_scorer"]["hidden_dim"],
-        num_heads=cfg["base_scorer"]["num_heads"],
-        num_rel_types=4,
-        causal_rel_types=CAUSAL_REL_TYPES,
-        dropout=cfg["base_scorer"]["dropout"],
-    )
-    scorer, sm = train_base_scorer(
-        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-        tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
-    )
-
-    if esm2_pca_dim > 0:
-        oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
-        sc_no_esm = ChannelDecoupledSignedHGT(
-            in_dim=oracle_no_esm.feature_dim,
-            hidden_dim=cfg["base_scorer"]["hidden_dim"],
-            num_heads=cfg["base_scorer"]["num_heads"],
-            num_rel_types=4,
-            causal_rel_types=CAUSAL_REL_TYPES,
-            dropout=cfg["base_scorer"]["dropout"],
-        )
-        sc_no_esm, sm_no_esm = train_base_scorer(
-            sc_no_esm, oracle_no_esm.node_features, oracle_no_esm.node_type, oracle_no_esm.obs_edges_0,
-            tr_fit, tr_val, oracle_no_esm.label_2609, cfg["base_scorer"], device,
-        )
-    else:
-        sm_no_esm = sm
-
-    probe = run_tabular_probe(oracle, tr_fit, tr_val)
-
-    ego_0 = make_ego_cache(oracle, cfg)
-    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
-    tr_data, va_data = build_masked_edge_replay_data(
-        oracle.obs_edges_0, ego_0, scorer, allowed,
-        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-        node_ancestry=oracle.node_ancestry,
-        device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-    )
-    wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-    wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
-
-    mean_abs_shift = float(np.mean(np.abs(va_data["tr_delta_eta"][va_data["tr_outcome"] != 0])))
-
-    row = {
-        "seed": seed,
-        "esm2_cov": oracle.esm2_coverage,
-        "decoupled_esm2": sm,
-        "decoupled_no_esm2": sm_no_esm,
-        "tabular_probe": probe,
-        "wm_val": wm_val,
-        "mean_abs_single_edge_shift": round(mean_abs_shift, 4),
-    }
-    summary_line = (
-        f"  [{disease} s={seed:4d} dev={device}] valAUC={sm['val_auroc']:.4f} "
-        f"(noESM={sm_no_esm['val_auroc']:.4f}, {probe['probe_model']}={probe['probe_val_auroc']:.4f}) | "
-        f"dR@10={wm_val['recall_at_10']:.4f} rho={wm_val['spearman_rho']:.4f} "
-        f"rmse={wm_val['delta_rmse']:.4f} | |dEta|={mean_abs_shift:.4f}"
+        summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
     )
     return {"row": row, "summary_line": summary_line}
 

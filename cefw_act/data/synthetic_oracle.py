@@ -390,6 +390,7 @@ class SyntheticConflictOracle:
         # Recompute observed degree feature from G_0 ONLY (zero leakage!)
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, self.feature_dim - 1] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (self.feature_dim - 1,)
 
         sas_or_t = (all_rel == REL_GENE_TISSUE) | (all_anc == ANC_SAS)
         self.hidden_fraction_sas_tissue = float(is_hidden[sas_or_t].mean())
