@@ -65,6 +65,7 @@ from cefw_act.models.edit_world_model import (
 )
 from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.scripts.run_v4_gates import (
     jaccard_topk,
     kendall_topk,
@@ -79,74 +80,9 @@ RANK_BIN_EDGES = [(1, 25), (26, 40), (41, 50), (51, 60), (61, 75), (76, 100), (1
 RANK_BIN_LABELS = ["1-25", "26-40", "41-50", "51-60", "61-75", "76-100", "101-150", "151+"]
 
 
-def _sigmoid_np(x: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
-
-
-def _softmax_np(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
-    """Softmax over last axis of logits ([..., 3])."""
-    z = logits / max(float(temp), 1e-4)
-    z = z - np.max(z, axis=-1, keepdims=True)
-    ez = np.exp(np.clip(z, -40.0, 40.0))
-    return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
-
-
 def _ens_probs_from_member_logits(logits_m: np.ndarray, temp: float = 1.0) -> np.ndarray:
     """Exact match to CEFWProbabilisticEnsemble.predict_batch: mean_m softmax(logits_m / T)."""
     return _softmax_np(logits_m, temp=temp).mean(axis=0)
-
-
-def compute_ece(probs: np.ndarray, y_bin: np.ndarray, n_bins: int = 10) -> float:
-    probs = np.asarray(probs, dtype=np.float64)
-    y_bin = np.asarray(y_bin, dtype=np.float64)
-    if len(probs) == 0:
-        return 0.0
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    for i in range(n_bins):
-        lo, hi = bins[i], bins[i + 1]
-        m = (probs >= lo) & (probs <= hi if i == n_bins - 1 else probs < hi)
-        if m.sum() > 0:
-            ece += (m.sum() / len(probs)) * abs(float(y_bin[m].mean()) - float(probs[m].mean()))
-    return round(float(ece), 4)
-
-
-def compute_3class_cal_metrics(probs3: np.ndarray, y_idx: np.ndarray) -> dict:
-    """y_idx in {0, 1, 2} where 1=null, 0=-1, 2=+1."""
-    if len(y_idx) == 0:
-        return {"n": 0}
-    p = np.clip(probs3.astype(np.float64), 1e-7, 1.0)
-    p = p / p.sum(axis=1, keepdims=True)
-    y_nn = (y_idx != 1).astype(np.int64)
-    p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7)
-    nll_3c = float(-np.mean(np.log(p[np.arange(len(y_idx)), y_idx])))
-    brier_nn = float(np.mean((p_nn - y_nn) ** 2))
-    conf = p.max(axis=1)
-    acc = (p.argmax(axis=1) == y_idx).astype(np.float64)
-    ece_3c = compute_ece(conf, acc, n_bins=10)
-    ece_nn = compute_ece(p_nn, y_nn, n_bins=10)
-    nn_auc = float(roc_auc_score(y_nn, p_nn)) if len(np.unique(y_nn)) == 2 else None
-    nn_mask = y_idx != 1
-    sign_auc = None
-    if nn_mask.sum() >= 4:
-        ys = (y_idx[nn_mask] == 2).astype(np.int64)
-        if len(np.unique(ys)) == 2:
-            ps = p[nn_mask, 2] / np.maximum(p[nn_mask, 0] + p[nn_mask, 2], 1e-7)
-            sign_auc = float(roc_auc_score(ys, ps))
-    return {
-        "n": int(len(y_idx)),
-        "n_nonnull": int(y_nn.sum()),
-        "emp_nonnull_rate": round(float(y_nn.mean()), 4),
-        "mean_pred_pnn": round(float(p_nn.mean()), 4),
-        "mean_pred_pmax": round(float(conf.mean()), 4),
-        "acc_3c": round(float(acc.mean()), 4),
-        "nll_3c": round(nll_3c, 4),
-        "brier_nn": round(brier_nn, 4),
-        "ece_nn": ece_nn,
-        "ece_3c": ece_3c,
-        "nonnull_auc": round(nn_auc, 4) if nn_auc is not None else None,
-        "sign_auc": round(sign_auc, 4) if sign_auc is not None else None,
-    }
 
 
 def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.device) -> Tuple[float, dict]:
@@ -431,7 +367,7 @@ def audit_u0_per_study(
         for i in range(m)
     ]
     d_true = exact_counterfactual_logit_shifts(
-        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=128
+        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=512
     )
     e_mu_raw = (p_raw_np * mu_np).sum(axis=1)
     e_mu_cal = (p_cal_np * mu_np).sum(axis=1)
@@ -521,9 +457,10 @@ def run_surgical_episode(
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -547,6 +484,12 @@ def run_surgical_episode(
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     init_ranks = _compute_ranks_1idx(cand_logits)
 
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, y_2612, cand_groups,
@@ -557,6 +500,7 @@ def run_surgical_episode(
     if save_trace:
         trace = {
             "T_scorer": round(float(t_scorer), 5),
+            "tv_gamma": round(float(cfg["conformal"]["tv_gamma"]), 5),
             "cal_gene_ids": oracle.cal_genes.astype(int).tolist(),
             "cal_y": oracle.label_2609[oracle.cal_genes].astype(int).tolist(),
             "cand_y": y_2612.astype(int).tolist(),
@@ -567,6 +511,11 @@ def run_surgical_episode(
                     "round": 0,
                     "cal_logits": [round(float(x), 5) for x in cal_logits],
                     "cand_logits": [round(float(x), 5) for x in cand_logits],
+                    "cal_groups": cal_groups.astype(int).tolist(),
+                    "cand_groups": cand_groups.astype(int).tolist(),
+                    "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                    "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                    "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                     "queried_dst_genes": [],
                     "pi_sel": [],
                 }
@@ -716,9 +665,18 @@ def run_surgical_episode(
             if w and int(d) in top50_full_set
         )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, y_2612, cand_groups,
@@ -731,6 +689,11 @@ def run_surgical_episode(
                 "round": t,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [int(x) for x in info["dst_genes"]],
                 "pi_sel": [round(float(x), 6) for x in pi_sel],
             })
@@ -810,13 +773,14 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
 
         scorer = ChannelDecoupledSignedHGT(
@@ -850,7 +814,8 @@ def main() -> int:
         )
         # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
         t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
+            oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs,
+            forbidden_genes=forbidden_genes,
         )
         # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
