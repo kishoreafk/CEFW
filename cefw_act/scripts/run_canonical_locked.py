@@ -60,7 +60,6 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_greedy_diverse,
     select_batch_with_eps_floor,
 )
-from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
@@ -131,6 +130,7 @@ def run_locked_episode(
     diversity_rho: float = 0.5,
     primary_gamma: float = 0.80,
     save_trace: bool = False,
+    log_surr_corr: bool = False,
     ego_raw_0=None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
@@ -167,9 +167,11 @@ def run_locked_episode(
     new_m = oracle.is_new_2612[oracle.cand_genes]
     clin_m = oracle.has_clinical_2612[oracle.cand_genes]
 
-    t_scale = max(float(t_scorer), 1e-6)
-    cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
-    cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+    n_cal = len(oracle.cal_genes)
+    cal_and_cand_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+    all_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, cal_and_cand_genes, device)
+    cal_logits = all_logits[:n_cal]
+    cand_logits = all_logits[n_cal:]
     cp.update_density_ratio_weights(
         cal_logits, cal_groups, cand_logits, cand_groups,
         round_idx=0,
@@ -332,21 +334,22 @@ def run_locked_episode(
         else:
             raise ValueError(f"Unknown policy: {policy_name}")
 
-        sel_scores = sc[local_sel]
-        extra_sel = [
-            (int(queries.src[i]), int(queries.rel_type[i]), int(queries.ancestry[i]),
-             float(oracle._oracle_outcome[queries.query_id[i]]), float(oracle._oracle_beta[queries.query_id[i]]))
-            if oracle._oracle_outcome[queries.query_id[i]] != 0 else None
-            for i in local_sel
-        ]
-        # True shift evaluated on frozen scorer
-        true_shifts = exact_counterfactual_logit_shifts(
-            scorer, ego_wm, queries.dst[local_sel].tolist(), extra_edges=extra_sel, device=device, batch_size=64
-        )
         surr_corr = None
-        if np.std(sel_scores) > 1e-8 and np.std(np.abs(true_shifts)) > 1e-8:
-            sr = spearmanr(sel_scores, np.abs(true_shifts)).statistic
-            surr_corr = round(0.0 if np.isnan(sr) else float(sr), 4)
+        if log_surr_corr:
+            sel_scores = sc[local_sel]
+            extra_sel = [
+                (int(queries.src[i]), int(queries.rel_type[i]), int(queries.ancestry[i]),
+                 float(oracle._oracle_outcome[queries.query_id[i]]), float(oracle._oracle_beta[queries.query_id[i]]))
+                if oracle._oracle_outcome[queries.query_id[i]] != 0 else None
+                for i in local_sel
+            ]
+            # True shift evaluated on UNMASKED frozen scorer (ego_raw)
+            true_shifts = exact_counterfactual_logit_shifts(
+                scorer, ego_raw, queries.dst[local_sel].tolist(), extra_edges=extra_sel, device=device, batch_size=64
+            )
+            if np.std(sel_scores) > 1e-8 and np.std(np.abs(true_shifts)) > 1e-8:
+                sr = spearmanr(sel_scores, np.abs(true_shifts)).statistic
+                surr_corr = round(0.0 if np.isnan(sr) else float(sr), 4)
 
         pre_xv = ego_wm.get_ego_summaries(queries.dst[local_sel].tolist()) if policy_name == "go_cbed" else None
         pre_xu = ego_wm.get_ego_summaries(queries.src[local_sel].tolist()) if policy_name == "go_cbed" else None
@@ -373,8 +376,9 @@ def run_locked_episode(
         deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
         cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
         cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
-        cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
-        cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        all_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, cal_and_cand_genes, device)
+        cal_logits = all_logits[:n_cal]
+        cand_logits = all_logits[n_cal:]
         cp.update_density_ratio_weights(
             cal_logits, cal_groups, cand_logits, cand_groups,
             round_idx=t,
@@ -573,7 +577,8 @@ def main() -> int:
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--primary-gamma", type=float, default=0.80)
-    ap.add_argument("--loto-epochs", type=int, default=None)
+    ap.add_argument("--loto-epochs", type=int, default=35)
+    ap.add_argument("--log-surr-corr", action="store_true", default=False)
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
@@ -687,6 +692,7 @@ def main() -> int:
                 device=device, seed=seed, zero_cols=zero_cols,
                 diversity_rho=args.diversity_rho, primary_gamma=args.primary_gamma,
                 save_trace=(pol in trace_pols),
+                log_surr_corr=args.log_surr_corr,
                 ego_raw_0=ego_raw_0,
             )
             pol_res[pol] = ep

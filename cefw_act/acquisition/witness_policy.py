@@ -152,11 +152,17 @@ def score_cefw_act_queries(
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
-        pred_probs_t[start:end] = F.softmax(wm.predict_outcome_logits(zv, zu, rt, at), dim=-1)
+        r_e = wm.rel_emb(rt)
+        a_e = wm.anc_emb(at)
+        b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
+        pred_probs_t[start:end] = F.softmax(
+            wm.predict_outcome_logits(zv, zu, rt, at, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e),
+            dim=-1,
+        )
 
-        for k_idx in range(3):
+        for k_idx in (0, 2):
             ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-            _, dh = wm.rollout(zv, zu, rt, at, ok)
+            _, dh = wm.rollout(zv, zu, rt, at, ok, s_feats=s_feats, r_e=r_e, a_e=a_e)
             pred_deltas_t[start:end, k_idx] = dh
 
     if len(cand_logits) == 0:
@@ -366,14 +372,17 @@ def select_batch_greedy_diverse(
     chosen = np.empty(b, dtype=np.int64)
     chosen_pi = np.empty(b, dtype=np.float64)
 
+    dst_order = np.argsort(dst) if diversity_rho < 1.0 else None
+    sorted_dst = dst[dst_order] if dst_order is not None else None
+    suppressed_all = np.zeros(m, dtype=bool) if diversity_rho <= 0.0 else None
+
     for k in range(b):
         avail_idx = np.where(available)[0]
         m_k = len(avail_idx)
         es = eff_scores[avail_idx]
 
         if diversity_rho <= 0.0 and gene_counts:
-            suppressed = np.array([int(dst[i]) in gene_counts for i in avail_idx], dtype=bool)
-            active = ~suppressed
+            active = ~suppressed_all[avail_idx]
             if np.any(active):
                 es_act = es[active]
                 scale_std = s_std if s_std > 1e-10 else float(np.std(es_act))
@@ -409,9 +418,15 @@ def select_batch_greedy_diverse(
             g = int(dst[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
+            lo = int(np.searchsorted(sorted_dst, g, side="left"))
+            hi = int(np.searchsorted(sorted_dst, g, side="right"))
+            g_idx = dst_order[lo:hi]
             if diversity_rho > 0.0:
-                same_g = (dst == g) & available
-                eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
+                same_g = g_idx[available[g_idx]]
+                if same_g.size > 0:
+                    eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
+            else:
+                suppressed_all[g_idx] = True
 
     return chosen, chosen_pi
 
@@ -499,12 +514,15 @@ def score_ecsc_queries(
         else:
             zv = z_all_single[vi]
             zu = z_all_single[ui]
-            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+            r_e = wm.rel_emb(rt)
+            a_e = wm.anc_emb(at)
+            b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
+            o_logits = wm.predict_outcome_logits(zv, zu, rt, at, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e)
             p_b = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
             mu_b = torch.zeros((end - start, 3), device=device, dtype=torch.float32)
-            for k_idx in range(3):
+            for k_idx in (0, 2):
                 ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-                _, dh = wm.rollout(zv, zu, rt, at, ok)
+                _, dh = wm.rollout(zv, zu, rt, at, ok, s_feats=s_feats, r_e=r_e, a_e=a_e)
                 mu_b[:, k_idx] = dh
             sig_b = torch.full((end - start, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
             sig_b[:, 1] = 0.0

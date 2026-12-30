@@ -263,10 +263,21 @@ class CEFWWorldModel(nn.Module):
         z_u: torch.Tensor,
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
+        s_feats: Optional[torch.Tensor] = None,
+        b_prod: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        r_e = self.rel_emb(rel_type)
-        a_e = self.anc_emb(ancestry)
-        b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
+        if r_e is None:
+            r_e = self.rel_emb(rel_type)
+        if a_e is None:
+            a_e = self.anc_emb(ancestry)
+        if b_prod is None or s_feats is None:
+            b_prod_c, s_feats_c = self._compat_features(z_v, z_u, rel_type, ancestry)
+            if b_prod is None:
+                b_prod = b_prod_c
+            if s_feats is None:
+                s_feats = s_feats_c
         # Include z_v for SAS/gene bias while avoiding full pairwise (z_v, z_u) ID memorization
         feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
         return self.outcome_head(feat)
@@ -278,12 +289,19 @@ class CEFWWorldModel(nn.Module):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
+        s_feats: Optional[torch.Tensor] = None,
+        b_prod: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Predict post-edit embedding z_tilde' and logit shift delta_eta_hat."""
-        r_e = self.rel_emb(rel_type)
-        a_e = self.anc_emb(ancestry)
+        if r_e is None:
+            r_e = self.rel_emb(rel_type)
+        if a_e is None:
+            a_e = self.anc_emb(ancestry)
         o_e = self.out_emb(outcome_idx)
-        _, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
+        if s_feats is None:
+            _, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
         dz = self.transition(torch.cat([z_v, z_u, r_e, a_e, o_e, s_feats], dim=-1))
         non_null_mask = (outcome_idx != 1).float().unsqueeze(-1)
         dz = dz * non_null_mask
@@ -479,7 +497,12 @@ def evaluate_cefw_world_model(
     zt_v = model.encode(txv)
     zt_full = model.encode(txv_full)
     zt_u = model.encode(txu)
-    z_prime, delta_hat = model.rollout(zt_v, zt_u, trel, tanc, toid)
+    t_re = model.rel_emb(trel)
+    t_ae = model.anc_emb(tanc)
+    t_bprod, t_sfeats = model._compat_features(zt_v, zt_u, trel, tanc)
+    z_prime, delta_hat = model.rollout(
+        zt_v, zt_u, trel, tanc, toid, s_feats=t_sfeats, r_e=t_re, a_e=t_ae
+    )
 
     dh_np = delta_hat.cpu().numpy()
     rho = float(spearmanr(dh_np, tdelta_true).statistic) if np.std(dh_np) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
@@ -504,10 +527,18 @@ def evaluate_cefw_world_model(
     erank, num_rank, std_mean = compute_effective_rank(z_eval)
 
     # Outcome-blind expected shift correlation (crucial for real acquisition efficiency!)
-    val_o_probs = F.softmax(model.predict_outcome_logits(zt_v, zt_u, trel, tanc), dim=-1)
+    val_o_probs = F.softmax(
+        model.predict_outcome_logits(
+            zt_v, zt_u, trel, tanc, s_feats=t_sfeats, b_prod=t_bprod, r_e=t_re, a_e=t_ae
+        ),
+        dim=-1,
+    )
     exp_delta = torch.zeros_like(delta_hat)
-    for k_idx in range(3):
-        _, d_k = model.rollout(zt_v, zt_u, trel, tanc, torch.full_like(toid, k_idx))
+    for k_idx in (0, 2):
+        _, d_k = model.rollout(
+            zt_v, zt_u, trel, tanc, torch.full_like(toid, k_idx),
+            s_feats=t_sfeats, r_e=t_re, a_e=t_ae,
+        )
         exp_delta += val_o_probs[:, k_idx] * d_k
     ed_np = exp_delta.cpu().numpy()
     rho_exp = float(spearmanr(ed_np, tdelta_true).statistic) if np.std(ed_np) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
@@ -609,11 +640,18 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
+        s_feats: Optional[torch.Tensor] = None,
+        b_prod: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        r_e = self.rel_emb(rel_type)
-        a_e = self.anc_emb(ancestry)
+        if r_e is None:
+            r_e = self.rel_emb(rel_type)
+        if a_e is None:
+            a_e = self.anc_emb(ancestry)
         o_e = self.out_emb(outcome_idx)
-        _, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
+        if s_feats is None:
+            _, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
         dz = self.transition(torch.cat([z_v, z_u, r_e, a_e, o_e, s_feats], dim=-1))
         non_null_mask = (outcome_idx != 1).float().unsqueeze(-1)
         dz = dz * non_null_mask
@@ -630,8 +668,15 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
+        s_feats: Optional[torch.Tensor] = None,
+        b_prod: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        z_prime, mu, _ = self.rollout_dist(z_v, z_u, rel_type, ancestry, outcome_idx)
+        z_prime, mu, _ = self.rollout_dist(
+            z_v, z_u, rel_type, ancestry, outcome_idx,
+            s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e,
+        )
         return z_prime, mu
 
 
@@ -727,14 +772,20 @@ class CEFWProbabilisticEnsemble:
             m.eval()
             zv = m.encode(xv)
             zu = m.encode(xu)
-            o_logits = m.predict_outcome_logits(zv, zu, rel, anc)
+            r_e = m.rel_emb(rel)
+            a_e = m.anc_emb(anc)
+            b_prod, s_feats = m._compat_features(zv, zu, rel, anc)
+            o_logits = m.predict_outcome_logits(
+                zv, zu, rel, anc, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e
+            )
             p_all[mi] = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
-            for k_idx in range(3):
+            for k_idx in (0, 2):
                 ok = torch.full((B,), k_idx, dtype=torch.long, device=device)
-                _, mu_k, lv_k = m.rollout_dist(zv, zu, rel, anc, ok)
+                _, mu_k, lv_k = m.rollout_dist(
+                    zv, zu, rel, anc, ok, s_feats=s_feats, r_e=r_e, a_e=a_e
+                )
                 mu_all[mi, :, k_idx] = mu_k
-                if k_idx != 1:
-                    va_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
+                va_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
         p_bar = p_all.mean(dim=0)
         mu_bar = mu_all.mean(dim=0)
         var_al = va_all.mean(dim=0)
@@ -922,8 +973,19 @@ def evaluate_cefw_ensemble(
     anc = vt["cls_anc"]
     y_cls = val_data["cls_outcome"]
 
-    p_cls, _, _, _, _ = ensemble.predict_batch(xv, xu, rel, anc)
-    o_probs = p_cls.cpu().numpy()
+    M = ensemble.num_members
+    B_cls = xv.shape[0]
+    p_cls_all = torch.zeros((M, B_cls, 3), device=device, dtype=torch.float32)
+    erank, num_rank, std_mean = 0.0, 0, 0.0
+    for mi, m in enumerate(ensemble.members):
+        m.eval()
+        zv = m.encode(xv)
+        zu = m.encode(xu)
+        p_cls_all[mi] = F.softmax(m.predict_outcome_logits(zv, zu, rel, anc), dim=-1)
+        if mi == 0:
+            z_eval = np.concatenate([zv.cpu().numpy(), zu.cpu().numpy()], axis=0)
+            erank, num_rank, std_mean = compute_effective_rank(z_eval)
+    o_probs = p_cls_all.mean(dim=0).cpu().numpy()
     o_pred = o_probs.argmax(axis=1) - 1
     acc = float((o_pred == y_cls).mean())
 
@@ -938,13 +1000,65 @@ def evaluate_cefw_ensemble(
         sign_auc = 0.5
 
     txv = vt["tr_xv"]
+    txv_full = vt["tr_xv_full"]
     txu = vt["tr_xu"]
     trel = vt["tr_rel"]
     tanc = vt["tr_anc"]
     toid = outcome_val_to_idx(val_data["tr_outcome"])
+    toid_t = vt["tr_oidx"]
     tdelta_true = val_data["tr_delta_eta"]
+    nn_mask = val_data["tr_outcome"] != 0
 
-    p_tr, mu_tr, sig_tr, val_al_tr, val_ep_tr = ensemble.predict_batch(txv, txu, trel, tanc)
+    B_tr = txv.shape[0]
+    p_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
+    mu_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
+    va_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
+    dr10_list = []
+    state_r10 = 0.0
+    for mi, m in enumerate(ensemble.members):
+        m.eval()
+        zt_v = m.encode(txv)
+        zt_f = m.encode(txv_full)
+        zt_u = m.encode(txu)
+        r_e = m.rel_emb(trel)
+        a_e = m.anc_emb(tanc)
+        b_prod, s_feats = m._compat_features(zt_v, zt_u, trel, tanc)
+        p_tr_all[mi] = F.softmax(
+            m.predict_outcome_logits(zt_v, zt_u, trel, tanc, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e),
+            dim=-1,
+        )
+        zp_by_k = {}
+        for k_idx in (0, 2):
+            ok = torch.full((B_tr,), k_idx, dtype=torch.long, device=device)
+            zp_k, mu_k, lv_k = m.rollout_dist(
+                zt_v, zt_u, trel, tanc, ok, s_feats=s_feats, r_e=r_e, a_e=a_e
+            )
+            zp_by_k[k_idx] = zp_k
+            mu_tr_all[mi, :, k_idx] = mu_k
+            va_tr_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
+        zp = torch.where(
+            (toid_t == 0).unsqueeze(-1),
+            zp_by_k[0],
+            torch.where((toid_t == 2).unsqueeze(-1), zp_by_k[2], zt_v),
+        )
+        dz_p = (zp - zt_v).cpu().numpy()[nn_mask][:300]
+        dz_t = (zt_f - zt_v).cpu().numpy()[nn_mask][:300]
+        dr10_list.append(compute_retrieval_recall_at_k(dz_p, dz_t, k=10))
+        if mi == 0:
+            state_r10 = compute_retrieval_recall_at_k(
+                zp.cpu().numpy()[nn_mask][:300],
+                zt_f.cpu().numpy()[nn_mask][:300],
+                k=10,
+            )
+
+    p_tr = p_tr_all.mean(dim=0)
+    mu_tr = mu_tr_all.mean(dim=0)
+    val_al_tr = va_tr_all.mean(dim=0)
+    val_ep_tr = mu_tr_all.var(dim=0, unbiased=False)
+    val_ep_tr[:, 1] = 0.0
+    sig_tr = torch.sqrt((val_al_tr + val_ep_tr).clamp(min=0.0) + 1e-6)
+    sig_tr[:, 1] = 0.0
+
     row_idx = np.arange(len(toid))
     mu_np = mu_tr.cpu().numpy()[row_idx, toid]
     sig_np = sig_tr.cpu().numpy()[row_idx, toid]
@@ -952,7 +1066,6 @@ def evaluate_cefw_ensemble(
     sep_np = np.sqrt(val_ep_tr.cpu().numpy()[row_idx, toid] + 1e-8)
 
     abs_err = np.abs(tdelta_true - mu_np)
-    nn_mask = val_data["tr_outcome"] != 0
     def _safe_corr(fn, a, b):
         if len(a) < 5 or np.std(a) < 1e-8 or np.std(b) < 1e-8:
             return 0.0
@@ -971,20 +1084,6 @@ def evaluate_cefw_ensemble(
     delta_rmse = float(np.sqrt(np.mean((mu_np - tdelta_true) ** 2)))
     delta_res_std = float(np.std(tdelta_true - mu_np))
 
-    # Member-averaged delta_R@10 and eRank (using member 0 for representation geometry audit)
-    m0_vm = evaluate_cefw_world_model(ensemble.members[0], val_data, device, val_tensors=vt)
-    dr10_list = []
-    txv_full = vt["tr_xv_full"]
-    toid_t = vt["tr_oidx"]
-    for m in ensemble.members:
-        zt_v = m.encode(txv)
-        zt_f = m.encode(txv_full)
-        zt_u = m.encode(txu)
-        zp, _ = m.rollout(zt_v, zt_u, trel, tanc, toid_t)
-        dz_p = (zp - zt_v).cpu().numpy()[nn_mask][:300]
-        dz_t = (zt_f - zt_v).cpu().numpy()[nn_mask][:300]
-        dr10_list.append(compute_retrieval_recall_at_k(dz_p, dz_t, k=10))
-
     return {
         "outcome_acc": round(acc, 4),
         "nonnull_auc": round(nonnull_auc, 4),
@@ -1001,9 +1100,9 @@ def evaluate_cefw_ensemble(
         "sigma_ep_mean": round(float(sep_np[nn_mask].mean()), 4) if nn_mask.any() else 0.0,
         "sigma_tot_mean": round(float(sig_np[nn_mask].mean()), 4) if nn_mask.any() else 0.0,
         "recall_at_10": round(float(np.mean(dr10_list)), 4),
-        "state_recall_at_10": m0_vm["state_recall_at_10"],
-        "effective_rank": m0_vm["effective_rank"],
-        "numerical_rank": m0_vm["numerical_rank"],
-        "embed_std_mean": m0_vm["embed_std_mean"],
+        "state_recall_at_10": round(state_r10, 4),
+        "effective_rank": round(erank, 2),
+        "numerical_rank": num_rank,
+        "embed_std_mean": round(std_mean, 4),
     }
 

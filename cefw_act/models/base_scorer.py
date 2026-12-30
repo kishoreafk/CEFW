@@ -158,7 +158,7 @@ class SignedHGTLayer(nn.Module):
             att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
 
             # Signed message preserves both source features and direct edge polarity
-            signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
+            signed_base = self.sign_msg_proj(self.rel_msg_gate.weight)[edge_kind]
             src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
             msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
             msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
@@ -272,9 +272,7 @@ class SignedHGTScorer(nn.Module):
             direct_bal_rel.index_add_(0, edge_dst, c_rel)
 
             ek = edge_rel * self.num_ancestries + edge_anc
-            c_ek = torch.zeros(edge_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-            c_ek.scatter_(1, ek.unsqueeze(-1), sb)
-            direct_bal_ek.index_add_(0, edge_dst, c_ek)
+            direct_bal.index_put_((edge_dst, ek), (edge_sign * edge_beta).to(x.dtype), accumulate=True)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
@@ -556,9 +554,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
             direct_bal_rel.index_add_(0, c_dst, c_rel_contrib)
 
             ek = c_rel * self.num_ancestries + c_anc
-            c_ek_contrib = torch.zeros(c_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-            c_ek_contrib.scatter_(1, ek.unsqueeze(-1), sb)
-            direct_bal_ek.index_add_(0, c_dst, c_ek_contrib)
+            direct_bal.index_put_((c_dst, ek), (c_sign * c_beta).to(x.dtype), accumulate=True)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
