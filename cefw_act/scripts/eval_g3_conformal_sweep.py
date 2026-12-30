@@ -239,12 +239,12 @@ def _select_target_policy(grid_by_policy: dict, requested: str | None = None) ->
 
 
 def main() -> int:
+    default_reports_dir = Path(__file__).resolve().parents[1] / "reports"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ad-json", default=str(ROOT / "cefw_act/reports/surg_ad_15seed.json"))
-    ap.add_argument("--t2d-json", default=str(ROOT / "cefw_act/reports/surg_t2d_15seed.json"))
-    ap.add_argument("--out-sweep", default=str(ROOT / "cefw_act/reports/g3_conformal_sweep.json"))
-    ap.add_argument("--out-verdict", default=str(ROOT / "cefw_act/reports/g3_surgical_verdict.json"))
-    ap.add_argument("--policy", default=None, help="Policy to evaluate for G3 verdict (auto-detects cefw_canonical or ecsc_raw_taucal)")
+    ap.add_argument("--ad-json", default=str(default_reports_dir / "surg_ad_15seed.json"))
+    ap.add_argument("--t2d-json", default=str(default_reports_dir / "surg_t2d_15seed.json"))
+    ap.add_argument("--out-sweep", default=str(default_reports_dir / "g3_conformal_sweep.json"))
+    ap.add_argument("--out-verdict", default=str(default_reports_dir / "g3_surgical_verdict.json"))
     args = ap.parse_args()
 
     out = {"diseases": {}}

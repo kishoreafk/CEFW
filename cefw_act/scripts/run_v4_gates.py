@@ -80,6 +80,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_ensemble,
     train_cefw_world_model,
 )
+from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
 
@@ -218,7 +219,8 @@ def run_g0(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
     pool_results = []
 
     for disease in ["t2d", "ad"]:
-        print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} | {format_device_banner(devices)} ===", flush=True)
+        print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} ===", flush=True)
+        seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
         gtex_c = base_o.gtex_cache
@@ -226,8 +228,8 @@ def run_g0(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
 
         rows = []
         for si, seed in enumerate(seeds):
-            np.random.seed(seed); torch.manual_seed(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
+            seed_all(seed)
+            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
             tr_rng = np.random.default_rng(seed + 101)
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
@@ -411,7 +413,8 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
 
     diseases = [x.strip() for x in args.g1_diseases.split(",") if x.strip()]
     for disease in diseases:
-        print(f"\n=== [G1] Disease={disease.upper()} | seeds={seeds} | betas={betas} | {format_device_banner(devices)} ===", flush=True)
+        print(f"\n=== [G1] Disease={disease.upper()} | seeds={seeds} | betas={betas} ===", flush=True)
+        seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
         gtex_c = base_o.gtex_cache
@@ -419,8 +422,8 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
 
         d_rows = []
         for seed in seeds:
-            np.random.seed(seed); torch.manual_seed(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
+            seed_all(seed)
+            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
             tr_rng = np.random.default_rng(seed + 101)
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
@@ -461,7 +464,10 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 t_r = time.perf_counter()
-                _, _ = score_ecsc_queries(ens, ego_0, q, oracle.cand_genes, c_logits, np.full(len(oracle.cand_genes), 0.85), 50, device)
+                _, _ = score_ecsc_queries(
+                    ens, ego_0, q, oracle.cand_genes, c_logits, np.full(len(oracle.cand_genes), 0.85), 50, device,
+                    tau_seed=derive_seed(seed, "g1_bench", b),
+                )
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 ens_val["rollout_sec"] = round(time.perf_counter() - t_r, 4)
@@ -528,7 +534,7 @@ def run_g2_episode(
     diversity_rho: float = 0.5,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = make_policy_rng(seed, policy_name)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
     ego_cache = make_ego_cache(oracle, cfg)
     go_model = VariationalEIGProxy(ego_dim=ego_cache.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
     go_model.load_state_dict(go_init_state)
@@ -637,7 +643,10 @@ def run_g2_episode(
             sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
-            mc_p = predict_mc_dropout_probs(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8)
+            mc_p = predict_mc_dropout_probs(
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes,
+                device, mc_samples=8, seed=derive_seed(seed, policy_name, t),
+            )
             sc = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "jepa":
@@ -656,6 +665,7 @@ def run_g2_episode(
             sc, _ = score_ecsc_queries(
                 det_wm, ego_cache, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -664,12 +674,14 @@ def run_g2_episode(
             sc, _ = score_ecsc_queries(
                 ens_wm, ego_cache, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "cefw_v4_ecsc":
             sc, _ = score_ecsc_queries(
                 ens_wm, ego_cache, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -679,6 +691,7 @@ def run_g2_episode(
                 ens_wm, ego_cache, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=True, use_rem_rollout=False,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -878,6 +891,7 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
     print(f"\n=== [G2] Disease={disease.upper()} | seeds={seeds} | beta={beta_nll} | rho={div_rho} | {format_device_banner(devices)} ===", flush=True)
     t0 = time.perf_counter()
 
+    seed_all(seeds[0])
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
     gtex_c = base_o.gtex_cache
@@ -886,8 +900,8 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
     all_seeds = {}
     wm_audits = []
     for si, seed in enumerate(seeds):
-        np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
+        seed_all(seed)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
         ego_0 = make_ego_cache(oracle, cfg)
         scorer = ChannelDecoupledSignedHGT(
             in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],

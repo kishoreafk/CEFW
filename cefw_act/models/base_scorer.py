@@ -17,7 +17,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.split_verifier import verify_disjoint_splits
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
 from cefw_act.models.factorized import _effective_residual_mask, compute_observed_support
 
@@ -1209,200 +1208,31 @@ def predict_mc_dropout_probs(
     node_indices: np.ndarray,
     device: torch.device,
     mc_samples: int = 8,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    max_full_graph_edges: int = DEFAULT_MAX_FULL_GRAPH_EDGES,
-    force_minibatch: bool = False,
+    seed: Optional[int] = None,
 ) -> np.ndarray:
     """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
+    dev = torch.device(device)
+    g = build_full_graph_tensors(node_features, node_type, edges, dev)
+    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(dev)
+    fork_devices = [dev] if (dev.type == "cuda" and torch.cuda.is_available()) else []
+    outs = []
     model.train()  # activates dropout only; requires_grad remains False
     try:
-        idx_arr = np.asarray(node_indices, dtype=np.int64)
-        if force_minibatch or len(edges) > max_full_graph_edges:
-            bs = _resolve_batch_size(batch_size)
-            n = len(idx_arr)
-            outs = np.empty((mc_samples, n), dtype=np.float32)
-            if n == 0:
-                return outs
-            graph_index = IncomingGraphIndex(node_features, node_type, edges)
-            for start in range(0, n, bs):
-                end = min(start + bs, n)
-                batch = graph_index.extract_2hop_batch(idx_arr[start:end], device=device)
-                batch_split = (
-                    model.split_graph_edges(
-                        batch["edge_src"], batch["edge_dst"], batch["edge_rel"],
-                        batch["edge_anc"], batch["edge_sign"], batch["edge_beta"],
-                    )
-                    if hasattr(model, "split_graph_edges")
-                    else None
+        with torch.random.fork_rng(devices=fork_devices):
+            if seed is not None:
+                seed_int = int(seed)
+                torch.manual_seed(seed_int)
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed_int)
+            for _ in range(mc_samples):
+                logits, _ = model.forward_subgraph(
+                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
                 )
-                chunk_samples = []
-                for _ in range(mc_samples):
-                    logits, _ = model.forward_subgraph(**batch, split_edges=batch_split)
-                    chunk_samples.append(torch.sigmoid(logits))
-                outs[:, start:end] = torch.stack(chunk_samples, dim=0).cpu().numpy()
-            return outs
-
-        g, split_edges = _get_cached_full_graph(node_features, node_type, edges, device, model=model)
-        idx_t = torch.from_numpy(idx_arr).to(device)
-        outs_list = []
-        for _ in range(mc_samples):
-            logits, _ = model.forward_subgraph(
-                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                split_edges=split_edges,
-            )
-            outs_list.append(torch.sigmoid(logits[idx_t]))
-        return torch.stack(outs_list, dim=0).cpu().numpy()
+                outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
     finally:
         model.eval()
-
-
-def _unwrap_ego_cache(ego_cache: EgoSubgraphCache) -> EgoSubgraphCache:
-    """Unwrap proxy wrappers (e.g. MaskedEgoCacheProxy) to access unmasked base cache."""
-    cache = ego_cache
-    while hasattr(cache, "_base"):
-        cache = cache._base
-    return cache
-
-
-def _append_isolated_dummy_edge(batch: dict, rel_type: int) -> dict:
-    """Append an isolated dummy node + self-loop so empty local batches match full-graph norm1 path."""
-    device = batch["x"].device
-    dtype = batch["x"].dtype
-    dummy_idx = batch["x"].shape[0]
-    dummy_x = torch.zeros((1, batch["x"].shape[1]), device=device, dtype=dtype)
-    dummy_nt = torch.zeros((1,), device=device, dtype=torch.long)
-    one_idx = torch.tensor([dummy_idx], device=device, dtype=torch.long)
-    one_rel = torch.tensor([int(rel_type)], device=device, dtype=torch.long)
-    one_anc = torch.zeros((1,), device=device, dtype=torch.long)
-    one_f = torch.zeros((1,), device=device, dtype=dtype)
-    return {
-        "x": torch.cat([batch["x"], dummy_x], dim=0),
-        "node_type": torch.cat([batch["node_type"], dummy_nt], dim=0),
-        "edge_src": torch.cat([batch["edge_src"], one_idx], dim=0),
-        "edge_dst": torch.cat([batch["edge_dst"], one_idx], dim=0),
-        "edge_rel": torch.cat([batch["edge_rel"], one_rel], dim=0),
-        "edge_anc": torch.cat([batch["edge_anc"], one_anc], dim=0),
-        "edge_sign": torch.cat([batch["edge_sign"], one_f], dim=0),
-        "edge_beta": torch.cat([batch["edge_beta"], one_f], dim=0),
-        "center_idx": batch["center_idx"],
-    }
-
-
-def _align_batch_edge_presence(
-    batch: dict,
-    model: nn.Module,
-    has_any_edges: bool,
-    has_struct_edges: bool = False,
-    has_causal_edges: bool = False,
-) -> dict:
-    """Ensure local subgraph batch takes the same empty/non-empty SignedHGTLayer branch as full graph."""
-    if isinstance(model, ChannelDecoupledSignedHGT):
-        if batch["edge_src"].numel() == 0:
-            has_local_s = False
-            has_local_c = False
-        else:
-            c_mask = model._causal_mask(batch["edge_rel"])
-            has_local_c = bool(c_mask.any().item())
-            has_local_s = bool((~c_mask).any().item())
-        if has_struct_edges and not has_local_s:
-            struct_rel = next(
-                (r for r in range(model.num_rel_types) if r not in model.causal_rel_types),
-                0,
-            )
-            batch = _append_isolated_dummy_edge(batch, struct_rel)
-        if has_causal_edges and not has_local_c and model.causal_rel_types:
-            batch = _append_isolated_dummy_edge(batch, model.causal_rel_types[0])
-        return batch
-    if has_any_edges and batch["edge_src"].numel() == 0:
-        return _append_isolated_dummy_edge(batch, 0)
-    return batch
-
-
-def _eval_uncapped_2hop_indices(
-    model: nn.Module,
-    cache: EgoSubgraphCache,
-    indices: Sequence[int],
-    dst_nodes: Sequence[int],
-    extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]],
-    skip_edges: Optional[List[Optional[Tuple[int, int, int]]]],
-    device: torch.device,
-    batch_size: int,
-    deltas: np.ndarray,
-    max_edges_per_batch: int = 65536,
-) -> None:
-    """Evaluate exact uncapped 2-hop counterfactual shifts with adaptive edge-budget chunking."""
-    if not indices:
-        return
-
-    total_edges = cache.total_edge_count()
-    is_decoupled = isinstance(model, ChannelDecoupledSignedHGT)
-    total_causal = cache.count_edges_for_rels(model.causal_rel_types) if is_decoupled else 0
-    total_struct = total_edges - total_causal if is_decoupled else 0
-
-    pos = 0
-    m = len(indices)
-    while pos < m:
-        chunk_idx: List[int] = []
-        edge_budget = 0
-        while pos < m and len(chunk_idx) < batch_size:
-            i = indices[pos]
-            c = int(dst_nodes[i])
-            ex = extra_edges[i] if extra_edges is not None else None
-            sk = skip_edges[i] if skip_edges is not None else None
-            est = max(
-                cache.estimate_local_2hop_edge_count(c),
-                cache.estimate_local_2hop_edge_count(c, extra_edge=ex, skip_edge=sk),
-            )
-            if chunk_idx and edge_budget + est > max_edges_per_batch:
-                break
-            chunk_idx.append(i)
-            edge_budget += est
-            pos += 1
-
-        chunk_dst = [int(dst_nodes[i]) for i in chunk_idx]
-        ex_chunk = [extra_edges[i] for i in chunk_idx] if extra_edges is not None else None
-        sk_chunk = [skip_edges[i] for i in chunk_idx] if skip_edges is not None else None
-
-        base_batch = cache.extract_local_2hop_tensors(chunk_dst, device=device, cap_neighbors=False)
-        base_batch = _align_batch_edge_presence(
-            base_batch,
-            model,
-            has_any_edges=(total_edges > 0),
-            has_struct_edges=(total_struct > 0),
-            has_causal_edges=(total_causal > 0),
-        )
-        base_logits, _ = model.forward_subgraph(**base_batch)
-
-        pert_batch = cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device, cap_neighbors=False
-        )
-        # Check if any edit could leave the entire graph with 0 edges (or 0 struct/causal edges)
-        if is_decoupled:
-            has_pert_struct = total_struct > 0 or any(
-                ex is not None and int(ex[1]) not in model.causal_rel_types for ex in (ex_chunk or [])
-            )
-            has_pert_causal = total_causal > 0 or any(
-                ex is not None and int(ex[1]) in model.causal_rel_types for ex in (ex_chunk or [])
-            )
-            has_pert_any = has_pert_struct or has_pert_causal
-        else:
-            has_pert_struct = False
-            has_pert_causal = False
-            has_pert_any = total_edges > 0 or any(ex is not None for ex in (ex_chunk or []))
-
-        pert_batch = _align_batch_edge_presence(
-            pert_batch,
-            model,
-            has_any_edges=has_pert_any,
-            has_struct_edges=has_pert_struct,
-            has_causal_edges=has_pert_causal,
-        )
-        pert_logits, _ = model.forward_subgraph(**pert_batch)
-
-        chunk_deltas = (pert_logits - base_logits).cpu().numpy()
-        for local_i, orig_i in enumerate(chunk_idx):
-            deltas[orig_i] = chunk_deltas[local_i]
+    return np.stack(outs, axis=0)
 
 
 @torch.no_grad()
