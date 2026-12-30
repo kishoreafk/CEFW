@@ -172,7 +172,7 @@ def audit_u0_per_study(
         for i in range(m)
     ]
     d_true = exact_counterfactual_logit_shifts(
-        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=128
+        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=512
     )
     e_mu_raw = (p_raw_np * mu_np).sum(axis=1)
     e_mu_cal = (p_cal_np * mu_np).sum(axis=1)

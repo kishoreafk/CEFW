@@ -650,23 +650,65 @@ def exact_counterfactual_logit_shifts(
     extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
-    batch_size: int = 128,
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
     model.eval()
     n = len(dst_nodes)
-    deltas = np.zeros(n, dtype=np.float32)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        chunk_dst = dst_nodes[start:end]
-        sk_chunk = skip_edges[start:end] if skip_edges is not None else None
-        ex_chunk = extra_edges[start:end] if extra_edges is not None else None
+    if n == 0 or (extra_edges is None and skip_edges is None):
+        return np.zeros(n, dtype=np.float32)
 
-        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
+    target_device = torch.device(device)
+    dst_arr = np.asarray(dst_nodes, dtype=np.int64)
+
+    # Identify active queries that actually have an extra_edge or skip_edge perturbation
+    active_idx = [
+        i for i in range(n)
+        if (extra_edges is not None and extra_edges[i] is not None)
+        or (skip_edges is not None and skip_edges[i] is not None)
+    ]
+    if not active_idx:
+        return np.zeros(n, dtype=np.float32)
+
+    active_arr = np.asarray(active_idx, dtype=np.int64)
+    active_dst = dst_arr[active_arr]
+
+    # Cache unperturbed base_logits once per unique active dst_node on device
+    uniq_dst, inv_idx = np.unique(active_dst, return_inverse=True)
+    base_logits_uniq = torch.empty(len(uniq_dst), dtype=torch.float32, device=target_device)
+    for start in range(0, len(uniq_dst), batch_size):
+        end = min(start + batch_size, len(uniq_dst))
+        base_batch = ego_cache.extract_local_2hop_tensors(uniq_dst[start:end], device=target_device)
+        bl, _ = model.forward_subgraph(**base_batch)
+        base_logits_uniq[start:end] = bl
+
+    inv_t = torch.from_numpy(inv_idx)
+    if target_device.type == "cuda":
+        inv_t = inv_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        inv_t = inv_t.to(target_device)
+    base_logits_active = base_logits_uniq[inv_t]
+
+    # Accumulate deltas on device and perform a single final .cpu().numpy() readback
+    deltas_t = torch.zeros(n, dtype=torch.float32, device=target_device)
+    active_idx_t = torch.from_numpy(active_arr)
+    if target_device.type == "cuda":
+        active_idx_t = active_idx_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        active_idx_t = active_idx_t.to(target_device)
+
+    m = len(active_idx)
+    for start in range(0, m, batch_size):
+        end = min(start + batch_size, m)
+        chunk_pos = active_idx[start:end]
+        chunk_dst = active_dst[start:end]
+        sk_chunk = [skip_edges[i] for i in chunk_pos] if skip_edges is not None else None
+        ex_chunk = [extra_edges[i] for i in chunk_pos] if extra_edges is not None else None
+
         pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
+            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=target_device
         )
-        base_logits, _ = model.forward_subgraph(**base_batch)
         pert_logits, _ = model.forward_subgraph(**pert_batch)
-        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
-    return deltas
+        deltas_t[active_idx_t[start:end]] = pert_logits - base_logits_active[start:end]
+
+    return deltas_t.cpu().numpy()
