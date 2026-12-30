@@ -326,12 +326,29 @@ def select_batch_greedy_diverse(
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
 
-    s = np.asarray(scores, dtype=np.float64)
-    s_std = np.std(s)
-    if s_std > 1e-10:
-        s_norm = np.clip((s - s.max()) / max(s_std * temperature, 1e-6), -30.0, 0.0)
-        p_pol = np.exp(s_norm)
-        p_pol /= p_pol.sum()
+    s = np.nan_to_num(
+        np.asarray(scores, dtype=np.float64),
+        nan=-np.inf,
+        posinf=1e12,
+        neginf=-np.inf,
+    )
+    finite_mask = np.isfinite(s)
+    if np.any(finite_mask):
+        s_fin = s[finite_mask]
+        s_std = float(np.std(s_fin))
+        s_max = float(np.max(s_fin))
+        if np.isfinite(s_std) and s_std > 1e-10:
+            p_pol = np.zeros(m, dtype=np.float64)
+            s_norm = np.clip((s_fin - s_max) / max(s_std * temperature, 1e-6), -30.0, 0.0)
+            p_fin = np.exp(s_norm)
+            p_fin_sum = float(p_fin.sum())
+            if p_fin_sum > 0.0 and np.isfinite(p_fin_sum):
+                p_pol[finite_mask] = p_fin / p_fin_sum
+            else:
+                p_pol = np.full(m, 1.0 / m, dtype=np.float64)
+        else:
+            p_pol = np.zeros(m, dtype=np.float64)
+            p_pol[finite_mask] = 1.0 / float(np.sum(finite_mask))
     else:
         p_pol = np.full(m, 1.0 / m, dtype=np.float64)
     pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
@@ -355,19 +372,20 @@ def select_batch_greedy_diverse(
     else:
         eff_scores = s.copy()
         for _ in range(n_exploit):
-            # Tie-break deterministically by index
-            pick = int(np.argmax(np.where(available, eff_scores, -np.inf)))
+            # Tie-break deterministically by index among available candidates
+            avail_idx = np.where(available)[0]
+            pick = int(avail_idx[int(np.argmax(eff_scores[avail_idx]))])
             chosen.append(pick)
             available[pick] = False
             g = int(dst_nodes[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
-            # Decay remaining edges touching gene g by diversity_rho
+            # Sign-safe decay for remaining edges touching gene g
             if diversity_rho > 0.0:
                 same_g = (dst_nodes == g) & available
-                eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
+                eff_scores[same_g] = s[same_g] - (1.0 - (diversity_rho ** c_new)) * np.abs(s[same_g])
             else:
-                eff_scores[(dst_nodes == g) & available] = -1e12
+                eff_scores[(dst_nodes == g) & available] = -np.inf
 
     if n_explore > 0:
         rem = np.where(available)[0]
@@ -520,31 +538,35 @@ def score_ecsc_queries(
             mu_tau = float(kth_vals.mean().item())
             var_tau = float(kth_vals.var(unbiased=False).item())
 
-    # Pass 2: exact closed-form E-CSC score
+    # Pass 2: exact closed-form baseline-subtracted E-CSC score
     eta_v = cand_logits_t[dst_pos_t]
     q_v = q_node_t[dst_pos_t]
-    # Current sign wrt calibrated target threshold (or current tau_k if use_tau_cal=False)
-    sgn_dir = torch.where(eta_v < mu_tau, torch.ones_like(eta_v), -torch.ones_like(eta_v))
+    # Current Top-K membership sign anchored strictly to observed tau_k
+    sgn_dir = torch.where(eta_v < tau_k, torch.ones_like(eta_v), -torch.ones_like(eta_v))
 
     p0 = torch.sigmoid(eta_v)
     m_amb_0 = F.relu(q_v - torch.maximum(p0, 1.0 - p0))
 
-    ecsc = torch.zeros(m, device=device, dtype=torch.float32)
-    for k_idx in (0, 2):
+    exp_p_cross_gain = torch.zeros(m, device=device, dtype=torch.float32)
+    exp_d_margin = torch.zeros(m, device=device, dtype=torch.float32)
+    for k_idx in (0, 1, 2):
         mu_k = pred_mu_t[:, k_idx] + rem_mu
         var_k = pred_sigma_t[:, k_idx].clamp(min=0.05).pow(2) + rem_var + var_tau
         sig_k = torch.sqrt(var_k.clamp(min=1e-4))
         z_arg = (sgn_dir * (eta_v + mu_k - mu_tau)) / sig_k
+        z_base = (sgn_dir * (eta_v + rem_mu - mu_tau)) / sig_k
         p_cross = torch.special.ndtr(z_arg)
+        p_cross_base = torch.special.ndtr(z_base)
+        exp_p_cross_gain = exp_p_cross_gain + pred_probs_t[:, k_idx] * (p_cross - p_cross_base)
 
         if include_margin:
             p_after = torch.sigmoid(eta_v + pred_mu_t[:, k_idx])
             m_amb_after = F.relu(q_v - torch.maximum(p_after, 1.0 - p_after))
-            d_margin = F.relu(m_amb_0 - m_amb_after)
-        else:
-            d_margin = 0.0
+            exp_d_margin = exp_d_margin + pred_probs_t[:, k_idx] * (m_amb_0 - m_amb_after)
 
-        ecsc = ecsc + pred_probs_t[:, k_idx] * (p_cross + d_margin)
+    ecsc = F.relu(exp_p_cross_gain)
+    if include_margin:
+        ecsc = ecsc + F.relu(exp_d_margin)
 
     scores = (ecsc * valid_t.float()).cpu().numpy()
     p_nn_out = (pred_probs_t[:, 0] + pred_probs_t[:, 2]).cpu().numpy()
