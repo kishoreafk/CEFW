@@ -12,6 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 CODE_FILES = [
+    "multi_gpu.py",
     "configs/proxy_replay.yaml",
     "configs/synthetic.yaml",
     "data/__init__.py",
@@ -49,6 +50,8 @@ def main() -> int:
     ap.add_argument("--nb-name", default="run_v4_gate.ipynb")
     ap.add_argument("--cmd-args", required=True, help="CLI args passed to run_v4_gates.py")
     ap.add_argument("--out-json", required=True, help="Filename written in reports/")
+    ap.add_argument("--machine-shape", default="NvidiaTeslaT4X2",
+                    help="Kaggle machine_shape (default: NvidiaTeslaT4X2; use NvidiaTeslaT4 for single T4)")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -56,7 +59,11 @@ def main() -> int:
     b64 = pack_cefw_tar_b64()
 
     cell_0 = f'''import base64, io, os, subprocess, sys, tarfile, glob, urllib.request, torch
-print("CUDA:", torch.cuda.is_available(), torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU")
+n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+print(f"CUDA available: {{torch.cuda.is_available()}} | device_count={{n_gpus}} | cpus={{os.cpu_count()}}")
+for i in range(n_gpus):
+    props = torch.cuda.get_device_properties(i)
+    print(f"  cuda:{{i}} -> {{props.name}} ({{props.total_memory / 1e9:.2f}} GB VRAM)")
 work = "/kaggle/working/proj"
 os.makedirs(work, exist_ok=True)
 raw = base64.b64decode("{b64}")
@@ -153,7 +160,7 @@ print("COPIED RESULT:", dst_j, os.path.getsize(dst_j), "bytes")
         "enable_gpu": True,
         "enable_tpu": False,
         "enable_internet": True,
-        "machine_shape": "NvidiaTeslaT4",
+        "machine_shape": args.machine_shape,
         "dataset_sources": [
             "kishore00afk/faim-t2d-open-overlays",
             "huynhnhuthuyk18hcm/primekg",

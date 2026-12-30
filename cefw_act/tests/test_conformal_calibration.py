@@ -28,8 +28,8 @@ def test_make_group_ids_shared_degree_cutoff():
     cutoff = compute_degree_cutoff(cal_deg)
     assert cutoff == pytest.approx(7.0)
 
-    cal_g, names = make_group_ids(cal_anc, cal_deg, np.zeros_like(cal_anc), deg_cutoff=cutoff)
-    cand_g, _ = make_group_ids(cand_anc, cand_deg, np.zeros_like(cand_anc), deg_cutoff=cutoff)
+    cal_g, names = make_group_ids(cal_anc, cal_deg, deg_threshold=cutoff)
+    cand_g, _ = make_group_ids(cand_anc, cand_deg, deg_threshold=cutoff)
 
     # Low degree is <= 7.0
     assert cal_g.tolist() == [1, 1, 3, 2, 0, 2]
@@ -38,8 +38,8 @@ def test_make_group_ids_shared_degree_cutoff():
 
     # Strongly shifted candidate degrees: without shared cutoff, deg=9 would be low_deg (median 15)
     shifted_cand_deg = np.array([9, 12, 18, 25])
-    cand_g_shared, _ = make_group_ids(cand_anc, shifted_cand_deg, np.zeros_like(cand_anc), deg_cutoff=cutoff)
-    cand_g_separate, _ = make_group_ids(cand_anc, shifted_cand_deg, np.zeros_like(cand_anc))
+    cand_g_shared, _ = make_group_ids(cand_anc, shifted_cand_deg, deg_threshold=cutoff)
+    cand_g_separate, _ = make_group_ids(cand_anc, shifted_cand_deg)
     # Under shared cutoff=7.0, all shifted candidates are high_deg (low_deg=0)
     assert cand_g_shared.tolist() == [0, 0, 2, 2]
     # Under default deg_cutoff=None (backward-compatible), separate median=15.0 splits them
@@ -88,33 +88,33 @@ def test_select_batch_with_eps_floor_monte_carlo(sampling_mode: str, batch_size:
         assert np.allclose(pi_sel[n_exploit:], float(n_exp) / float(m - n_exploit))
 
 
-@pytest.mark.parametrize("sampling_mode", ["greedy_floor", "exact_pi"])
 @pytest.mark.parametrize("batch_size,eps_greedy", [(5, 0.20), (4, 0.10), (1, 0.25)])
-def test_select_batch_greedy_diverse_monte_carlo(sampling_mode: str, batch_size: int, eps_greedy: float):
-    """Logged inclusion probabilities in select_batch_greedy_diverse match empirical frequencies."""
+def test_select_batch_greedy_diverse_monte_carlo(batch_size: int, eps_greedy: float):
+    """Logged first-draw probabilities in select_batch_greedy_diverse match empirical frequencies."""
     scores = np.array([5.0, 4.9, 4.5, 3.8, 3.2, 2.7, 2.1, 1.6, 1.1, 0.6, 0.2, -0.3])
     dst_nodes = np.array([10, 10, 10, 20, 20, 30, 30, 40, 50, 60, 70, 80])
     m = len(scores)
     rng = np.random.default_rng(54321)
     n_trials = 15000
 
-    counts = np.zeros(m, dtype=np.float64)
+    first_counts = np.zeros(m, dtype=np.float64)
     logged_sum = np.zeros(m, dtype=np.float64)
     logged_cnt = np.zeros(m, dtype=np.float64)
 
     for _ in range(n_trials):
         chosen, pi_sel = select_batch_greedy_diverse(
             scores, dst_nodes, batch_size=batch_size, eps_greedy=eps_greedy, temperature=0.5,
-            rng=rng, diversity_rho=0.5, sampling_mode=sampling_mode,
+            rng=rng, diversity_rho=0.5,
         )
         assert len(chosen) == batch_size
         assert len(np.unique(chosen)) == batch_size
-        assert np.all((pi_sel > 0.0) & (pi_sel <= 1.0 + 1e-12))
-        counts[chosen] += 1.0
-        logged_sum[chosen] += pi_sel
-        logged_cnt[chosen] += 1.0
+        assert np.all((pi_sel >= eps_greedy / float(m) - 1e-12) & (pi_sel <= 1.0 + 1e-12))
+        i0 = int(chosen[0])
+        first_counts[i0] += 1.0
+        logged_sum[i0] += pi_sel[0]
+        logged_cnt[i0] += 1.0
 
-    emp_freq = counts / float(n_trials)
+    emp_freq = first_counts / float(n_trials)
     mask = logged_cnt > 0
     mean_logged = logged_sum[mask] / logged_cnt[mask]
     assert np.allclose(emp_freq[mask], mean_logged, atol=0.015)
@@ -124,8 +124,6 @@ def test_select_batch_invalid_sampling_mode():
     rng = np.random.default_rng(0)
     with pytest.raises(ValueError, match="Unsupported sampling_mode"):
         select_batch_with_eps_floor(np.array([1.0, 2.0]), 1, 0.1, 0.5, rng, sampling_mode="bad")
-    with pytest.raises(ValueError, match="Unsupported sampling_mode"):
-        select_batch_greedy_diverse(np.array([1.0, 2.0]), np.array([0, 1]), 1, 0.1, 0.5, rng, sampling_mode="bad")
 
 
 @pytest.mark.parametrize("n_g", [10, 20, 40])
@@ -241,6 +239,6 @@ def test_mvcp_and_mondrian_ess_gated_shrinkage_and_finite_sample_denom():
     w_skew = np.ones(60, dtype=np.float64)
     w_skew[0] = 100.0  # ESS on group 0 drops well below 15
     q_mvcp_skew = tracker._compute_mvcp_quantiles(cal_scores, w_skew, cal_groups, cand_groups, q_base)
-    q0_unshrunk = weighted_conformal_quantile(sc_g0, w_skew[:30], 0.10, test_weight=float(np.mean(w_skew[:30])))
+    q0_unshrunk = weighted_conformal_quantile(sc_g0, w_skew[:30], 0.10, test_weight=1.0)
     assert q_mvcp_skew[0] > q0_unshrunk
     assert q_mvcp_skew[0] <= q_base

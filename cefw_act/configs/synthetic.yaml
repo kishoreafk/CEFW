@@ -29,9 +29,18 @@ base_scorer:
   num_heads: 4
   dropout: 0.15
   lr: 0.003
+  lr_schedule: cosine
+  lr_min: 0.0001
   weight_decay: 0.0005
   epochs: 40
   batch_size: 256
+  early_stopping_patience: 10
+  early_stopping_min_delta: 0.0001
+  split_fractions:
+    fit: 0.65
+    es: 0.15
+    cal: 0.10
+    eval: 0.10
 
 world_model:
   embed_dim: 96
