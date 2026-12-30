@@ -48,6 +48,11 @@ world_model:
   lambda_var: 1.0
   vicreg_var_coeff: 2.0
   vicreg_cov_coeff: 0.08
+  ens_epochs: 60
+  ens_batch_size: 512
+  ens_eval_every: 10
+  lambda_nll: 0.75
+  ens_val_nll_weight: 0.25
 
 jepa_baseline:
   embed_dim: 64
