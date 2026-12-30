@@ -18,7 +18,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from scipy.stats import wilcoxon
+from scipy.stats import norm, wilcoxon
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -28,19 +28,126 @@ from cefw_act.scripts.eval_g3_conformal_sweep import replay_trace_config, verify
 from cefw_act.scripts.run_v4_gates import strata_names_for
 
 
+def _safe_std(arr: np.ndarray, axis=None, ddof: int = 1):
+    a = np.asarray(arr, dtype=np.float64)
+    if axis is None:
+        if a.size <= ddof:
+            return 0.0
+        return float(np.std(a, ddof=ddof))
+    if a.shape[axis] <= ddof:
+        shape = list(a.shape)
+        del shape[axis]
+        return np.zeros(shape, dtype=np.float64)
+    return np.std(a, axis=axis, ddof=ddof)
+
+
+def _bca_bootstrap_ci(
+    diff: np.ndarray,
+    n_boot: int = 10000,
+    seed: int = 42,
+    alpha: float = 0.05,
+) -> tuple[float, float]:
+    """Efron (1987) bias-corrected and accelerated (BCa) bootstrap confidence interval."""
+    x = np.asarray(diff, dtype=np.float64)
+    n = len(x)
+    theta_hat = float(x.mean()) if n > 0 else 0.0
+    if n < 2 or np.all(np.abs(x - x[0]) <= 1e-12):
+        return theta_hat, theta_hat
+    rng = np.random.default_rng(seed)
+    bm = x[rng.integers(0, n, size=(n_boot, n))].mean(axis=1)
+    if np.all(np.abs(bm - bm[0]) <= 1e-12):
+        return float(bm[0]), float(bm[0])
+    prop_less = float(np.mean(bm < theta_hat))
+    prop_less = min(max(prop_less, 1.0 / (n_boot + 1)), n_boot / (n_boot + 1))
+    z0 = float(norm.ppf(prop_less))
+
+    jack = (x.sum() - x) / float(n - 1)
+    d_jack = jack.mean() - jack
+    denom = 6.0 * (float(np.sum(d_jack ** 2)) ** 1.5)
+    acc = float(np.sum(d_jack ** 3)) / denom if denom > 1e-15 else 0.0
+
+    adj_probs = []
+    for q in (alpha / 2.0, 1.0 - alpha / 2.0):
+        z_q = float(norm.ppf(q))
+        adj_denom = 1.0 - acc * (z0 + z_q)
+        if abs(adj_denom) < 1e-12:
+            adj_p = q
+        else:
+            adj_p = float(norm.cdf(z0 + (z0 + z_q) / adj_denom))
+        adj_probs.append(min(max(adj_p, 0.0), 1.0))
+    lo, hi = np.quantile(bm, adj_probs)
+    return float(lo), float(hi)
+
+
+def holm_bonferroni_adjust(p_values: np.ndarray) -> np.ndarray:
+    """Holm (1979) sequentially rejective FWER p-value adjustment."""
+    p = np.asarray(p_values, dtype=np.float64)
+    m = len(p)
+    if m == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(p, kind="mergesort")
+    p_sorted = p[order]
+    adj_sorted = np.minimum(1.0, np.maximum.accumulate((m - np.arange(m)) * p_sorted))
+    adj = np.empty(m, dtype=np.float64)
+    adj[order] = adj_sorted
+    return adj
+
+
+def bh_fdr_adjust(p_values: np.ndarray) -> np.ndarray:
+    """Benjamini & Hochberg (1995) FDR p-value adjustment."""
+    p = np.asarray(p_values, dtype=np.float64)
+    m = len(p)
+    if m == 0:
+        return np.array([], dtype=np.float64)
+    order = np.argsort(p, kind="mergesort")
+    p_sorted = p[order]
+    ranks = np.arange(1, m + 1, dtype=np.float64)
+    raw_bh = p_sorted * (m / ranks)
+    adj_sorted = np.minimum(1.0, np.minimum.accumulate(raw_bh[::-1])[::-1])
+    adj = np.empty(m, dtype=np.float64)
+    adj[order] = adj_sorted
+    return adj
+
+
+def apply_multiple_testing_correction(summary_by_disease: dict) -> int:
+    """Apply Holm-Bonferroni (FWER) and BH-FDR across all paired Wilcoxon tests."""
+    test_dicts = []
+    for s in summary_by_disease.values():
+        wm = s.get("wm_summary", {})
+        for k in ("delta_r10_vs_jepa", "rho_vs_jepa"):
+            if isinstance(wm.get(k), dict) and "wilcoxon_p" in wm[k]:
+                test_dicts.append(wm[k])
+        for comp in s.get("paired_cefw_canonical_vs", {}).values():
+            for m_dict in comp.values():
+                if isinstance(m_dict, dict) and "wilcoxon_p" in m_dict:
+                    test_dicts.append(m_dict)
+    if not test_dicts:
+        return 0
+    raw_p = np.array([float(d["wilcoxon_p"]) for d in test_dicts], dtype=np.float64)
+    p_holm = holm_bonferroni_adjust(raw_p)
+    p_bh = bh_fdr_adjust(raw_p)
+    for d, ph, pb in zip(test_dicts, p_holm, p_bh):
+        d["wilcoxon_p_holm"] = round(float(ph), 6)
+        d["wilcoxon_p_bh"] = round(float(pb), 6)
+    return len(test_dicts)
+
+
 def paired_stats(a: np.ndarray, b: np.ndarray, n_boot: int = 10000, seed: int = 42) -> dict:
     diff = np.asarray(a, dtype=np.float64) - np.asarray(b, dtype=np.float64)
     w = int((diff > 1e-12).sum())
     l = int((diff < -1e-12).sum())
     t = int(len(diff) - w - l)
-    p_val = float(wilcoxon(diff, alternative="two-sided").pvalue) if np.any(diff != 0) else 1.0
-    rng = np.random.default_rng(seed)
-    bm = diff[rng.integers(0, len(diff), size=(n_boot, len(diff)))].mean(axis=1)
-    lo, hi = np.quantile(bm, [0.025, 0.975])
+    if np.any(np.abs(diff) > 1e-12):
+        diff_clean = np.where(np.abs(diff) <= 1e-12, 0.0, diff)
+        p_val = float(wilcoxon(diff_clean, alternative="two-sided").pvalue)
+    else:
+        p_val = 1.0
+    lo, hi = _bca_bootstrap_ci(diff, n_boot=n_boot, seed=seed)
     return {
         "mean_diff": round(float(diff.mean()), 4),
         "ci95_lo": round(float(lo), 4),
         "ci95_hi": round(float(hi), 4),
+        "ci_method": "BCa",
         "wtl": f"{w}/{t}/{l}",
         "wilcoxon_p": round(p_val, 6),
     }
@@ -98,7 +205,7 @@ def summarize_locked(disease: str, data: dict) -> dict:
         "val_auroc_mean": round(float(val_auc.mean()), 4),
         "obs_val_nn_auc_mean": round(float(np.mean(obs_nn)), 4) if obs_nn else None,
         "T_out_loto_mean": round(float(t_outs.mean()), 4),
-        "T_out_loto_std": round(float(t_outs.std()), 4),
+        "T_out_loto_std": round(float(_safe_std(t_outs, ddof=1)), 4),
         "loto_nn_auc_mean": round(float(np.mean(loto_nn)), 4) if loto_nn else None,
         "u0_ece_nn_raw_mean": round(float(u0_ece_r.mean()), 4),
         "u0_ece_nn_Tout_mean": round(float(u0_ece_c.mean()), 4),
@@ -150,9 +257,18 @@ def summarize_locked(disease: str, data: dict) -> dict:
             gn: round(float(np.mean([e["final_group_coverages"][gn] for e in eps if gn in e["final_group_coverages"]])), 4)
             for gn in g_names
         }
+        per_seed_ws = np.array(
+            [
+                min(e["final_group_coverages"][gn] for gn in g_names if gn in e["final_group_coverages"])
+                if any(gn in e["final_group_coverages"] for gn in g_names)
+                else float(e["final_coverage"])
+                for e in eps
+            ],
+            dtype=np.float64,
+        )
         pol_agg[p] = {
             "aussc_j50_mean": round(float(np.mean([e["aussc_jaccard50"] for e in eps])), 4),
-            "aussc_j50_std": round(float(np.std([e["aussc_jaccard50"] for e in eps])), 4),
+            "aussc_j50_std": round(float(_safe_std(np.array([e["aussc_jaccard50"] for e in eps], dtype=np.float64), ddof=1)), 4),
             "aussc_kt50_mean": round(float(np.mean([e["aussc_kendall50"] for e in eps])), 4),
             "final_j50_mean": round(float(np.mean([e["final_jaccard50"] for e in eps])), 4),
             "final_p50_2612_mean": round(float(np.mean([e["final_precision50_2612"] for e in eps])), 4),
@@ -168,9 +284,12 @@ def summarize_locked(disease: str, data: dict) -> dict:
             "final_group_coverages_mean": fin_st,
             "worst_stratum_final_cov": round(min(fin_st.values()), 4),
             "worst_stratum_final_name": min(fin_st, key=fin_st.get),
+            "mean_per_seed_worst_stratum_cov": round(float(np.mean(per_seed_ws)), 4),
+            "std_per_seed_worst_stratum_cov": round(float(_safe_std(per_seed_ws, ddof=1)), 4),
+            "frac_seeds_below_0895": round(float(np.mean(per_seed_ws < 0.895)), 4),
             "mean_shortlist_size": round(float(np.mean([e["mean_shortlist_size"] for e in eps])), 2),
             "j50_curve_mean": [round(float(x), 4) for x in j_mat.mean(axis=0)],
-            "j50_curve_se": [round(float(x), 4) for x in (j_mat.std(axis=0) / np.sqrt(len(seeds)))],
+            "j50_curve_se": [round(float(x), 4) for x in (_safe_std(j_mat, axis=0, ddof=1) / np.sqrt(len(seeds)))],
             "cum_queried": [int(eps[0]["rounds"][r]["cum_queried"]) for r in range(n_rounds)],
         }
         if p != "cefw_canonical":
@@ -207,7 +326,7 @@ def summarize_locked(disease: str, data: dict) -> dict:
     pareto = []
     for a_eff in alphas:
         for g in gammas:
-            all_c, fin_c, all_sl = [], [], []
+            all_c, fin_c, all_sl, per_seed_ws = [], [], [], []
             fin_st_l = {gn: [] for gn in g_names}
             for s in seeds:
                 rep = replay_trace_config(data["per_seed"][s]["conformal_traces"]["cefw_canonical"], strata_names, False, g, a_eff)
@@ -215,9 +334,14 @@ def summarize_locked(disease: str, data: dict) -> dict:
                     all_c.append(rr["cov"])
                     all_sl.append(rr["shortlist_size"])
                 fin_c.append(rep["rounds"][-1]["cov"])
+                gcov = rep["rounds"][-1]["group_coverages"]
+                seed_gvals = []
                 for gn in g_names:
-                    if gn in rep["rounds"][-1]["group_coverages"]:
-                        fin_st_l[gn].append(rep["rounds"][-1]["group_coverages"][gn])
+                    if gn in gcov:
+                        fin_st_l[gn].append(gcov[gn])
+                        seed_gvals.append(gcov[gn])
+                per_seed_ws.append(min(seed_gvals) if seed_gvals else rep["rounds"][-1]["cov"])
+            per_seed_ws_arr = np.array(per_seed_ws, dtype=np.float64)
             fsm = {gn: round(float(np.mean(fin_st_l[gn])), 4) for gn in g_names}
             pareto.append({
                 "gamma": g,
@@ -225,11 +349,14 @@ def summarize_locked(disease: str, data: dict) -> dict:
                 "marginal_cov": round(float(np.mean(all_c)), 4),
                 "final_cov": round(float(np.mean(fin_c)), 4),
                 "worst_stratum_final_cov": round(min(fsm.values()), 4),
+                "mean_per_seed_worst_stratum_cov": round(float(np.mean(per_seed_ws_arr)), 4),
+                "std_per_seed_worst_stratum_cov": round(float(_safe_std(per_seed_ws_arr, ddof=1)), 4),
+                "frac_seeds_below_0895": round(float(np.mean(per_seed_ws_arr < 0.895)), 4),
                 "mean_shortlist_size": round(float(np.mean(all_sl)), 2),
                 "final_strata_mean": fsm,
             })
 
-    return {
+    summary = {
         "disease": disease,
         "num_seeds": len(seeds),
         "primary_alpha": 0.10,
@@ -249,6 +376,8 @@ def summarize_locked(disease: str, data: dict) -> dict:
         },
         "pareto_grid": pareto,
     }
+    apply_multiple_testing_correction({disease: summary})
+    return summary
 
 
 def make_figure(summary: dict, out_path: Path) -> None:
@@ -317,8 +446,8 @@ def make_figure(summary: dict, out_path: Path) -> None:
     a_diffs = [summary["ad"]["paired_cefw_canonical_vs"][k]["aussc_j50"]["mean_diff"] for k, _ in comps]
     a_err_lo = [a_diffs[i] - summary["ad"]["paired_cefw_canonical_vs"][comps[i][0]]["aussc_j50"]["ci95_lo"] for i in range(len(comps))]
     a_err_hi = [summary["ad"]["paired_cefw_canonical_vs"][comps[i][0]]["aussc_j50"]["ci95_hi"] - a_diffs[i] for i in range(len(comps))]
-    ax.barh(y_pos + h / 2, t_diffs, h, xerr=[t_err_lo, t_err_hi], capsize=2.5, color="#1f77b4", label="T2D (95% bootstrap CI)", error_kw=dict(lw=1.0, ecolor="#104060"))
-    ax.barh(y_pos - h / 2, a_diffs, h, xerr=[a_err_lo, a_err_hi], capsize=2.5, color="#e67e22", label="AD-NS (95% bootstrap CI)", error_kw=dict(lw=1.0, ecolor="#804000"))
+    ax.barh(y_pos + h / 2, t_diffs, h, xerr=[t_err_lo, t_err_hi], capsize=2.5, color="#1f77b4", label="T2D (95% BCa CI)", error_kw=dict(lw=1.0, ecolor="#104060"))
+    ax.barh(y_pos - h / 2, a_diffs, h, xerr=[a_err_lo, a_err_hi], capsize=2.5, color="#e67e22", label="AD-NS (95% BCa CI)", error_kw=dict(lw=1.0, ecolor="#804000"))
     ax.axvline(0.0, color="#2c3e50", linestyle="--", linewidth=1.1)
     ax.set_yticks(y_pos)
     ax.set_yticklabels([lbl for _, lbl in comps], fontsize=8.3)
@@ -335,19 +464,19 @@ def make_figure(summary: dict, out_path: Path) -> None:
         for a_val, ls, mk, a_lbl in a_styles:
             pts = sorted([r for r in grid if r["alpha_eff"] == a_val], key=lambda r: r["mean_shortlist_size"])
             xs = [r["mean_shortlist_size"] for r in pts]
-            ys = [r["worst_stratum_final_cov"] for r in pts]
+            ys = [r["mean_per_seed_worst_stratum_cov"] for r in pts]
             ax.plot(xs, ys, linestyle=ls, marker=mk, markersize=4.0 if a_val == 0.10 else 3.2, linewidth=2.0 if a_val == 0.10 else 1.2,
                     color=base_col, alpha=0.95 if a_val == 0.10 else 0.55,
                     label=f"{d_lbl}: {a_lbl}" if a_val in (0.10, 0.085) else None)
             if a_val == 0.10:
                 p80 = [r for r in pts if r["gamma"] == 0.80][0]
-                ax.scatter([p80["mean_shortlist_size"]], [p80["worst_stratum_final_cov"]], s=135, marker="*",
+                ax.scatter([p80["mean_shortlist_size"]], [p80["mean_per_seed_worst_stratum_cov"]], s=135, marker="*",
                            color="#27ae60", edgecolor="#1a5e35", linewidth=0.8, zorder=6)
                 ax.annotate(
-                    f"{d_lbl} primary\n(γ=0.80, α=0.10)\nws={p80['worst_stratum_final_cov']:.3f}",
-                    xy=(p80["mean_shortlist_size"], p80["worst_stratum_final_cov"]),
+                    f"{d_lbl} primary\n(γ=0.80, α=0.10)\nws={p80['mean_per_seed_worst_stratum_cov']:.3f}",
+                    xy=(p80["mean_shortlist_size"], p80["mean_per_seed_worst_stratum_cov"]),
                     xytext=(p80["mean_shortlist_size"] - 8.5 if dn == "t2d" else p80["mean_shortlist_size"] + 0.5,
-                            p80["worst_stratum_final_cov"] + 0.011 if dn == "t2d" else p80["worst_stratum_final_cov"] - 0.013),
+                            p80["mean_per_seed_worst_stratum_cov"] + 0.011 if dn == "t2d" else p80["mean_per_seed_worst_stratum_cov"] - 0.013),
                     fontsize=6.5, fontweight="bold", color="#1b5e36",
                     arrowprops=dict(arrowstyle="->", color="#27ae60", lw=0.9),
                     bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#27ae60", lw=0.6, alpha=0.92),
@@ -355,7 +484,7 @@ def make_figure(summary: dict, out_path: Path) -> None:
                 )
     ax.axhline(0.90, color="#2c3e50", linestyle="--", linewidth=1.0, label="Nominal target 1 − α = 0.90")
     ax.set_xlabel("Mean Conformal Shortlist Size (out of 350 Candidates)")
-    ax.set_ylabel("Final-Round Worst-Stratum Mean Coverage")
+    ax.set_ylabel("Mean Per-Seed Worst-Stratum Coverage")
     ax.set_title(r"(d) Coverage–Shortlist Pareto Trade-off ($\alpha = 0.10$ Primary vs. Appendix $\alpha_{\mathrm{eff}}$)")
     ax.grid(alpha=0.25, linestyle="--")
     ax.legend(loc="lower right", frameon=True, fontsize=6.9)
@@ -367,31 +496,43 @@ def make_figure(summary: dict, out_path: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--t2d-json", default="/home/antigravity/cefw_act/reports/canon_t2d_15seed.json")
-    ap.add_argument("--ad-json", default="/home/antigravity/cefw_act/reports/canon_ad_15seed.json")
-    ap.add_argument("--out-json", default="/home/antigravity/cefw_act/reports/canonical_locked_summary.json")
-    ap.add_argument("--out-fig", default="/home/antigravity/cefw_act/reports/v4_canonical_locked_summary.png")
+    ap.add_argument("--t2d-json", default=str(ROOT / "cefw_act/reports/canon_t2d_15seed.json"))
+    ap.add_argument("--ad-json", default=str(ROOT / "cefw_act/reports/canon_ad_15seed.json"))
+    ap.add_argument("--out-json", default=str(ROOT / "cefw_act/reports/canonical_locked_summary.json"))
+    ap.add_argument("--out-fig", default=str(ROOT / "cefw_act/reports/v4_canonical_locked_summary.png"))
     args = ap.parse_args()
 
     out = {}
     for dn, p in [("t2d", Path(args.t2d_json)), ("ad", Path(args.ad_json))]:
         data = json.loads(p.read_text())
-        s = summarize_locked(dn, data)
-        out[dn] = s
+        out[dn] = summarize_locked(dn, data)
+
+    n_mtc = apply_multiple_testing_correction(out)
+    print(f"Applied Holm-Bonferroni & BH-FDR across full family of {n_mtc} paired Wilcoxon tests.")
+
+    for dn, s in out.items():
         wm = s["wm_summary"]
         print(f"\n=== LOCKED CANONICAL SUMMARY: {dn.upper()} (n={s['num_seeds']}, {s['elapsed_sec']}s, VRAM={s['peak_vram_gb']} GB) ===")
         print(f"  valAUC={wm['val_auroc_mean']:.4f} | obs_nnAUC={wm['obs_val_nn_auc_mean']} | T_out_loto={wm['T_out_loto_mean']:.3f}±{wm['T_out_loto_std']:.3f} (LOTO nnAUC={wm['loto_nn_auc_mean']})")
         print(f"  U_0 ECE_nn: {wm['u0_ece_nn_raw_mean']:.4f}->{wm['u0_ece_nn_Tout_mean']:.4f} | NLL_3c: {wm['u0_nll_3c_raw_mean']:.4f}->{wm['u0_nll_3c_Tout_mean']:.4f}")
-        print(f"  dR@10 (oracle): {wm['ens_delta_r10_mean']:.4f} vs JEPA {wm['jepa_delta_r10_mean']:.4f} ({wm['delta_r10_ratio']}x, p={wm['delta_r10_vs_jepa']['wilcoxon_p']:.5f}) | rho (oracle): {wm['ens_rho_mean']:.4f} vs {wm['jepa_rho_mean']:.4f} | rho_exp (blind): {wm['ens_rho_expected_mean']} vs {wm['jepa_rho_expected_mean']} | RMSE: {wm['det_rmse_mean']:.4f}->{wm['ens_rmse_mean']:.4f} ({wm['rmse_rel_change_pct']}%) | r(|e|,σ)={wm['ens_r_err_sigma_mean']:.4f}")
+        print(
+            f"  dR@10: {wm['ens_delta_r10_mean']:.4f} vs JEPA {wm['jepa_delta_r10_mean']:.4f} ({wm['delta_r10_ratio']}x, "
+            f"p={wm['delta_r10_vs_jepa']['wilcoxon_p']:.5f}, p_holm={wm['delta_r10_vs_jepa']['wilcoxon_p_holm']:.5f}, p_bh={wm['delta_r10_vs_jepa']['wilcoxon_p_bh']:.5f}) | "
+            f"rho: {wm['ens_rho_mean']:.4f} vs {wm['jepa_rho_mean']:.4f} | RMSE: {wm['det_rmse_mean']:.4f}->{wm['ens_rmse_mean']:.4f} ({wm['rmse_rel_change_pct']}%) | r(|e|,σ)={wm['ens_r_err_sigma_mean']:.4f}"
+        )
         print(f"  conformal checks: {s['conformal_checks']}")
-        print(f"  {'Policy':<22} {'AUSSC':>7} {'KT50':>6} {'FinJ':>6} {'t50W':>6} {'P@50':>6} {'Clin':>5} {'Cov':>6} {'WS_f':>6} {'SL':>5} | CAN vs p (diff, WTL, p)")
+        print(f"  {'Policy':<22} {'AUSSC':>7} {'KT50':>6} {'FinJ':>6} {'t50W':>6} {'P@50':>6} {'Clin':>5} {'Cov':>6} {'WS_ps':>6} {'WS_f':>6} {'SL':>5} | CAN vs p (diff, WTL, p / p_bh)")
         for p_name, pa in s["policy_aggregate"].items():
             vp = s["paired_cefw_canonical_vs"].get(p_name)
-            vs = f"{vp['aussc_j50']['mean_diff']:+.4f} {vp['aussc_j50']['wtl']} p={vp['aussc_j50']['wilcoxon_p']:.5f}" if vp else "(canonical)"
+            vs = (
+                f"{vp['aussc_j50']['mean_diff']:+.4f} {vp['aussc_j50']['wtl']} "
+                f"p={vp['aussc_j50']['wilcoxon_p']:.5f} (bh={vp['aussc_j50']['wilcoxon_p_bh']:.5f})"
+                if vp else "(canonical)"
+            )
             print(
                 f"  {p_name:<22} {pa['aussc_j50_mean']:7.4f} {pa['aussc_kt50_mean']:6.4f} {pa['final_j50_mean']:6.4f} "
                 f"{pa['final_t50W_mean']:6.4f} {pa['final_p50_2612_mean']:6.4f} {pa['final_clin_at50_mean']:5.2f} "
-                f"{pa['mean_cov']:6.4f} {pa['worst_stratum_final_cov']:6.4f} {pa['mean_shortlist_size']:5.1f} | {vs}"
+                f"{pa['mean_cov']:6.4f} {pa['mean_per_seed_worst_stratum_cov']:6.4f} {pa['worst_stratum_final_cov']:6.4f} {pa['mean_shortlist_size']:5.1f} | {vs}"
             )
 
     Path(args.out_json).write_text(json.dumps(out, indent=2))

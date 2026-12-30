@@ -477,7 +477,8 @@ class RealT2Dv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:
@@ -851,7 +852,8 @@ class RealADv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:
