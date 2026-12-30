@@ -38,6 +38,7 @@ from cefw_act.models.edit_world_model import (
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.acquisition.witness_policy import score_cefw_act_queries
+from cefw_act.reproducibility import split_train_val_genes
 
 
 def get_mem_stats() -> dict:
