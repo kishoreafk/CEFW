@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -100,46 +101,25 @@ class RealT2DProxyReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        # Deduplicate gnomAD by Ensembl gene_id
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        # Keep genes present in Open Targets 26.09/26.12 AND eQTL r8 AND Pan-UKBB
-        common_ids = sorted(
-            set(ot["targetId"].to_list())
-            & set(eq["gene_id"].to_list())
-            & set(pan["gene_id"].to_list())
+        universe = select_temporal_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            pan=pan,
+            min_gnomad_genes=2000,
         )
-        # Keep genes that also have gnomAD v4.1 metrics when possible
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_with_gn = [g for g in common_ids if g in gn_set]
-        if len(common_with_gn) >= 2000:
-            common_ids = common_with_gn
-
-        # Prioritize informative genes with real eQTL multi-tissue presence + OT 26.09/26.12 coverage
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        joined_meta = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        if len(joined_meta) > self.max_genes:
-            # Take mix: top multi-tissue genes + stratified sample of newly added 26.12 targets
-            new_2612 = joined_meta.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined_meta.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined_meta = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
-
-        self.gene_ids = joined_meta["targetId"].to_list()
-        self.gene_symbols = joined_meta["symbol"].to_list()
+        joined_meta = universe.joined
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         # Nodes: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel, T2D_disease]
         self.num_tissues = len(self.all_tissues)

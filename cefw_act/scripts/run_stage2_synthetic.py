@@ -71,6 +71,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 
 
 def jaccard_topk(a: np.ndarray, b: np.ndarray, k: int = 50) -> float:
@@ -153,15 +154,16 @@ def eval_oracle_posthoc_world_models(
         # JEPA
         jzv = jepa.encode(xvt); jzu = jepa.encode(xut); jzf = jepa.target_encoder(xvft)
         jzm_tgt = jepa.target_encoder(xvt)
-        jzp = jepa.predict_latent(jzv, jzu, rt, at)
-        jdh = jepa.probe_delta(jzp - jzv).squeeze(-1).cpu().numpy()
+        jzp = jepa.predict_latent(jzv, jzu, rt, at, ot)
+        jdz = jzp - jzm_tgt
+        jdh = jepa.probe_delta(jdz).squeeze(-1).cpu().numpy()
         jfeat = torch.cat([jzv, jzu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
         jacc = float(((jepa.probe_outcome(jfeat).argmax(dim=-1).cpu().numpy() - 1) == outs).mean())
         j_rho = float(spearmanr(jdh, d_true).statistic) if np.std(jdh) > 1e-8 else 0.0
         if np.isnan(j_rho):
             j_rho = 0.0
         j_r10 = compute_retrieval_recall_at_k(
-            (jzp - jzv).cpu().numpy()[nn_m][:300],
+            jdz.cpu().numpy()[nn_m][:300],
             (jzf - jzm_tgt).cpu().numpy()[nn_m][:300],
             k=10,
         )
@@ -224,12 +226,13 @@ def run_policy_episode(
     )
     cp_tracker.reset(len(oracle.cal_genes))
 
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
     cal_groups, group_names = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes))
+        oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes))
+        oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh
     )
 
     rounds = int(cfg["acquisition"]["rounds"])
@@ -280,11 +283,14 @@ def run_policy_episode(
     # Round 0 snapshot (before any queries)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-    dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+    cp_tracker.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp_tracker.calibrate_and_evaluate(
         cal_logits, oracle.true_label[oracle.cal_genes], cal_groups,
         cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-        round_idx=0, group_names=group_names, cand_shift_weights=dr_w,
+        round_idx=0, group_names=group_names, cand_shift_weights=None,
     )
     log_round(0, snap, cand_logits, {"surrogate_shift_corr": None})
 
@@ -362,15 +368,21 @@ def run_policy_episode(
                 device=device,
             )
 
-        # Update propensity importance weights & recompute logits + conformal shortlist
-        cp_tracker.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        # Refresh Mondrian strata & update density-ratio weights + conformal shortlist
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-        dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+        cp_tracker.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp_tracker.calibrate_and_evaluate(
             cal_logits, oracle.true_label[oracle.cal_genes], cal_groups,
             cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-            round_idx=t, group_names=group_names, cand_shift_weights=dr_w,
+            round_idx=t, group_names=group_names, cand_shift_weights=None,
         )
         log_round(t, snap, cand_logits, {"surrogate_shift_corr": surr_corr})
 
@@ -462,14 +474,17 @@ def main() -> int:
         )
         print(f"  Scorer G_0 val: {scorer_metrics} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}")
 
-        # Build offline masked-edge replay dataset from G_0 ONLY (train + cal genes)
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        # Build offline masked-edge replay dataset from G_0 ONLY (train genes strictly)
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_cache_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.disease_offset),
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4500,
             neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+            forbidden_genes=forbidden_genes,
         )
 
         # 1) CEFW-Act World Model
