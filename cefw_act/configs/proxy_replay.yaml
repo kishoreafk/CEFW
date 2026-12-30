@@ -2,6 +2,7 @@
 # Real open-access sources: PrimeKG / OpenBioLink + eQTL Catalogue r8 + Open Targets 26.09->26.12 + Pan-UKBB EUR/CSA
 seed: 42
 seeds: [42, 123, 2026]
+use_amp: true
 
 data:
   cache_dir: cache/proxy_replay
@@ -33,9 +34,12 @@ base_scorer:
   num_heads: 4
   dropout: 0.15
   lr: 0.003
+  lr_schedule: cosine
+  lr_min: 0.0001
   weight_decay: 0.0005
   epochs: 40
   batch_size: 256
+  use_amp: true
 
 world_model:
   embed_dim: 64
@@ -61,6 +65,7 @@ jepa_baseline:
   ema_momentum: 0.996
   epochs: 35
   batch_size: 256
+  use_amp: true
 
 conformal:
   alpha: 0.10
