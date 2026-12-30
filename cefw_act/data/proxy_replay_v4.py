@@ -1,8 +1,8 @@
 """Stage 3 v4 Zero-Leakage Replay Oracles (T2D + AD) with:
   1. Explicit relation separation:
-       - REL_GENE_GENE    = 0  (PrimeKG PPI — structural unsigned)
-       - REL_GENE_TISSUE  = 1  (eQTL Catalogue SuSiE — causal signed)
-       - REL_GENE_DISEASE = 2  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_TISSUE  = 0  (eQTL Catalogue SuSiE — causal signed)
+       - REL_GENE_DISEASE = 1  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_GENE    = 2  (PrimeKG PPI — structural unsigned)
        - REL_GENE_CTX     = 3  (PrimeKG non-target disease/pathway/drug — structural unsigned)
      so ChannelDecoupledSignedHGT normalizes causal signed edges strictly by causal degree
      (never total PrimeKG degree), eliminating degree dilution.

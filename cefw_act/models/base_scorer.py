@@ -16,7 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
 
 
 class SignedHGTLayer(nn.Module):
@@ -77,37 +77,35 @@ class SignedHGTLayer(nn.Module):
         edge_beta: torch.Tensor,
     ) -> torch.Tensor:
         N = h.shape[0]
-        if edge_src.numel() == 0:
-            return self.norm2(h + self.dropout(self.ffn(h)))
-
-        h_typed = h + self.node_type_bias(node_type)
-        Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        V = self.v_proj(h_typed)
-
-        edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
-
-        # Attention score using magnitude of beta (sign modulates message direction)
-        q_e = Q[edge_dst]
-        k_e = K[edge_src]
-        att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
-        att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
-        # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
-        # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
-        att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
-
-        # Signed message preserves both source features and direct edge polarity
-        signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
-        src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
-        msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
-        msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
-        msg = self.dropout(msg)
-
         agg = torch.zeros_like(h)
-        agg.index_add_(0, edge_dst, msg)
-        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
-        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
-        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+        if edge_src.numel() > 0:
+            h_typed = h + self.node_type_bias(node_type)
+            Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            V = self.v_proj(h_typed)
+
+            edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
+
+            # Attention score using magnitude of beta (sign modulates message direction)
+            q_e = Q[edge_dst]
+            k_e = K[edge_src]
+            att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
+            att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+            # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
+            # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
+            att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
+
+            # Signed message preserves both source features and direct edge polarity
+            signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
+            src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
+            msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
+            msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
+            msg = self.dropout(msg)
+
+            agg.index_add_(0, edge_dst, msg)
+            deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+            deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
         h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
@@ -214,7 +212,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
         num_node_types: int = 3,
         num_rel_types: int = 4,
         num_ancestries: int = 2,
-        causal_rel_types: Sequence[int] = (1, 2),
+        causal_rel_types: Sequence[int] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         dropout: float = 0.15,
     ):
         super().__init__()
