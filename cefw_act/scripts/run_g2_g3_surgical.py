@@ -64,6 +64,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_ensemble,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import (
     jaccard_topk,
     kendall_topk,
@@ -507,7 +508,7 @@ def run_surgical_episode(
     save_trace: bool = False,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
     ego_cache = make_ego_cache(oracle, cfg)
 
     alpha = float(cfg["conformal"]["alpha"])
@@ -652,6 +653,7 @@ def run_surgical_episode(
                 outcome_temp=float(pol_cfg.get("outcome_temp", 1.0)),
                 uniform_nonnull=bool(pol_cfg.get("uniform_nonnull", False)),
                 use_rem_var_only=bool(pol_cfg.get("use_rem_var_only", False)),
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=div_rho
@@ -804,6 +806,7 @@ def main() -> int:
     print(f"\n=== [SURGICAL G2/G3] disease={disease.upper()} seeds={seeds} device={device} ===", flush=True)
     t0 = time.perf_counter()
 
+    seed_all(seeds[0])
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
     gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
@@ -811,7 +814,7 @@ def main() -> int:
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
-        np.random.seed(seed); torch.manual_seed(seed)
+        seed_all(seed)
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
         ego_0 = make_ego_cache(oracle, cfg)
 

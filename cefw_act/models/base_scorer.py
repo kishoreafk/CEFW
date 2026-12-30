@@ -523,19 +523,30 @@ def predict_mc_dropout_probs(
     node_indices: np.ndarray,
     device: torch.device,
     mc_samples: int = 8,
+    seed: Optional[int] = None,
 ) -> np.ndarray:
     """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
-    model.train()  # activates dropout only; requires_grad remains False
-    g = build_full_graph_tensors(node_features, node_type, edges, device)
-    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
+    dev = torch.device(device)
+    g = build_full_graph_tensors(node_features, node_type, edges, dev)
+    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(dev)
+    fork_devices = [dev] if (dev.type == "cuda" and torch.cuda.is_available()) else []
     outs = []
-    for _ in range(mc_samples):
-        logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-        )
-        outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
-    model.eval()
+    model.train()  # activates dropout only; requires_grad remains False
+    try:
+        with torch.random.fork_rng(devices=fork_devices):
+            if seed is not None:
+                seed_int = int(seed)
+                torch.manual_seed(seed_int)
+                if dev.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed_int)
+            for _ in range(mc_samples):
+                logits, _ = model.forward_subgraph(
+                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                )
+                outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
+    finally:
+        model.eval()
     return np.stack(outs, axis=0)
 
 

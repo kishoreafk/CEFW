@@ -71,6 +71,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 
 
 def jaccard_topk(a: np.ndarray, b: np.ndarray, k: int = 50) -> float:
@@ -195,7 +196,7 @@ def run_policy_episode(
 ) -> dict:
     """Execute one T-round closed-loop episode from identical G_0 for a single policy."""
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
@@ -306,7 +307,8 @@ def run_policy_episode(
             local_sel, pi_sel = select_batch_with_eps_floor(scores, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
             mc_p = predict_mc_dropout_probs(
-                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes,
+                device, mc_samples=8, seed=derive_seed(seed, policy_name, t),
             )
             scores = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(scores, batch_size, eps_g, temp, rng)
@@ -427,8 +429,7 @@ def main() -> int:
 
     for seed in seeds:
         print(f"\n=== Seed {seed} ===")
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        seed_all(seed)
 
         oracle = SyntheticConflictOracle(cfg["oracle"], seed=seed)
         ego_cache_0 = EgoSubgraphCache(

@@ -27,6 +27,7 @@ from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle, strata_names_for
 
 
@@ -47,6 +48,7 @@ def main() -> int:
     out = {}
     for disease in ["ad", "t2d"]:
         print(f"\n=== [DIAG] {disease.upper()} seeds={seeds} ===", flush=True)
+        seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], None, 0, None, None)
         pkg_c = base_o.primekg_meta
         gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
@@ -55,7 +57,7 @@ def main() -> int:
         pol_t50w = {p: [] for p in policies}
 
         for seed in seeds:
-            np.random.seed(seed); torch.manual_seed(seed)
+            seed_all(seed)
             oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
             ego_0 = make_ego_cache(oracle, cfg)
             scorer = ChannelDecoupledSignedHGT(
@@ -90,7 +92,7 @@ def main() -> int:
 
             for pol in policies:
                 oracle.reset_closed_loop()
-                rng = np.random.default_rng(seed + abs(hash(pol)) % 10000)
+                rng = np.random.default_rng(derive_seed(seed, pol))
                 ego_c = make_ego_cache(oracle, cfg)
                 cp = ConformalShortlistTracker(alpha=0.10, eps_min=0.05, tv_gamma=0.95, use_mvcp=False, use_mondrian_tv=True)
                 cp.reset(len(oracle.cal_genes))
@@ -108,25 +110,25 @@ def main() -> int:
                         sc = score_entropy_queries(q, oracle.cand_genes, cand_l)
                         sel, pi = select_batch_with_eps_floor(sc, 30, 0.05, 0.5, rng)
                     elif pol == "ecsc":
-                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True)
+                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, tau_seed=derive_seed(seed, pol, t))
                         sel, pi = select_batch_greedy_diverse(sc, q.dst, 30, 0.05, 0.5, rng, diversity_rho=0.5)
                     elif pol == "ecsc_nomargin":
-                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=False)
+                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=False, tau_seed=derive_seed(seed, pol, t))
                         sel, pi = select_batch_greedy_diverse(sc, q.dst, 30, 0.05, 0.5, rng, diversity_rho=0.5)
                     elif pol == "ecsc_taucal":
-                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=True, use_rem_rollout=False)
+                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=True, use_rem_rollout=False, tau_seed=derive_seed(seed, pol, t))
                         if t == 1 and seed == 42:
                             print(f"    [tau_cal r1] tau_0={info_d['tau_k_0']:.3f} mu_tau_cal={info_d['mu_tau_cal']:.3f} sd_tau_cal={info_d['sd_tau_cal']:.3f} (true_tau_full={tau_full:.3f})", flush=True)
                         sel, pi = select_batch_greedy_diverse(sc, q.dst, 30, 0.05, 0.5, rng, diversity_rho=0.5)
                     elif pol == "ecsc_taucal_rem":
-                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=True, use_rem_rollout=True)
+                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=True, use_rem_rollout=True, tau_seed=derive_seed(seed, pol, t))
                         sel, pi = select_batch_greedy_diverse(sc, q.dst, 30, 0.05, 0.5, rng, diversity_rho=0.5)
                     elif pol == "ecsc_rem_only":
-                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=False, use_rem_rollout=True)
+                        sc, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=True, use_tau_cal=False, use_rem_rollout=True, tau_seed=derive_seed(seed, pol, t))
                         sel, pi = select_batch_greedy_diverse(sc, q.dst, 30, 0.05, 0.5, rng, diversity_rho=0.5)
                     elif pol == "ecsc_sym_flip":
                         # Expected absolute probability of crossing tau_k (|P(in_after)-P(in_0)|) using calibrated tau_k
-                        sc_raw, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=False, use_tau_cal=True, use_rem_rollout=True)
+                        sc_raw, info_d = score_ecsc_queries(ens, ego_c, q, oracle.cand_genes, cand_l, snap.q_per_node, 50, device, include_margin=False, use_tau_cal=True, use_rem_rollout=True, tau_seed=derive_seed(seed, pol, t))
                         # Weight by gene's current proximity + predicted shift magnitude (pure EV of rank change)
                         g2p = {int(g): i for i, g in enumerate(oracle.cand_genes)}
                         ev = np.array([float(np.sum(info_d["pred_probs"][i] * np.abs(info_d["pred_mu"][i]))) for i in range(len(q))], dtype=np.float32)

@@ -63,6 +63,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 
 
 SEEDS_15 = [42, 123, 2026, 7, 99, 1, 2, 3, 5, 11, 13, 17, 19, 23, 29]
@@ -121,7 +122,7 @@ def run_episode(
     record_flips: bool = False,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,
@@ -238,7 +239,10 @@ def run_episode(
             sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
-            mc_p = predict_mc_dropout_probs(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8)
+            mc_p = predict_mc_dropout_probs(
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes,
+                device, mc_samples=8, seed=derive_seed(seed, policy_name, t),
+            )
             sc = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "jepa":
@@ -388,8 +392,7 @@ def main() -> int:
 
     all_seeds, wm_audits, all_flips = {}, [], []
     for si, seed in enumerate(seeds):
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        seed_all(seed)
         oracle = base_probe if seed == seeds[0] else RealADPrimeKGReplayOracle(
             ad_overlay_dir=ad_overlay_dir, gnomad_path=gnomad_path,
             primekg_dir=primekg_dir, gtex_path=gtex_path,

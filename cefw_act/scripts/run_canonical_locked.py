@@ -78,6 +78,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_g2_g3_surgical import (
     _sigmoid_np,
     _softmax_np,
@@ -322,22 +323,26 @@ def run_locked_episode(
     seed: int,
     zero_cols: Optional[List[int]],
     diversity_rho: float = 0.5,
-    primary_gamma: float = 0.80,
+    primary_gamma: Optional[float] = None,
+    use_mvcp: Optional[bool] = None,
+    use_mondrian_tv: Optional[bool] = None,
     save_trace: bool = False,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
     ego_raw = make_ego_cache(oracle, cfg)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 
     go_model = VariationalEIGProxy(ego_dim=ego_raw.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
     go_model.load_state_dict(go_init_state)
 
-    # Strictly nominal alpha = 0.10 with pure TV-decay gamma = 0.80 (ZERO ex-post alpha tuning!)
     alpha = float(cfg["conformal"]["alpha"])
+    eff_gamma = float(cfg["conformal"]["tv_gamma"] if primary_gamma is None else primary_gamma)
+    eff_use_mvcp = bool(cfg["conformal"].get("use_mvcp", False) if use_mvcp is None else use_mvcp)
+    eff_use_mondrian_tv = bool(cfg["conformal"].get("use_mondrian_tv", True) if use_mondrian_tv is None else use_mondrian_tv)
     cp = ConformalShortlistTracker(
-        alpha=alpha, eps_min=cfg["conformal"]["eps_min"], tv_gamma=primary_gamma,
-        use_mvcp=False, mvcp_eta=cfg["conformal"]["mvcp_eta"], use_mondrian_tv=True,
+        alpha=alpha, eps_min=cfg["conformal"]["eps_min"], tv_gamma=eff_gamma,
+        use_mvcp=eff_use_mvcp, mvcp_eta=cfg["conformal"]["mvcp_eta"], use_mondrian_tv=eff_use_mondrian_tv,
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
@@ -443,7 +448,10 @@ def run_locked_episode(
             sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
-            mc_p = predict_mc_dropout_probs(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8)
+            mc_p = predict_mc_dropout_probs(
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes,
+                device, mc_samples=8, seed=derive_seed(seed, policy_name, t),
+            )
             sc = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "jepa":
@@ -463,6 +471,7 @@ def run_locked_episode(
                 det_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -472,6 +481,7 @@ def run_locked_episode(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "cefw_ecsc_raw_taucal":
@@ -479,6 +489,7 @@ def run_locked_episode(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=True, use_rem_var_only=False, outcome_temp=1.0,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -490,6 +501,7 @@ def run_locked_episode(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -586,18 +598,58 @@ def run_locked_episode(
     return ep, trace
 
 
+def resolve_canonical_config(cfg: dict, args: argparse.Namespace) -> Tuple[dict, dict]:
+    """Resolve effective canonical parameters from YAML config with explicit CLI overrides."""
+    conformal_cfg = cfg.get("conformal", {})
+    wm_cfg = cfg.get("world_model", {})
+    go_cfg = cfg.get("go_cbed_baseline", {})
+
+    resolved = {
+        "tv_gamma": float(conformal_cfg.get("tv_gamma", 0.80)),
+        "use_mvcp": bool(conformal_cfg.get("use_mvcp", False)),
+        "use_mondrian_tv": bool(conformal_cfg.get("use_mondrian_tv", True)),
+        "loto_epochs": int(wm_cfg.get("loto_epochs", 35)),
+        "go_lr": float(go_cfg.get("lr", 0.003)),
+        "go_epochs": int(go_cfg.get("epochs", 30)),
+        "go_beta_kl": float(go_cfg.get("beta_kl", 0.05)),
+    }
+    overrides = {}
+    if getattr(args, "primary_gamma", None) is not None:
+        resolved["tv_gamma"] = float(args.primary_gamma)
+        overrides["primary_gamma"] = resolved["tv_gamma"]
+    if getattr(args, "use_mvcp", None) is not None:
+        resolved["use_mvcp"] = bool(args.use_mvcp)
+        overrides["use_mvcp"] = resolved["use_mvcp"]
+    if getattr(args, "use_mondrian_tv", None) is not None:
+        resolved["use_mondrian_tv"] = bool(args.use_mondrian_tv)
+        overrides["use_mondrian_tv"] = resolved["use_mondrian_tv"]
+    if getattr(args, "loto_epochs", None) is not None:
+        resolved["loto_epochs"] = int(args.loto_epochs)
+        overrides["loto_epochs"] = resolved["loto_epochs"]
+    if getattr(args, "go_epochs", None) is not None:
+        resolved["go_epochs"] = int(args.go_epochs)
+        overrides["go_epochs"] = resolved["go_epochs"]
+    return resolved, overrides
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=str(ROOT / "cefw_act/configs/canonical_locked.yaml"))
     ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
     ap.add_argument("--seeds", required=True)
     ap.add_argument("--out-name", required=True)
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
-    ap.add_argument("--primary-gamma", type=float, default=0.80)
-    ap.add_argument("--loto-epochs", type=int, default=35)
+    ap.add_argument("--primary-gamma", type=float, default=None)
+    ap.add_argument("--use-mvcp", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--use-mondrian-tv", action=argparse.BooleanOptionalAction, default=None)
+    ap.add_argument("--loto-epochs", type=int, default=None)
+    ap.add_argument("--go-epochs", type=int, default=None)
     args = ap.parse_args()
 
-    cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
+    cfg_path = Path(args.config)
+    cfg = yaml.safe_load(cfg_path.read_text())
+    eff, overrides = resolve_canonical_config(cfg, args)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     disease = args.disease
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
@@ -612,11 +664,17 @@ def main() -> int:
 
     print(
         f"\n=== [LOCKED CANONICAL] disease={disease.upper()} seeds={seeds} mask_cols={zero_cols} "
-        f"tissue_matched_neg=True primary_gamma={args.primary_gamma} alpha=0.10 device={device} ===",
+        f"config={cfg_path} tissue_matched_neg=True primary_gamma={eff['tv_gamma']} "
+        f"use_mvcp={eff['use_mvcp']} use_mondrian_tv={eff['use_mondrian_tv']} "
+        f"loto_epochs={eff['loto_epochs']} go_epochs={eff['go_epochs']} "
+        f"alpha={cfg['conformal']['alpha']} device={device} ===",
         flush=True,
     )
+    if overrides:
+        print(f"  [CLI OVERRIDES] {overrides}", flush=True)
     t0 = time.perf_counter()
 
+    seed_all(seeds[0])
     base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
     gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
@@ -624,9 +682,7 @@ def main() -> int:
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
-        np.random.seed(seed); torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
+        seed_all(seed)
 
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
         ego_raw_0 = make_ego_cache(oracle, cfg)
@@ -667,7 +723,7 @@ def main() -> int:
         # LOTO T_out strictly inside G_0 with matching tissue-matched neg_null
         t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
             oracle, ego_wm_0, allowed, cfg["world_model"], device,
-            seed=seed, loto_epochs=args.loto_epochs, tissue_matched_neg=True,
+            seed=seed, loto_epochs=eff["loto_epochs"], tissue_matched_neg=True,
         )
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
@@ -683,7 +739,8 @@ def main() -> int:
         go_model = VariationalEIGProxy(ego_dim=ego_raw_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
         go_model = train_go_cbed_proxy(
             go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
-            oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+            oracle.label_2609[oracle.train_genes],
+            {"lr": eff["go_lr"], "epochs": eff["go_epochs"], "beta_kl": eff["go_beta_kl"]}, device,
         )
         go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
@@ -698,7 +755,8 @@ def main() -> int:
                 t_out_loto=t_out_loto, t_scorer=t_scorer,
                 cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
                 device=device, seed=seed, zero_cols=zero_cols,
-                diversity_rho=args.diversity_rho, primary_gamma=args.primary_gamma,
+                diversity_rho=args.diversity_rho, primary_gamma=eff["tv_gamma"],
+                use_mvcp=eff["use_mvcp"], use_mondrian_tv=eff["use_mondrian_tv"],
                 save_trace=(pol in trace_pols),
             )
             pol_res[pol] = ep
@@ -740,8 +798,14 @@ def main() -> int:
         "disease": disease,
         "masked_cols": zero_cols,
         "tissue_matched_neg": True,
-        "primary_alpha": 0.10,
-        "primary_gamma": args.primary_gamma,
+        "config_path": str(cfg_path),
+        "cli_overrides": overrides,
+        "primary_alpha": float(cfg["conformal"]["alpha"]),
+        "primary_gamma": eff["tv_gamma"],
+        "use_mvcp": eff["use_mvcp"],
+        "use_mondrian_tv": eff["use_mondrian_tv"],
+        "loto_epochs": eff["loto_epochs"],
+        "go_epochs": eff["go_epochs"],
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),

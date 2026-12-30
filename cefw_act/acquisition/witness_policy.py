@@ -400,6 +400,7 @@ def score_ecsc_queries(
     outcome_temp: float = 1.0,
     uniform_nonnull: bool = False,
     use_rem_var_only: bool = False,
+    tau_seed: Optional[int] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -513,7 +514,8 @@ def score_ecsc_queries(
         if use_tau_cal:
             eta_full_mu = cand_logits_t + sum_mu
             eta_full_sd = torch.sqrt(sum_var.clamp(min=0.0))
-            gen = torch.Generator(device=device).manual_seed(0)
+            gen_seed = 0 if tau_seed is None else int(tau_seed)
+            gen = torch.Generator(device=device).manual_seed(gen_seed)
             eps = torch.randn((mc_tau_samples, n_c), generator=gen, device=device, dtype=torch.float32)
             samples = eta_full_mu.unsqueeze(0) + eta_full_sd.unsqueeze(0) * eps
             kth_vals = torch.topk(samples, k_ref, dim=1).values[:, -1]

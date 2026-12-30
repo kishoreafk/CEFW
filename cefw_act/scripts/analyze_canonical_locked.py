@@ -327,11 +327,12 @@ def make_figure(summary: dict, out_path: Path) -> None:
 
 
 def main() -> int:
+    default_reports_dir = Path(__file__).resolve().parents[1] / "reports"
     ap = argparse.ArgumentParser()
-    ap.add_argument("--t2d-json", default="/home/antigravity/cefw_act/reports/canon_t2d_15seed.json")
-    ap.add_argument("--ad-json", default="/home/antigravity/cefw_act/reports/canon_ad_15seed.json")
-    ap.add_argument("--out-json", default="/home/antigravity/cefw_act/reports/canonical_locked_summary.json")
-    ap.add_argument("--out-fig", default="/home/antigravity/cefw_act/reports/v4_canonical_locked_summary.png")
+    ap.add_argument("--t2d-json", default=str(default_reports_dir / "canon_t2d_15seed.json"))
+    ap.add_argument("--ad-json", default=str(default_reports_dir / "canon_ad_15seed.json"))
+    ap.add_argument("--out-json", default=str(default_reports_dir / "canonical_locked_summary.json"))
+    ap.add_argument("--out-fig", default=str(default_reports_dir / "v4_canonical_locked_summary.png"))
     args = ap.parse_args()
 
     out = {}
