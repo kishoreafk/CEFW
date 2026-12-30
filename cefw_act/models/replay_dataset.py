@@ -7,7 +7,7 @@ private oracle labels).
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -149,8 +149,44 @@ def _build_split_replay_data(
         a_id = int(node_ancestry[t_id])
         if (t_id, g_id, target_rel_type, a_id) in obs_key_set:
             continue
-        obs_key_set.add((t_id, g_id, target_rel_type, a_id))
-        neg_srcs.append(t_id); neg_dsts.append(g_id); neg_ancs.append(a_id)
+        n_neg_r = int(round(n_pos_r * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
+        if n_neg_r <= 0:
+            continue
+
+        if r_id == REL_GENE_TISSUE:
+            src_choices = np.arange(t_lo, t_hi, dtype=np.int64)
+        else:
+            # Strictly observed sources for this relation in G_0 (e.g., EUR GWAS panel; never U_0 panels)
+            obs_r_mask = (obs_edges.rel_type == r_id)
+            src_choices = np.unique(obs_edges.src[obs_r_mask]).astype(np.int64)
+        if len(src_choices) == 0:
+            continue
+
+        src_probs = None
+        if tissue_matched_neg:
+            pos_srcs_r = srcs[pos_mask_r]
+            s_counts = np.array([int(np.sum(pos_srcs_r == s)) for s in src_choices], dtype=np.float64)
+            if s_counts.sum() > 0:
+                src_probs = s_counts / s_counts.sum()
+
+        added_r = 0
+        attempts = 0
+        while added_r < n_neg_r and attempts < n_neg_r * 20:
+            attempts += 1
+            if src_probs is not None:
+                s_id = int(rng.choice(src_choices, p=src_probs))
+            else:
+                s_id = int(src_choices[int(rng.integers(0, len(src_choices)))])
+            g_id = int(rng.choice(allowed_dst_genes))
+            a_id = int(node_ancestry[s_id])
+            if (s_id, g_id, r_id, a_id) in obs_key_set:
+                continue
+            obs_key_set.add((s_id, g_id, r_id, a_id))
+            neg_srcs.append(s_id)
+            neg_dsts.append(g_id)
+            neg_rels_list.append(r_id)
+            neg_ancs.append(a_id)
+            added_r += 1
 
     neg_srcs_arr = np.array(neg_srcs, dtype=np.int64)
     neg_dsts_arr = np.array(neg_dsts, dtype=np.int64)

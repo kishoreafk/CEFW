@@ -1,8 +1,7 @@
-"""Targeted 15-seed AD Follow-up: Zero out the exact dim 9 (obs_t_counts) & dim 43 (node_ancestry)
-self-count shortcut slots strictly inside the world-model ego_x input (leaving ChannelDecoupledSignedHGT
-scorer, true delta_eta targets, and candidate/calibration sets 100% identical to v4).
+"""Targeted 15-seed AD Follow-up: Verify clean intrinsic oracle features (without static
+obs_deg, obs_t_counts, or graph-derived gene node_ancestry) and dynamic EgoSubgraphCache counts.
 
-Tests whether removing the AD replay self-count shortcut resolves:
+Tests whether removing graph-derived counts from static node_features resolves:
   1. obs_val nonnull_auc = 1.000 -> realistic (~0.70-0.85)
   2. ROSMAP_DLPFC U_0 p_nn collapse (0.140 vs 0.942, ECE_nn = 0.803)
   3. E-CSC* vs Entropy AUSSC_J50 / KT@50 / Final J@50 / t50W on AD (n=15)
@@ -26,9 +25,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
+from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, partition_train_genes, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.calibration import fit_loto_outcome_temp
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
@@ -48,10 +48,10 @@ def main() -> int:
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--loto-epochs", type=int, default=35)
+    add_num_gpus_arg(ap)
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     t0 = time.perf_counter()
 
@@ -60,13 +60,14 @@ def main() -> int:
     masked_cols = list(base_ego.summary_mask_cols)
     print(f"\n=== [AD NO-SHORTCUT CHECK] mask_cols={masked_cols} seeds={seeds} device={device} ===", flush=True)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
 
         scorer = ChannelDecoupledSignedHGT(
@@ -74,15 +75,17 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_es, tr_cal, tr_eval = partition_train_genes(
+            oracle.train_genes,
+            oracle.label_2609,
+            seed=seed,
+            split_fractions=cfg["base_scorer"].get("split_fractions"),
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_es, oracle.label_2609, cfg["base_scorer"], device,
         )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_cal, tr_eval, device)
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
@@ -147,20 +150,25 @@ def main() -> int:
         }
 
     elapsed = time.perf_counter() - t0
-    vram_gb = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
+    telemetry = gpu_telemetry_dict(pool_res)
     out = {
         "experiment": "ad_noshortcut_check",
         "masked_cols": masked_cols,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
-        "peak_vram_gb": round(vram_gb, 4),
         "peak_rss_gb": round(rss_gb, 4),
+        **telemetry,
         "per_seed": per_seed,
     }
     out_p = ROOT / "cefw_act/reports" / args.out_name
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(out))
-    print(f"Saved {out_p} ({out_p.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | VRAM={vram_gb:.4f} GB", flush=True)
+    print(
+        f"Saved {out_p} ({out_p.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | "
+        f"VRAM={telemetry['peak_vram_gb']:.4f} GB | per_gpu={telemetry['per_gpu_peak_vram_gb']}",
+        flush=True,
+    )
     return 0
 
 
