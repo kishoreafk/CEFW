@@ -7,7 +7,7 @@ private oracle labels).
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -31,6 +31,7 @@ def build_masked_edge_replay_data(
     neg_null_ratio: float = 0.35,
     val_frac: float = 0.20,
     target_rel_type: int = REL_GENE_TISSUE,
+    target_rel_types: Optional[Sequence[int]] = None,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
     degree_matched_neg: bool = True,
@@ -40,8 +41,11 @@ def build_masked_edge_replay_data(
 
     Also returns exact delta_eta shifts evaluated via the frozen SignedHGTScorer on
     bounded 2-hop ego-subgraphs (zero full-graph re-encoding, zero oracle leakage).
-    When tissue_matched_neg=True, samples unobserved non-edges per observed tissue
-    proportional to that tissue's observed positive frequency, preventing tissue-density
+    Supports multiple `target_rel_types` (e.g., `(REL_GENE_TISSUE, REL_GENE_DISEASE)`)
+    so observed disease-panel edges and matched negative `(observed_panel, gene)` pairs
+    train relation-specific embeddings without ever touching U_0.
+    When tissue_matched_neg=True, samples unobserved non-edges per observed source
+    proportional to that source's observed positive frequency, preventing density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
     When forbidden_genes is provided, raises ValueError if allowed_dst_genes overlaps
     forbidden_genes. Train/val splits are grouped deterministically by destination gene.
@@ -51,11 +55,13 @@ def build_masked_edge_replay_data(
     )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
+    rel_types = tuple(int(r) for r in target_rel_types) if target_rel_types is not None else (int(target_rel_type),)
+    rel_type_set = set(rel_types)
 
-    # Observed edges of the target relation incident to allowed training genes
+    # Observed edges of the target relation(s) incident to allowed train/cal genes
     cand_idx = [
         i for i in range(len(obs_edges))
-        if int(obs_edges.rel_type[i]) == target_rel_type and int(obs_edges.dst[i]) in allowed_set
+        if int(obs_edges.rel_type[i]) in rel_type_set and int(obs_edges.dst[i]) in allowed_set
     ]
     rng.shuffle(cand_idx)
     if len(cand_idx) > max_pos_edges:
@@ -107,7 +113,7 @@ def build_masked_edge_replay_data(
         # eta(G_0 \ {e} + e_flip) - eta(G_0 \ {e}) = [eta(G_0 \ {e} + e_flip) - eta(G_0)] - [eta(G_0 \ {e}) - eta(G_0)]
         d_swap = exact_counterfactual_logit_shifts(
             scorer, ego_cache, f_dsts.tolist(),
-            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512
+            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512, use_amp=use_amp
         )
         d_flip_true = (d_swap - neg_deltas[flip_sub]).astype(np.float32)
 
@@ -127,11 +133,10 @@ def build_masked_edge_replay_data(
         f_o = np.zeros(0, dtype=np.int64)
         d_flip_true = np.zeros(0, dtype=np.float32)
 
-    # Observed non-edges (negative sampling from unobserved (tissue, allowed_gene) pairs in G_0)
+    # Observed non-edges (negative sampling per observed relation from observed sources in G_0 only)
     obs_key_set = set(
         zip(obs_edges.src.tolist(), obs_edges.dst.tolist(), obs_edges.rel_type.tolist(), obs_edges.ancestry.tolist())
     )
-    n_neg = int(round(n_pos * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
     t_lo, t_hi = tissue_range
     t_choices = np.arange(t_lo, t_hi, dtype=np.int64)
     t_probs = None
@@ -162,12 +167,48 @@ def build_masked_edge_replay_data(
         a_id = int(node_ancestry[t_id])
         if (t_id, g_id, target_rel_type, a_id) in obs_key_set:
             continue
-        obs_key_set.add((t_id, g_id, target_rel_type, a_id))
-        neg_srcs.append(t_id); neg_dsts.append(g_id); neg_ancs.append(a_id)
+        n_neg_r = int(round(n_pos_r * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
+        if n_neg_r <= 0:
+            continue
+
+        if r_id == REL_GENE_TISSUE:
+            src_choices = np.arange(t_lo, t_hi, dtype=np.int64)
+        else:
+            # Strictly observed sources for this relation in G_0 (e.g., EUR GWAS panel; never U_0 panels)
+            obs_r_mask = (obs_edges.rel_type == r_id)
+            src_choices = np.unique(obs_edges.src[obs_r_mask]).astype(np.int64)
+        if len(src_choices) == 0:
+            continue
+
+        src_probs = None
+        if tissue_matched_neg:
+            pos_srcs_r = srcs[pos_mask_r]
+            s_counts = np.array([int(np.sum(pos_srcs_r == s)) for s in src_choices], dtype=np.float64)
+            if s_counts.sum() > 0:
+                src_probs = s_counts / s_counts.sum()
+
+        added_r = 0
+        attempts = 0
+        while added_r < n_neg_r and attempts < n_neg_r * 20:
+            attempts += 1
+            if src_probs is not None:
+                s_id = int(rng.choice(src_choices, p=src_probs))
+            else:
+                s_id = int(src_choices[int(rng.integers(0, len(src_choices)))])
+            g_id = int(rng.choice(allowed_dst_genes))
+            a_id = int(node_ancestry[s_id])
+            if (s_id, g_id, r_id, a_id) in obs_key_set:
+                continue
+            obs_key_set.add((s_id, g_id, r_id, a_id))
+            neg_srcs.append(s_id)
+            neg_dsts.append(g_id)
+            neg_rels_list.append(r_id)
+            neg_ancs.append(a_id)
+            added_r += 1
 
     neg_srcs = np.array(neg_srcs, dtype=np.int64)
     neg_dsts = np.array(neg_dsts, dtype=np.int64)
-    neg_rels = np.full(len(neg_srcs), target_rel_type, dtype=np.int64)
+    neg_rels = np.array(neg_rels_list, dtype=np.int64)
     neg_ancs = np.array(neg_ancs, dtype=np.int64)
     neg_o = np.zeros(len(neg_srcs), dtype=np.int64)
     neg_xv = ego_cache.get_ego_summaries(neg_dsts.tolist()) if len(neg_dsts) > 0 else np.zeros((0, ego_cache.ego_dim), dtype=np.float32)

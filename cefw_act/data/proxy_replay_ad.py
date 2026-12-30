@@ -26,13 +26,16 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
-from cefw_act.data.proxy_replay_v3 import (
-    _active_disk_cache_dir,
-    _atomic_write_pickle,
-    _hash_cache_key,
-    _zscore_cols,
-    load_gtex_v10_matrix,
+from cefw_act.data.inductive_pipeline import (
+    aggregate_train_only_node_features,
+    cap_primekg_context_edges,
+    fit_inductive_gtex_features,
+    select_inductive_gene_universe,
+    split_gene_universe,
+    train_only_quantile_labels,
+    zscore_train_only,
 )
+from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -180,21 +183,14 @@ def load_primekg_ad_stripped_context(
                 ctx_type[x_id] = tx
 
     ranked_ctx = sorted(
-        [(k, v) for k, v in ctx_adj.items() if len(v) >= 4],
-        key=lambda kv: -len(kv[1]),
+        [(k, sorted(set(v))) for k, v in ctx_adj.items() if len(set(v)) >= 4],
+        key=lambda kv: (-len(kv[1]), str(kv[0])),
     )[:max_context_nodes]
     ppi_list = sorted(ppi_pairs)
     if len(ppi_list) > max_ppi_edges:
         step = len(ppi_list) / float(max_ppi_edges)
         ppi_list = [ppi_list[int(i * step)] for i in range(max_ppi_edges)]
-    ctx_edges_out = []
-    for c_idx, (c_pkg, g_list) in enumerate(ranked_ctx):
-        for g in sorted(set(g_list)):
-            ctx_edges_out.append((c_idx, g, ctx_type[c_pkg]))
-            if len(ctx_edges_out) >= max_ctx_edges:
-                break
-        if len(ctx_edges_out) >= max_ctx_edges:
-            break
+    ctx_edges_out = cap_primekg_context_edges(ranked_ctx, ctx_type, max_ctx_edges)
 
     print(
         f"  [PrimeKG-AD] Stripped {n_stripped} direct AD edges across {len(ad_node_idx)} nodes ({ad_names[:6]}); "
@@ -252,30 +248,29 @@ class RealADPrimeKGReplayOracle:
         ot = pl.read_parquet(self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")
         eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
         gn = pl.read_parquet(self.gnomad_path)
-        universe = select_temporal_gene_universe(
+        joined = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=None,
             min_gnomad_genes=2500,
         )
-        joined = universe.joined
-        self.gene_ids = universe.gene_ids
-        self.gene_symbols = universe.gene_symbols
+
+        self.gene_ids = joined["targetId"].to_list()
+        self.gene_symbols = joined["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
 
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(
+            self.num_genes, self.num_candidates, self.num_cal_genes, self.rng
+        )
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_ad_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -286,21 +281,19 @@ class RealADPrimeKGReplayOracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Fit GTEx PCA-16 across 68 tissues strictly on train_genes (zero leakage!)
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        pca_t = PCA(n_components=n_comp, random_state=self.seed)
-        tissue_pca_all = _zscore_cols(pca_t.fit_transform(X_t_c).astype(np.float32))
-
-        pca_g = PCA(n_components=8, random_state=self.seed)
-        pca_g.fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_cols(pca_g.transform(gtex_mat).astype(np.float32))
-
-        expr_probs = np.maximum(gtex_mat, 0.0)
-        expr_denom = expr_probs.sum(axis=1, keepdims=True)
-        expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_cols((expr_w @ tissue_pca_all).astype(np.float32))
+        # Fit GTEx PCA-16 & gene PCA-8 strictly on observed tissues & train_genes (zero leakage!)
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+            gtex_mat=gtex_mat,
+            gtex_tissues=gtex_tissues,
+            t_to_col=t_to_col,
+            train_genes=self.train_genes,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            eqtl_to_gtex=AD_EQTL_TO_GTEX_V10,
+            seed=self.seed,
+            tissue_pca_dim=16,
+            gene_pca_dim=8,
+        )
 
         # Node layout: [genes | 8 AD eQTL tissues | PrimeKG non-AD ctx nodes]
         self.num_tissues = len(self.all_tissues)
@@ -337,18 +330,16 @@ class RealADPrimeKGReplayOracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
 
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, _thr_2612 = train_only_quantile_labels(score_2612, self.train_genes, 0.65)
+        self.label_2609, _thr_2609 = train_only_quantile_labels(score_2609, self.train_genes, 0.65)
 
         # Strictly ZERO-LEAKAGE features:
         # [gnomAD (9) | obs_tissue_count (1) | PrimeKG AD-stripped degs (6) | GTEx gene PCA-8 (8) |
         #  GTEx tissue-aligned PCA-16 (16) | node_type (3) | stratum (1) | obs_deg (1)] = 45 dims
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         gn_mat = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in gn_cols])
-        feat_base_z = _zscore_cols(np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]))  # 10
-        pkg_deg_z = _zscore_cols(pkg["pkg_deg_feats"])                                          # 6
+        feat_base_z = zscore_train_only(np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]), self.train_genes)  # 10
+        pkg_deg_z = zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)                                          # 6
 
         core_dim = 10 + 6 + 8 + 16  # 40
         self.feature_dim = core_dim + 5  # 45
@@ -376,7 +367,7 @@ class RealADPrimeKGReplayOracle:
             pl.col("beta").mean().alias("mean_beta"),
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -423,16 +414,18 @@ class RealADPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        for cid, glist in ctx_genes.items():
-            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
-        for t_name in self.obs_tissues:
-            nid = tissue_to_nid[t_name]
-            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
-            if m_t.sum() > 0:
-                self.node_features[nid, :16] = self.node_features[self.obs_edges_0.dst[m_t], :16].mean(axis=0)
-        train_mean_16 = self.node_features[self.train_genes, :16].mean(axis=0)
-        for t_name in self.heldout_tissues:
-            self.node_features[tissue_to_nid[t_name], :16] = train_mean_16
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.train_genes,
+            num_genes=self.num_genes,
+            core_dim=core_dim,
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=16,
+            ctx_genes=ctx_genes,
+        )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
