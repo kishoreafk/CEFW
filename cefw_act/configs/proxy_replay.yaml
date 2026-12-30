@@ -4,7 +4,7 @@ seed: 42
 seeds: [42, 123, 2026]
 
 data:
-  cache_dir: /home/antigravity/cefw_act/cache/proxy_replay
+  cache_dir: cache/proxy_replay
   # Primary real biological disease target benchmark: Type 2 Diabetes (MONDO_0005148)
   disease_efo: MONDO_0005148
   disease_name: "type 2 diabetes mellitus"

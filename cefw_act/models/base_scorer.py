@@ -8,6 +8,7 @@ adding a signed edge induces a faithful logit shift.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -16,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
 
 
 class SignedHGTLayer(nn.Module):
@@ -77,37 +78,35 @@ class SignedHGTLayer(nn.Module):
         edge_beta: torch.Tensor,
     ) -> torch.Tensor:
         N = h.shape[0]
-        if edge_src.numel() == 0:
-            return self.norm2(h + self.dropout(self.ffn(h)))
-
-        h_typed = h + self.node_type_bias(node_type)
-        Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        V = self.v_proj(h_typed)
-
-        edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
-
-        # Attention score using magnitude of beta (sign modulates message direction)
-        q_e = Q[edge_dst]
-        k_e = K[edge_src]
-        att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
-        att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
-        # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
-        # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
-        att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
-
-        # Signed message preserves both source features and direct edge polarity
-        signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
-        src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
-        msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
-        msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
-        msg = self.dropout(msg)
-
         agg = torch.zeros_like(h)
-        agg.index_add_(0, edge_dst, msg)
-        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
-        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
-        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+        if edge_src.numel() > 0:
+            h_typed = h + self.node_type_bias(node_type)
+            Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            V = self.v_proj(h_typed)
+
+            edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
+
+            # Attention score using magnitude of beta (sign modulates message direction)
+            q_e = Q[edge_dst]
+            k_e = K[edge_src]
+            att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
+            att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+            # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
+            # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
+            att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
+
+            # Signed message preserves both source features and direct edge polarity
+            signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
+            src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
+            msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
+            msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
+            msg = self.dropout(msg)
+
+            agg.index_add_(0, edge_dst, msg)
+            deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+            deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
         h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
@@ -162,7 +161,9 @@ class SignedHGTScorer(nn.Module):
         edge_sign: torch.Tensor,
         edge_beta: torch.Tensor,
         center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del split_edges
         h0 = self.in_proj(x) + self.node_type_emb(node_type)
         h1 = self.layer1(h0, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
         h2 = self.layer2(h1, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
@@ -214,7 +215,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
         num_node_types: int = 3,
         num_rel_types: int = 4,
         num_ancestries: int = 2,
-        causal_rel_types: Sequence[int] = (1, 2),
+        causal_rel_types: Sequence[int] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         dropout: float = 0.15,
     ):
         super().__init__()
@@ -322,6 +323,34 @@ class ChannelDecoupledSignedHGT(nn.Module):
         stats[:, 7] = sas_sum / denom
         return stats
 
+    def split_graph_edges(
+        self,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]:
+        """Pre-split graph edges into (structural_edges, causal_edges) tuples."""
+        if edge_src.numel() > 0:
+            c_mask = self._causal_mask(edge_rel)
+            s_mask = ~c_mask
+            struct_edges = (
+                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
+                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+            )
+            causal_edges = (
+                edge_src[c_mask], edge_dst[c_mask], edge_rel[c_mask],
+                edge_anc[c_mask], edge_sign[c_mask], edge_beta[c_mask],
+            )
+        else:
+            empty_l = edge_src
+            empty_f = edge_sign
+            struct_edges = (empty_l, empty_l, empty_l, empty_l, empty_f, empty_f)
+            causal_edges = (empty_l, empty_l, empty_l, empty_l, empty_f, empty_f)
+        return struct_edges, causal_edges
+
     def forward_subgraph(
         self,
         x: torch.Tensor,
@@ -333,28 +362,18 @@ class ChannelDecoupledSignedHGT(nn.Module):
         edge_sign: torch.Tensor,
         edge_beta: torch.Tensor,
         center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         N = x.shape[0]
         h0 = self.in_proj(x) + self.node_type_emb(node_type)
 
-        if edge_src.numel() > 0:
-            c_mask = self._causal_mask(edge_rel)
-            s_mask = ~c_mask
-            s_src, s_dst, s_rel, s_anc, s_sign, s_beta = (
-                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
-                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+        if split_edges is None:
+            split_edges = self.split_graph_edges(
+                edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
             )
-            c_src, c_dst, c_rel, c_anc, c_sign, c_beta = (
-                edge_src[c_mask], edge_dst[c_mask], edge_rel[c_mask],
-                edge_anc[c_mask], edge_sign[c_mask], edge_beta[c_mask],
-            )
-        else:
-            empty_l = edge_src
-            empty_f = edge_sign
-            s_src = s_dst = s_rel = s_anc = empty_l
-            s_sign = s_beta = empty_f
-            c_src = c_dst = c_rel = c_anc = empty_l
-            c_sign = c_beta = empty_f
+        (s_src, s_dst, s_rel, s_anc, s_sign, s_beta), (
+            c_src, c_dst, c_rel, c_anc, c_sign, c_beta
+        ) = split_edges
 
         # Pathway 1: Structural representation (PrimeKG PPI + non-disease ctx only)
         hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
@@ -524,6 +543,14 @@ def train_base_scorer(
     """
     model = model.to(device)
     g = build_full_graph_tensors(node_features, node_type, edges, device)
+    split_edges = (
+        model.split_graph_edges(
+            g["edge_src"], g["edge_dst"], g["edge_rel"],
+            g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
+        if hasattr(model, "split_graph_edges")
+        else None
+    )
     y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
     tr_idx = torch.from_numpy(train_genes.astype(np.int64)).to(device)
     va_idx = torch.from_numpy(val_genes.astype(np.int64)).to(device)
@@ -620,6 +647,7 @@ def train_base_scorer(
         logits, _ = model.forward_subgraph(
             g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
             g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            split_edges=split_edges,
         )
         probs = torch.sigmoid(logits).cpu().numpy()
     val_y = labels[val_genes]
@@ -654,10 +682,11 @@ def predict_logits(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run frozen base scorer on a graph snapshot and return (logits, hidden_emb) for node_indices."""
     model.eval()
-    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    g, split_edges = _get_cached_full_graph(node_features, node_type, edges, device, model=model)
     logits, h = model.forward_subgraph(
         g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
         g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        split_edges=split_edges,
     )
     idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
     return logits[idx_t].cpu().numpy(), h[idx_t].cpu().numpy()
@@ -684,10 +713,11 @@ def predict_mc_dropout_probs(
         logits, _ = model.forward_subgraph(
             g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
             g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            split_edges=split_edges,
         )
         outs.append(torch.sigmoid(logits[idx_t] / t_scale).cpu().numpy())
     model.eval()
-    return np.stack(outs, axis=0)
+    return torch.stack(outs, dim=0).cpu().numpy()
 
 
 @torch.no_grad()
@@ -698,23 +728,65 @@ def exact_counterfactual_logit_shifts(
     extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
-    batch_size: int = 128,
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
     model.eval()
     n = len(dst_nodes)
-    deltas = np.zeros(n, dtype=np.float32)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        chunk_dst = dst_nodes[start:end]
-        sk_chunk = skip_edges[start:end] if skip_edges is not None else None
-        ex_chunk = extra_edges[start:end] if extra_edges is not None else None
+    if n == 0 or (extra_edges is None and skip_edges is None):
+        return np.zeros(n, dtype=np.float32)
 
-        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
+    target_device = torch.device(device)
+    dst_arr = np.asarray(dst_nodes, dtype=np.int64)
+
+    # Identify active queries that actually have an extra_edge or skip_edge perturbation
+    active_idx = [
+        i for i in range(n)
+        if (extra_edges is not None and extra_edges[i] is not None)
+        or (skip_edges is not None and skip_edges[i] is not None)
+    ]
+    if not active_idx:
+        return np.zeros(n, dtype=np.float32)
+
+    active_arr = np.asarray(active_idx, dtype=np.int64)
+    active_dst = dst_arr[active_arr]
+
+    # Cache unperturbed base_logits once per unique active dst_node on device
+    uniq_dst, inv_idx = np.unique(active_dst, return_inverse=True)
+    base_logits_uniq = torch.empty(len(uniq_dst), dtype=torch.float32, device=target_device)
+    for start in range(0, len(uniq_dst), batch_size):
+        end = min(start + batch_size, len(uniq_dst))
+        base_batch = ego_cache.extract_local_2hop_tensors(uniq_dst[start:end], device=target_device)
+        bl, _ = model.forward_subgraph(**base_batch)
+        base_logits_uniq[start:end] = bl
+
+    inv_t = torch.from_numpy(inv_idx)
+    if target_device.type == "cuda":
+        inv_t = inv_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        inv_t = inv_t.to(target_device)
+    base_logits_active = base_logits_uniq[inv_t]
+
+    # Accumulate deltas on device and perform a single final .cpu().numpy() readback
+    deltas_t = torch.zeros(n, dtype=torch.float32, device=target_device)
+    active_idx_t = torch.from_numpy(active_arr)
+    if target_device.type == "cuda":
+        active_idx_t = active_idx_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        active_idx_t = active_idx_t.to(target_device)
+
+    m = len(active_idx)
+    for start in range(0, m, batch_size):
+        end = min(start + batch_size, m)
+        chunk_pos = active_idx[start:end]
+        chunk_dst = active_dst[start:end]
+        sk_chunk = [skip_edges[i] for i in chunk_pos] if skip_edges is not None else None
+        ex_chunk = [extra_edges[i] for i in chunk_pos] if extra_edges is not None else None
+
         pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
+            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=target_device
         )
-        base_logits, _ = model.forward_subgraph(**base_batch)
         pert_logits, _ = model.forward_subgraph(**pert_batch)
-        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
-    return deltas
+        deltas_t[active_idx_t[start:end]] = pert_logits - base_logits_active[start:end]
+
+    return deltas_t.cpu().numpy()
