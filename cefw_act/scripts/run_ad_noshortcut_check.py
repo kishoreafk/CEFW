@@ -1,8 +1,7 @@
-"""Targeted 15-seed AD Follow-up: Zero out the exact dim 9 (obs_t_counts) & dim 43 (node_ancestry)
-self-count shortcut slots strictly inside the world-model ego_x input (leaving ChannelDecoupledSignedHGT
-scorer, true delta_eta targets, and candidate/calibration sets 100% identical to v4).
+"""Targeted 15-seed AD Follow-up: Verify clean intrinsic oracle features (without static
+obs_deg, obs_t_counts, or graph-derived gene node_ancestry) and dynamic EgoSubgraphCache counts.
 
-Tests whether removing the AD replay self-count shortcut resolves:
+Tests whether removing graph-derived counts from static node_features resolves:
   1. obs_val nonnull_auc = 1.000 -> realistic (~0.70-0.85)
   2. ROSMAP_DLPFC U_0 p_nn collapse (0.140 vs 0.942, ECE_nn = 0.803)
   3. E-CSC* vs Entropy AUSSC_J50 / KT@50 / Final J@50 / t50W on AD (n=15)
@@ -39,49 +38,6 @@ from cefw_act.scripts.run_g2_g3_surgical import (
 )
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle
 
-# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
-# Leaking self-count columns identified by surgical Step 1a:
-#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
-#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
-AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Read-only proxy masking self-count shortcut columns strictly for world-model inputs."""
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -95,7 +51,7 @@ def main() -> int:
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
-    print(f"\n=== [AD NO-SHORTCUT CHECK] mask_cols={AD_LEAK_COLS} seeds={seeds} device={device} ===", flush=True)
+    print(f"\n=== [AD NO-SHORTCUT CHECK] seeds={seeds} device={device} ===", flush=True)
     t0 = time.perf_counter()
 
     base_o = make_oracle("ad", seeds[0], None, 0, None, None)
@@ -108,7 +64,6 @@ def main() -> int:
         np.random.seed(seed); torch.manual_seed(seed)
         oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c)
         ego_0 = make_ego_cache(oracle, cfg)
-        ego_0_m = MaskedEgoCacheProxy(ego_0, AD_LEAK_COLS)
 
         scorer = ChannelDecoupledSignedHGT(
             in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -130,49 +85,36 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
-        # Build exact true delta_eta targets using UNMASKED scorer + ego_0, then mask shortcut cols for WM
         tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
         )
-        tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
-        va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)
 
         t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
+            oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
         )
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_m, va_m, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_raw, va_raw, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
 
-        # Audit U_0 using MaskedEgoCacheProxy for WM inputs (scorer stays unmasked via ego_0)
-        # Note: audit_u0_per_study uses passed ego_cache for both WM and scorer extra_edge shifts;
-        # MaskedEgoCacheProxy._base is unmasked so exact_counterfactual_logit_shifts reads _base.node_features!
-        u0_audit = audit_u0_per_study(ens_wm, ego_0_m, oracle, scorer, va_m, t_out_loto, device)
+        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_raw, t_out_loto, device)
 
-        # Swap ego_cache inside run_surgical_episode by monkeypatching make_ego_cache locally
-        import cefw_act.scripts.run_g2_g3_surgical as surg_mod
-        orig_mk = surg_mod.make_ego_cache
-        surg_mod.make_ego_cache = lambda o, c: MaskedEgoCacheProxy(orig_mk(o, c), AD_LEAK_COLS)
-        try:
-            pol_specs = {
-                "entropy": {"kind": "entropy"},
-                "ecsc_ns_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": args.diversity_rho},
-                "ecsc_ns_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": args.diversity_rho},
-                "ecsc_ns_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-                "ecsc_ns_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": args.diversity_rho},
-            }
-            pol_res = {}
-            for pn, pcfg in pol_specs.items():
-                ep, _ = run_surgical_episode(
-                    pn, pcfg, oracle, scorer, ens_wm,
-                    delta_res_std=max(ens_val["delta_res_std"], 0.15),
-                    cand_logits_full=cand_logits_full, cfg=cfg, disease="ad",
-                    device=device, seed=seed, t_scorer=t_scorer, save_trace=False,
-                )
-                pol_res[pn] = ep
-        finally:
-            surg_mod.make_ego_cache = orig_mk
+        pol_specs = {
+            "entropy": {"kind": "entropy"},
+            "ecsc_ns_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": args.diversity_rho},
+            "ecsc_ns_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": args.diversity_rho},
+            "ecsc_ns_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
+            "ecsc_ns_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": args.diversity_rho},
+        }
+        pol_res = {}
+        for pn, pcfg in pol_specs.items():
+            ep, _ = run_surgical_episode(
+                pn, pcfg, oracle, scorer, ens_wm,
+                delta_res_std=max(ens_val["delta_res_std"], 0.15),
+                cand_logits_full=cand_logits_full, cfg=cfg, disease="ad",
+                device=device, seed=seed, t_scorer=t_scorer, save_trace=False,
+            )
+            pol_res[pn] = ep
 
         ros = u0_audit["per_study"].get("QTD000434_ROSMAP_DLPFC", {}).get("raw", {})
         print(
@@ -199,7 +141,7 @@ def main() -> int:
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
     out = {
         "experiment": "ad_noshortcut_check",
-        "masked_cols": AD_LEAK_COLS,
+        "masked_cols": None,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_vram_gb": round(vram_gb, 4),

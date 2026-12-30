@@ -267,7 +267,7 @@ class RealT2Dv4Oracle:
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
         core_dim = 17 + 6 + 8 + 16 + self.esm2_pca_dim
-        self.feature_dim = core_dim + 5
+        self.feature_dim = core_dim + 4
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
         self.node_features[:self.num_genes, :17] = feat_base_z
         self.node_features[:self.num_genes, 17:23] = pkg_deg_z
@@ -381,9 +381,6 @@ class RealT2Dv4Oracle:
         train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
         for t_name in self.heldout_tissues:
             self.node_features[tissue_to_nid[t_name], :23] = train_mean_23
-
-        obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(
@@ -613,11 +610,7 @@ class RealADv4Oracle:
 
         obs_t_set, hid_t_set = set(self.obs_tissues), set(self.heldout_tissues)
         eq_f = eq.filter(pl.col("gene_id").is_in(self.gene_ids))
-        obs_t_counts = np.zeros(self.num_genes, dtype=np.int64)
-        for gid_s, _tn in eq_f.filter(pl.col("tissue").is_in(list(obs_t_set))).select(["gene_id", "tissue"]).unique().iter_rows():
-            obs_t_counts[gene_to_idx[gid_s]] += 1
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (obs_t_counts <= 1).astype(np.int64)
         for t in self.heldout_tissues:
             self.node_ancestry[tissue_to_nid[t]] = ANC_SAS
 
@@ -637,26 +630,26 @@ class RealADv4Oracle:
 
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         gn_mat = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in gn_cols])
-        feat_base_z = _zscore_train_only(np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]), self.train_genes)
+        feat_base_z = _zscore_train_only(gn_mat, self.train_genes)
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
-        core_dim = 10 + 6 + 8 + 16 + self.esm2_pca_dim
-        self.feature_dim = core_dim + 5
+        core_dim = 9 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.feature_dim = core_dim + 4
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
-        self.node_features[:self.num_genes, :10] = feat_base_z
-        self.node_features[:self.num_genes, 10:16] = pkg_deg_z
-        self.node_features[:self.num_genes, 16:24] = gene_expr_pca8
-        self.node_features[:self.num_genes, 24:40] = gene_t_pca16
+        self.node_features[:self.num_genes, :9] = feat_base_z
+        self.node_features[:self.num_genes, 9:15] = pkg_deg_z
+        self.node_features[:self.num_genes, 15:23] = gene_expr_pca8
+        self.node_features[:self.num_genes, 23:39] = gene_t_pca16
         if self.esm2_pca_dim > 0:
-            self.node_features[:self.num_genes, 40:core_dim] = esm2_pca
+            self.node_features[:self.num_genes, 39:core_dim] = esm2_pca
 
         for t_name in self.all_tissues:
             nid = tissue_to_nid[t_name]
-            self.node_features[nid, 24:40] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
+            self.node_features[nid, 23:39] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
             if "ROSMAP" in t_name:
-                self.node_features[nid, 16] = 0.25
+                self.node_features[nid, 15] = 0.25
             elif "OneK1K" in t_name:
-                self.node_features[nid, 16] = -0.25
+                self.node_features[nid, 15] = -0.25
 
         for i in range(self.num_nodes):
             self.node_features[i, core_dim + self.node_type[i]] = 1.0
@@ -718,15 +711,12 @@ class RealADv4Oracle:
             nid = tissue_to_nid[t_name]
             m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
             if m_t.sum() > 0:
-                self.node_features[nid, :16] = self.node_features[self.obs_edges_0.dst[m_t], :16].mean(axis=0)
+                self.node_features[nid, :15] = self.node_features[self.obs_edges_0.dst[m_t], :15].mean(axis=0)
                 if self.esm2_pca_dim > 0:
-                    self.node_features[nid, 40:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 40:core_dim].mean(axis=0)
-        train_mean_16 = self.node_features[self.train_genes, :16].mean(axis=0)
+                    self.node_features[nid, 39:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 39:core_dim].mean(axis=0)
+        train_mean_15 = self.node_features[self.train_genes, :15].mean(axis=0)
         for t_name in self.heldout_tissues:
-            self.node_features[tissue_to_nid[t_name], :16] = train_mean_16
-
-        obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+            self.node_features[tissue_to_nid[t_name], :15] = train_mean_15
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(

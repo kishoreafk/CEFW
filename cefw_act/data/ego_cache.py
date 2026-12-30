@@ -13,7 +13,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.synthetic_oracle import EdgeArray, NODE_TISSUE
 
 
 class EgoSubgraphCache:
@@ -54,10 +54,10 @@ class EgoSubgraphCache:
 
         # Compact ego summary cache: node_id -> np.ndarray [ego_feat_dim]
         self._summary_cache: Dict[int, np.ndarray] = {}
-        # Raw ego feature dimension: node_feat + per-rel-anc signed stats (3*2*5=30) + weighted 1-hop neighbor feat mean + conflict/deg stats
+        # Raw ego feature dimension: node_feat + per-rel-anc signed stats + weighted 1-hop neighbor feat mean + conflict/deg/tissue stats
         self.feat_dim = self.node_features.shape[1]
         self.rel_stat_dim = self.num_rel_types * 2 * 5  # count, pos_beta, neg_beta, net_beta, conflict_idx
-        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
+        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 8
 
     def add_edges(self, new_edges: EdgeArray) -> List[int]:
         """Incrementally insert revealed edges and invalidate only affected <=2-hop nodes."""
@@ -125,6 +125,8 @@ class EgoSubgraphCache:
             nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
         if extra_edge is not None:
             nbrs = list(nbrs) + [extra_edge]
+        total_deg = len(nbrs)
+        obs_tissue_count = len({s for s, *_ in nbrs if self.node_type[s] == NODE_TISSUE})
         nbrs = self._cap_h1(nbrs)
 
         out = np.zeros(self.ego_dim, dtype=np.float32)
@@ -198,6 +200,8 @@ class EgoSubgraphCache:
         out[offset_glob + 3] = sas_net
         out[offset_glob + 4] = eur_net
         out[offset_glob + 5] = h2_signed_sum / max(np.sqrt(h2_count), 1.0)
+        out[offset_glob + 6] = np.log1p(total_deg)
+        out[offset_glob + 7] = np.log1p(obs_tissue_count)
         return out
 
     def get_ego_summaries(self, node_ids: Sequence[int]) -> np.ndarray:
