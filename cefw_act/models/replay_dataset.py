@@ -15,6 +15,7 @@ import torch
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
+from cefw_act.models.split_guards import validate_allowed_genes
 
 
 def _build_split_replay_data(
@@ -209,6 +210,7 @@ def build_masked_edge_replay_data(
     target_rel_type: int = REL_GENE_TISSUE,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Build exact masked-edge replay train/val splits strictly from observed G_0.
 
@@ -222,7 +224,12 @@ def build_masked_edge_replay_data(
     When tissue_matched_neg=True, samples unobserved non-edges per observed tissue
     proportional to that tissue's observed positive frequency, preventing tissue-density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
+    When forbidden_genes is provided, raises ValueError if allowed_dst_genes overlaps
+    forbidden_genes. Train/val splits are grouped deterministically by destination gene.
     """
+    allowed_dst_genes = validate_allowed_genes(
+        allowed_dst_genes, forbidden_genes, context="build_masked_edge_replay_data"
+    )
     rng = np.random.default_rng(seed)
     unique_allowed = np.unique(np.asarray(allowed_dst_genes, dtype=np.int64))
     perm_genes = rng.permutation(unique_allowed)
