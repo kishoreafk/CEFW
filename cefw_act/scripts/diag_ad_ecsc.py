@@ -51,14 +51,15 @@ def main() -> int:
         print(f"\n=== [DIAG] {disease.upper()} seeds={seeds} ===", flush=True)
         base_o = make_oracle(disease, seeds[0], None, 0, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
         pol_scores = {p: [] for p in policies}
         pol_r1 = {p: [] for p in policies}
         pol_t50w = {p: [] for p in policies}
 
         for seed in seeds:
             np.random.seed(seed); torch.manual_seed(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c, ov_c)
             ego_0 = make_ego_cache(oracle, cfg)
             scorer = ChannelDecoupledSignedHGT(
                 in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -99,11 +100,13 @@ def main() -> int:
                 ego_c = make_ego_cache(oracle, cfg)
                 cp = ConformalShortlistTracker(alpha=0.10, eps_min=0.05, tv_gamma=0.95, use_mvcp=False, use_mondrian_tv=True)
                 cp.reset(len(oracle.cal_genes))
-                obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-                cal_g, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-                cand_g, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+                obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+                deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+                cal_g, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+                cand_g, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
                 cal_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
                 cand_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+                cp.update_density_ratio_weights(cal_l, cal_g, cand_l, cand_g, 0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes])
                 snap = cp.calibrate_and_evaluate(cal_l, oracle.label_2609[oracle.cal_genes], cal_g, cand_l, oracle.true_label[oracle.cand_genes], cand_g, 0, strata_names_for(disease))
                 j_curve = [jaccard_topk(cand_l, c_full, 50)]
                 cum_q, cum_tw = 0, 0
@@ -141,9 +144,13 @@ def main() -> int:
                     ego_c.add_edges(ne)
                     cum_q += info["num_queried"]
                     cum_tw += sum(1 for w, d in zip(info["is_witness"], info["dst_genes"]) if w and int(d) in top50_full_set)
-                    cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi, t)
+                    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+                    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+                    cal_g, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+                    cand_g, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
                     cal_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
                     cand_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+                    cp.update_density_ratio_weights(cal_l, cal_g, cand_l, cand_g, t, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes])
                     snap = cp.calibrate_and_evaluate(cal_l, oracle.label_2609[oracle.cal_genes], cal_g, cand_l, oracle.true_label[oracle.cand_genes], cand_g, t, strata_names_for(disease))
                     j_curve.append(jaccard_topk(cand_l, c_full, 50))
                 pol_scores[pol].append(float(np.mean(j_curve)))
