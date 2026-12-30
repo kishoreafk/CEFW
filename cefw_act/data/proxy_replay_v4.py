@@ -21,6 +21,7 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_ad import (
     AD_EQTL_TO_GTEX_V10,
     AD_HELDOUT_TISSUES,
@@ -267,6 +268,7 @@ class RealT2Dv4Oracle:
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
         core_dim = 17 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
         self.node_features[:self.num_genes, :17] = feat_base_z
@@ -641,6 +643,7 @@ class RealADv4Oracle:
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
         core_dim = 10 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
         self.node_features[:self.num_genes, :10] = feat_base_z

@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
@@ -38,13 +39,6 @@ from cefw_act.scripts.run_g2_g3_surgical import (
     run_surgical_episode,
 )
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle
-
-# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
-# Leaking self-count columns identified by surgical Step 1a:
-#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
-#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
-AD_LEAK_COLS = [9, 43, 94, 128]
-
 
 class MaskedEgoCacheProxy:
     """Read-only proxy masking self-count shortcut columns strictly for world-model inputs."""
@@ -95,10 +89,12 @@ def main() -> int:
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
-    print(f"\n=== [AD NO-SHORTCUT CHECK] mask_cols={AD_LEAK_COLS} seeds={seeds} device={device} ===", flush=True)
     t0 = time.perf_counter()
 
     base_o = make_oracle("ad", seeds[0], None, 0, None, None)
+    base_ego = make_ego_cache(base_o, cfg)
+    zero_cols = compute_leak_mask_cols("ad", base_o.core_dim, base_ego.feat_dim, base_ego.rel_stat_dim)
+    print(f"\n=== [AD NO-SHORTCUT CHECK] mask_cols={zero_cols} seeds={seeds} device={device} ===", flush=True)
     pkg_c = base_o.primekg_meta
     gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
 
@@ -108,7 +104,7 @@ def main() -> int:
         np.random.seed(seed); torch.manual_seed(seed)
         oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c)
         ego_0 = make_ego_cache(oracle, cfg)
-        ego_0_m = MaskedEgoCacheProxy(ego_0, AD_LEAK_COLS)
+        ego_0_m = MaskedEgoCacheProxy(ego_0, zero_cols)
 
         scorer = ChannelDecoupledSignedHGT(
             in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -136,8 +132,8 @@ def main() -> int:
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
         )
-        tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
-        va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)
+        tr_m = _mask_replay_dict(tr_raw, zero_cols)
+        va_m = _mask_replay_dict(va_raw, zero_cols)
 
         t_out_loto, loto_audit = fit_loto_outcome_temp(
             oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
@@ -153,7 +149,7 @@ def main() -> int:
         # Swap ego_cache inside run_surgical_episode by monkeypatching make_ego_cache locally
         import cefw_act.scripts.run_g2_g3_surgical as surg_mod
         orig_mk = surg_mod.make_ego_cache
-        surg_mod.make_ego_cache = lambda o, c: MaskedEgoCacheProxy(orig_mk(o, c), AD_LEAK_COLS)
+        surg_mod.make_ego_cache = lambda o, c: MaskedEgoCacheProxy(orig_mk(o, c), zero_cols)
         try:
             pol_specs = {
                 "entropy": {"kind": "entropy"},
@@ -199,7 +195,7 @@ def main() -> int:
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
     out = {
         "experiment": "ad_noshortcut_check",
-        "masked_cols": AD_LEAK_COLS,
+        "masked_cols": zero_cols,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_vram_gb": round(vram_gb, 4),

@@ -59,6 +59,85 @@ def compute_effective_rank(z: np.ndarray) -> Tuple[float, int, float]:
     return erank, num_rank, std_mean
 
 
+def compute_multiclass_ece(probs: np.ndarray, y_idx: np.ndarray, n_bins: int = 10) -> float:
+    """Compute top-confidence Expected Calibration Error (ECE) for multiclass predictions."""
+    if len(y_idx) == 0:
+        return 0.0
+    p = np.asarray(probs, dtype=np.float64)
+    y = np.asarray(y_idx, dtype=np.int64)
+    conf = p.max(axis=1)
+    acc = (p.argmax(axis=1) == y).astype(np.float64)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i + 1]
+        m = (conf >= lo) & (conf <= hi if i == n_bins - 1 else conf < hi)
+        if m.sum() > 0:
+            ece += (m.sum() / len(y)) * abs(float(acc[m].mean()) - float(conf[m].mean()))
+    return float(ece)
+
+
+def _iter_epoch_batches(
+    n_items: int,
+    batch_size: int,
+    num_steps: int,
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """Generate `num_steps` contiguous minibatches without replacement via epoch-level randperm.
+
+    When `num_steps` requires more samples than `n_items` (e.g. when pairing a shorter index
+    array with a longer one) or when a trailing slice would be too small for InfoNCE/VICReg,
+    reshuffles with a fresh `torch.randperm` so every minibatch remains duplicate-free.
+    """
+    if n_items <= 0 or num_steps <= 0:
+        return []
+    eff_bs = min(batch_size, n_items)
+    min_tail = min(eff_bs, 8)
+    batches: list[torch.Tensor] = []
+    perm = torch.randperm(n_items, device=device)
+    cursor = 0
+    for _ in range(num_steps):
+        remaining = n_items - cursor
+        if remaining < min_tail:
+            perm = torch.randperm(n_items, device=device)
+            cursor = 0
+            remaining = n_items
+        take = min(eff_bs, remaining)
+        batches.append(perm[cursor : cursor + take])
+        cursor += take
+    return batches
+
+
+def _should_accept_polish(
+    vm_p: dict,
+    best_acc: float,
+    pre_polish_rho: float,
+    pre_polish_r10: float,
+    pre_polish_rmse: float,
+    tol: float = 1e-6,
+) -> bool:
+    """Accept outcome-polish checkpoint only when outcome_acc improves without regressing rollout metrics."""
+    return (
+        vm_p["outcome_acc"] > best_acc
+        and vm_p["spearman_rho"] >= pre_polish_rho - tol
+        and vm_p["recall_at_10"] >= pre_polish_r10 - tol
+        and vm_p["delta_rmse"] <= pre_polish_rmse + tol
+    )
+
+
+def _score_prob_member(vm: dict) -> float:
+    """Checkpoint selection score for probabilistic world-model members including NLL and ECE."""
+    return (
+        0.7 * vm["spearman_rho"]
+        + 0.6 * vm["spearman_rho_expected"]
+        + 1.2 * vm["recall_at_10"]
+        + 0.6 * vm["outcome_acc"]
+        - 0.4 * vm["delta_rmse"]
+        - 0.25 * vm.get("val_nll", 0.0)
+        - 0.5 * vm.get("val_ece", 0.0)
+    )
+
+
 def outcome_val_to_idx(o_val: np.ndarray) -> np.ndarray:
     """Map {-1, 0, +1} -> {0, 1, 2}."""
     return o_val.astype(np.int64) + 1
@@ -251,7 +330,7 @@ def train_cefw_world_model(
 
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
-    steps_per_ep = max(1, max(n_cls, n_tr) // bs)
+    steps_per_ep = max(1, (max(n_cls, n_tr) + bs - 1) // bs)
 
     best_score = -1e9
     best_state = None
@@ -260,10 +339,10 @@ def train_cefw_world_model(
     for ep in range(epochs):
         model.train()
         ep_mse, ep_ce, ep_vic = 0.0, 0.0, 0.0
-        for _ in range(steps_per_ep):
+        cls_batches = _iter_epoch_batches(n_cls, bs, steps_per_ep, device)
+        tr_batches = _iter_epoch_batches(n_tr, bs, steps_per_ep, device)
+        for ic, it in zip(cls_batches, tr_batches):
             opt.zero_grad()
-            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
-            it = torch.randint(0, n_tr, (min(bs, n_tr),), device=device)
 
             zc_v = model.encode(cls_xv[ic])
             zc_u = model.encode(cls_xu[ic])
@@ -325,34 +404,47 @@ def train_cefw_world_model(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    # Decoupled outcome-head polish (encoder & transition frozen -> zero interference with VICReg / R@10!)
+    # Decoupled outcome-head polish (encoder, transition & shared compat layers frozen -> zero rollout drift!)
     best_acc = float(final_logs.get("outcome_acc", 0.0))
+    pre_polish_rho = float(final_logs.get("spearman_rho", 0.0))
+    pre_polish_r10 = float(final_logs.get("recall_at_10", 0.0))
+    pre_polish_rmse = float(final_logs.get("delta_rmse", float("inf")))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     with torch.no_grad():
         zv_tr_all = model.encode(cls_xv)
         zu_tr_all = model.encode(cls_xu)
-    head_params = (
-        list(model.bil_v.parameters()) + list(model.bil_u.parameters())
-        + [model.bil_mat] + list(model.compat_v.parameters()) + list(model.compat_u.parameters())
-        + list(model.outcome_head.parameters())
+
+    frozen_compat_params = (
+        [model.bil_mat]
+        + list(model.compat_v.parameters())
+        + list(model.compat_u.parameters())
     )
+    prev_req_grad = [p.requires_grad for p in frozen_compat_params]
+    for p in frozen_compat_params:
+        p.requires_grad_(False)
+
+    head_params = list(model.outcome_head.parameters())
     opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
-    for p_ep in range(40):
-        model.train()
-        for _ in range(max(1, n_cls // bs)):
-            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
-            opt_h.zero_grad()
-            o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-            l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
-            l_ce.backward()
-            opt_h.step()
-        if (p_ep + 1) % 10 == 0:
-            vm_p = evaluate_cefw_world_model(model, val_data, device)
-            # Only keep polish if outcome improves AND delta-R@10 / rho stay strong!
-            if vm_p["outcome_acc"] > best_acc and vm_p["spearman_rho"] >= final_logs["spearman_rho"] - 0.05:
-                best_acc = vm_p["outcome_acc"]
-                best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                final_logs.update(vm_p)
+    polish_steps = max(1, (n_cls + bs - 1) // bs)
+    try:
+        for p_ep in range(40):
+            model.train()
+            for ic in _iter_epoch_batches(n_cls, bs, polish_steps, device):
+                opt_h.zero_grad()
+                o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
+                l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
+                l_ce.backward()
+                opt_h.step()
+            if (p_ep + 1) % 10 == 0:
+                vm_p = evaluate_cefw_world_model(model, val_data, device)
+                # Only keep polish if outcome improves AND rollout metrics (rho, R@10, RMSE) do not regress!
+                if _should_accept_polish(vm_p, best_acc, pre_polish_rho, pre_polish_r10, pre_polish_rmse):
+                    best_acc = vm_p["outcome_acc"]
+                    best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    final_logs.update(vm_p)
+    finally:
+        for p, rg in zip(frozen_compat_params, prev_req_grad):
+            p.requires_grad_(rg)
     model.load_state_dict(best_out_state)
     model.eval()
     return model, final_logs
@@ -630,6 +722,44 @@ class CEFWProbabilisticEnsemble:
         return p_bar, mu_bar, sigma_tot, var_al, var_ep
 
 
+@torch.no_grad()
+def _evaluate_prob_member_calibration(
+    model: CEFWProbabilisticMember,
+    val_data: Dict[str, np.ndarray],
+    device: torch.device,
+) -> Tuple[float, float]:
+    """Compute validation Gaussian NLL (beta=0.0) from rollout_dist and 3-class outcome ECE."""
+    model.eval()
+    xv = torch.from_numpy(val_data["cls_xv"]).to(device)
+    xu = torch.from_numpy(val_data["cls_xu"]).to(device)
+    rel = torch.from_numpy(val_data["cls_rel"]).to(device)
+    anc = torch.from_numpy(val_data["cls_anc"]).to(device)
+    y_idx = outcome_val_to_idx(val_data["cls_outcome"])
+    if len(y_idx) > 0:
+        o_logits = model.predict_outcome_logits(model.encode(xv), model.encode(xu), rel, anc)
+        o_probs = F.softmax(o_logits, dim=-1).cpu().numpy()
+        val_ece = compute_multiclass_ece(o_probs, y_idx, n_bins=10)
+    else:
+        val_ece = 0.0
+
+    txv = torch.from_numpy(val_data["tr_xv"]).to(device)
+    txu = torch.from_numpy(val_data["tr_xu"]).to(device)
+    trel = torch.from_numpy(val_data["tr_rel"]).to(device)
+    tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
+    toid = torch.from_numpy(outcome_val_to_idx(val_data["tr_outcome"])).to(device)
+    tdelta = torch.from_numpy(val_data["tr_delta_eta"]).to(device)
+    if len(toid) > 0:
+        _, mu_v, lv_v = model.rollout_dist(model.encode(txv), model.encode(txu), trel, tanc, toid)
+        nn_m = toid != 1
+        if nn_m.any():
+            val_nll = float(beta_nll_loss(mu_v[nn_m], lv_v[nn_m], tdelta[nn_m], beta=0.0).item())
+        else:
+            val_nll = float(beta_nll_loss(mu_v, lv_v, tdelta, beta=0.0).item())
+    else:
+        val_nll = 0.0
+    return round(val_nll, 4), round(val_ece, 4)
+
+
 def _train_prob_member(
     model: CEFWProbabilisticMember,
     train_data: Dict[str, np.ndarray],
@@ -677,9 +807,11 @@ def _train_prob_member(
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
     rng = np.random.default_rng(member_seed)
-    boot_tr = torch.from_numpy(rng.choice(n_tr, size=max(16, int(0.85 * n_tr)), replace=False)).to(device)
-    boot_cls = torch.from_numpy(rng.choice(n_cls, size=max(16, int(0.85 * n_cls)), replace=False)).to(device)
-    steps_per_ep = max(1, max(len(boot_cls), len(boot_tr)) // bs)
+    boot_tr_size = min(n_tr, max(16, int(0.85 * n_tr)))
+    boot_cls_size = min(n_cls, max(16, int(0.85 * n_cls)))
+    boot_tr = torch.from_numpy(rng.choice(n_tr, size=boot_tr_size, replace=False)).to(device)
+    boot_cls = torch.from_numpy(rng.choice(n_cls, size=boot_cls_size, replace=False)).to(device)
+    steps_per_ep = max(1, (max(len(boot_cls), len(boot_tr)) + bs - 1) // bs)
 
     best_score = -1e9
     best_state = None
@@ -687,10 +819,12 @@ def _train_prob_member(
 
     for ep in range(epochs):
         model.train()
-        for _ in range(steps_per_ep):
+        cls_local_batches = _iter_epoch_batches(len(boot_cls), bs, steps_per_ep, device)
+        tr_local_batches = _iter_epoch_batches(len(boot_tr), bs, steps_per_ep, device)
+        for ic_loc, it_loc in zip(cls_local_batches, tr_local_batches):
             opt.zero_grad()
-            ic = boot_cls[torch.randint(0, len(boot_cls), (min(bs, len(boot_cls)),), device=device)]
-            it = boot_tr[torch.randint(0, len(boot_tr), (min(bs, len(boot_tr)),), device=device)]
+            ic = boot_cls[ic_loc]
+            it = boot_tr[it_loc]
 
             zc_v = model.encode(cls_xv[ic])
             zc_u = model.encode(cls_xu[ic])
@@ -738,13 +872,10 @@ def _train_prob_member(
         scheduler.step()
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
             vm = evaluate_cefw_world_model(model, val_data, device)
-            score = (
-                0.7 * vm["spearman_rho"]
-                + 0.6 * vm["spearman_rho_expected"]
-                + 1.2 * vm["recall_at_10"]
-                + 0.6 * vm["outcome_acc"]
-                - 0.4 * vm["delta_rmse"]
-            )
+            val_nll, val_ece = _evaluate_prob_member_calibration(model, val_data, device)
+            vm["val_nll"] = val_nll
+            vm["val_ece"] = val_ece
+            score = _score_prob_member(vm)
             if score > best_score:
                 best_score = score
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}

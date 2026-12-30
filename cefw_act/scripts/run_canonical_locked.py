@@ -51,6 +51,7 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_greedy_diverse,
     select_batch_with_eps_floor,
 )
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
@@ -95,17 +96,10 @@ from cefw_act.scripts.run_v4_gates import (
     strata_names_for,
 )
 
-# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
-# Self-count columns masked identically for ALL world-model/policy encoders on AD:
-#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
-#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
-AD_LEAK_COLS = [9, 43, 94, 128]
-
-
 class MaskedEgoCacheProxy:
-    """Masks self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
+    """Masks static/self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
 
-    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on AD.
+    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on both AD and T2D.
     Frozen scorer calls extract_local_2hop_tensors -> forwarded unmasked to _base.
     """
 
@@ -601,7 +595,6 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     disease = args.disease
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
-    zero_cols = AD_LEAK_COLS if disease == "ad" else None
 
     policies = [
         "random", "entropy", "bald", "jepa", "go_cbed",
@@ -610,14 +603,16 @@ def main() -> int:
     ]
     trace_pols = {"cefw_canonical", "entropy", "random"}
 
+    t0 = time.perf_counter()
+
+    base_o = make_oracle(disease, seeds[0], None, 0, None, None)
+    base_ego = make_ego_cache(base_o, cfg)
+    zero_cols = compute_leak_mask_cols(disease, base_o.core_dim, base_ego.feat_dim, base_ego.rel_stat_dim)
     print(
         f"\n=== [LOCKED CANONICAL] disease={disease.upper()} seeds={seeds} mask_cols={zero_cols} "
         f"tissue_matched_neg=True primary_gamma={args.primary_gamma} alpha=0.10 device={device} ===",
         flush=True,
     )
-    t0 = time.perf_counter()
-
-    base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
     gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
 

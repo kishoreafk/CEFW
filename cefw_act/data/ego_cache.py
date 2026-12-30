@@ -319,3 +319,28 @@ class EgoSubgraphCache:
 
     def cache_size(self) -> int:
         return len(self._summary_cache)
+
+
+def compute_leak_mask_cols(
+    disease: str,
+    core_dim: int,
+    feat_dim: int,
+    rel_stat_dim: int,
+) -> List[int]:
+    """Derive ego-summary column indices to mask for world-model inputs.
+
+    Masks static G_0 in-degree `obs_deg` (`core_dim + 4`) and its neighbor mean
+    (`feat_dim + rel_stat_dim + core_dim + 4`) on both AD and T2D. On AD, also
+    masks `obs_t_counts` (`9`), `node_ancestry` (`core_dim + 3`), and their
+    neighbor means.
+    """
+    nbr_offset = int(feat_dim) + int(rel_stat_dim)
+    self_cols = [int(core_dim) + 4]
+    if disease.lower() == "ad":
+        self_cols.extend([9, int(core_dim) + 3])
+    mask_cols = set()
+    for c in self_cols:
+        mask_cols.add(c)
+        mask_cols.add(nbr_offset + c)
+    return sorted(mask_cols)
+
