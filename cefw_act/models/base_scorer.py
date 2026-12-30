@@ -393,6 +393,116 @@ class ChannelDecoupledSignedHGT(nn.Module):
         )
         return logits, hf_c
 
+    @torch.no_grad()
+    def compute_full_structural_cache(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute full-graph (h0, h_struct) using only non-causal structural edges."""
+        h0 = self.in_proj(x) + self.node_type_emb(node_type)
+        if edge_src.numel() > 0:
+            s_mask = ~self._causal_mask(edge_rel)
+            s_src, s_dst, s_rel, s_anc, s_sign, s_beta = (
+                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
+                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+            )
+        else:
+            s_src = s_dst = s_rel = s_anc = edge_src
+            s_sign = s_beta = edge_sign
+        hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+        h_struct = self.struct_layer2(hs1, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+        return h0, h_struct
+
+    @torch.no_grad()
+    def forward_causal_from_struct_cache(
+        self,
+        h0: torch.Tensor,
+        h_struct: torch.Tensor,
+        node_type: torch.Tensor,
+        dst_nodes: torch.Tensor,
+        c_src_global: torch.Tensor,
+        c_dst_local: torch.Tensor,
+        c_rel: torch.Tensor,
+        c_anc: torch.Tensor,
+        c_sign: torch.Tensor,
+        c_beta: torch.Tensor,
+        graph_has_causal: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Evaluate exact target logits using cached (h0, h_struct) and uncapped 1-hop causal edges."""
+        B = dst_nodes.shape[0]
+        device = h0.device
+        dtype = h0.dtype
+        h0_c = h0[dst_nodes]
+        hs_c = h_struct[dst_nodes]
+        nt_c = node_type[dst_nodes]
+
+        causal_stats = self._compute_causal_stats(B, c_dst_local, c_anc, c_sign, c_beta, dtype, device)
+
+        cl = self.causal_layer1
+        agg = torch.zeros_like(h0_c)
+        if c_src_global.numel() > 0:
+            h0_c_typed = h0_c + cl.node_type_bias(nt_c)
+            Q_c = cl.q_proj(h0_c_typed).view(B, cl.num_heads, cl.head_dim)
+
+            uniq_src, inv_src = torch.unique(c_src_global, return_inverse=True)
+            h0_s_typed = h0[uniq_src] + cl.node_type_bias(node_type[uniq_src])
+            K_u = cl.k_proj(h0_s_typed).view(uniq_src.shape[0], cl.num_heads, cl.head_dim)
+            V_u = cl.v_proj(h0_s_typed)
+
+            edge_kind = c_rel * cl.num_ancestries + c_anc
+            q_e = Q_c[c_dst_local]
+            k_e = K_u[inv_src]
+            v_e = V_u[inv_src]
+
+            att = (q_e * k_e).sum(dim=-1) / (cl.head_dim ** 0.5)
+            att = att * cl.rel_att_scale[edge_kind] + 0.15 * torch.log1p(c_beta.abs()).unsqueeze(-1)
+            att_w = torch.sigmoid(att) * (0.35 + cl.beta_weight.abs() * c_beta.unsqueeze(-1))
+
+            signed_base = cl.sign_msg_proj(torch.ones_like(v_e) * cl.rel_msg_gate(edge_kind))
+            src_val = (v_e * cl.rel_msg_scale[edge_kind]) + signed_base
+            msg = src_val * c_sign.unsqueeze(-1)
+            msg = (msg.view(-1, cl.num_heads, cl.head_dim) * att_w.unsqueeze(-1)).view(-1, cl.hidden_dim)
+            msg = cl.dropout(msg)
+
+            agg.index_add_(0, c_dst_local, msg)
+            deg = torch.zeros(B, 1, device=device, dtype=dtype)
+            deg.index_add_(0, c_dst_local, torch.ones(c_dst_local.shape[0], 1, device=device, dtype=dtype))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
+
+        h1_mp = cl.norm1(h0_c + cl.dropout(cl.out_proj(agg)))
+        hc_msg_mp = cl.norm2(h1_mp + cl.dropout(cl.ffn(h1_mp)))
+        if graph_has_causal is not None and not bool(graph_has_causal.all()):
+            hc_msg_empty = cl.norm2(h0_c + cl.dropout(cl.ffn(h0_c)))
+            hc_msg = torch.where(graph_has_causal.unsqueeze(-1), hc_msg_mp, hc_msg_empty)
+        else:
+            hc_msg = hc_msg_mp
+
+        h_causal = self.causal_fuse(torch.cat([hc_msg, self.causal_stat_proj(causal_stats)], dim=-1))
+        gamma_v = 2.0 * torch.sigmoid(self.gamma_gate(torch.cat([hs_c, causal_stats], dim=-1)))
+        hf_c = hs_c + gamma_v * h_causal
+
+        ek_dim = self.num_rel_types * self.num_ancestries
+        db_c = torch.zeros(B, ek_dim, device=device, dtype=dtype)
+        if c_src_global.numel() > 0:
+            ek = c_rel * self.num_ancestries + c_anc
+            contrib = torch.zeros(c_src_global.shape[0], ek_dim, device=device, dtype=dtype)
+            contrib.scatter_(1, ek.unsqueeze(-1), (c_sign * c_beta).unsqueeze(-1))
+            db_c.index_add_(0, c_dst_local, contrib)
+
+        logits = (
+            self.head(torch.cat([h0_c, hf_c, causal_stats], dim=-1)).squeeze(-1)
+            + self.signed_readout(db_c).squeeze(-1)
+            + self.conflict_readout(causal_stats).squeeze(-1)
+        )
+        return logits
+
     def freeze(self) -> None:
         self.eval()
         for p in self.parameters():
@@ -539,6 +649,154 @@ def predict_mc_dropout_probs(
     return np.stack(outs, axis=0)
 
 
+def _unwrap_ego_cache(ego_cache: EgoSubgraphCache) -> EgoSubgraphCache:
+    """Unwrap proxy wrappers (e.g. MaskedEgoCacheProxy) to access unmasked base cache."""
+    cache = ego_cache
+    while hasattr(cache, "_base"):
+        cache = cache._base
+    return cache
+
+
+def _append_isolated_dummy_edge(batch: dict, rel_type: int) -> dict:
+    """Append an isolated dummy node + self-loop so empty local batches match full-graph norm1 path."""
+    device = batch["x"].device
+    dtype = batch["x"].dtype
+    dummy_idx = batch["x"].shape[0]
+    dummy_x = torch.zeros((1, batch["x"].shape[1]), device=device, dtype=dtype)
+    dummy_nt = torch.zeros((1,), device=device, dtype=torch.long)
+    one_idx = torch.tensor([dummy_idx], device=device, dtype=torch.long)
+    one_rel = torch.tensor([int(rel_type)], device=device, dtype=torch.long)
+    one_anc = torch.zeros((1,), device=device, dtype=torch.long)
+    one_f = torch.zeros((1,), device=device, dtype=dtype)
+    return {
+        "x": torch.cat([batch["x"], dummy_x], dim=0),
+        "node_type": torch.cat([batch["node_type"], dummy_nt], dim=0),
+        "edge_src": torch.cat([batch["edge_src"], one_idx], dim=0),
+        "edge_dst": torch.cat([batch["edge_dst"], one_idx], dim=0),
+        "edge_rel": torch.cat([batch["edge_rel"], one_rel], dim=0),
+        "edge_anc": torch.cat([batch["edge_anc"], one_anc], dim=0),
+        "edge_sign": torch.cat([batch["edge_sign"], one_f], dim=0),
+        "edge_beta": torch.cat([batch["edge_beta"], one_f], dim=0),
+        "center_idx": batch["center_idx"],
+    }
+
+
+def _align_batch_edge_presence(
+    batch: dict,
+    model: nn.Module,
+    has_any_edges: bool,
+    has_struct_edges: bool = False,
+    has_causal_edges: bool = False,
+) -> dict:
+    """Ensure local subgraph batch takes the same empty/non-empty SignedHGTLayer branch as full graph."""
+    if isinstance(model, ChannelDecoupledSignedHGT):
+        if batch["edge_src"].numel() == 0:
+            has_local_s = False
+            has_local_c = False
+        else:
+            c_mask = model._causal_mask(batch["edge_rel"])
+            has_local_c = bool(c_mask.any().item())
+            has_local_s = bool((~c_mask).any().item())
+        if has_struct_edges and not has_local_s:
+            struct_rel = next(
+                (r for r in range(model.num_rel_types) if r not in model.causal_rel_types),
+                0,
+            )
+            batch = _append_isolated_dummy_edge(batch, struct_rel)
+        if has_causal_edges and not has_local_c and model.causal_rel_types:
+            batch = _append_isolated_dummy_edge(batch, model.causal_rel_types[0])
+        return batch
+    if has_any_edges and batch["edge_src"].numel() == 0:
+        return _append_isolated_dummy_edge(batch, 0)
+    return batch
+
+
+def _eval_uncapped_2hop_indices(
+    model: nn.Module,
+    cache: EgoSubgraphCache,
+    indices: Sequence[int],
+    dst_nodes: Sequence[int],
+    extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]],
+    skip_edges: Optional[List[Optional[Tuple[int, int, int]]]],
+    device: torch.device,
+    batch_size: int,
+    deltas: np.ndarray,
+    max_edges_per_batch: int = 65536,
+) -> None:
+    """Evaluate exact uncapped 2-hop counterfactual shifts with adaptive edge-budget chunking."""
+    if not indices:
+        return
+
+    total_edges = cache.total_edge_count()
+    is_decoupled = isinstance(model, ChannelDecoupledSignedHGT)
+    total_causal = cache.count_edges_for_rels(model.causal_rel_types) if is_decoupled else 0
+    total_struct = total_edges - total_causal if is_decoupled else 0
+
+    pos = 0
+    m = len(indices)
+    while pos < m:
+        chunk_idx: List[int] = []
+        edge_budget = 0
+        while pos < m and len(chunk_idx) < batch_size:
+            i = indices[pos]
+            c = int(dst_nodes[i])
+            ex = extra_edges[i] if extra_edges is not None else None
+            sk = skip_edges[i] if skip_edges is not None else None
+            est = max(
+                cache.estimate_local_2hop_edge_count(c),
+                cache.estimate_local_2hop_edge_count(c, extra_edge=ex, skip_edge=sk),
+            )
+            if chunk_idx and edge_budget + est > max_edges_per_batch:
+                break
+            chunk_idx.append(i)
+            edge_budget += est
+            pos += 1
+
+        chunk_dst = [int(dst_nodes[i]) for i in chunk_idx]
+        ex_chunk = [extra_edges[i] for i in chunk_idx] if extra_edges is not None else None
+        sk_chunk = [skip_edges[i] for i in chunk_idx] if skip_edges is not None else None
+
+        base_batch = cache.extract_local_2hop_tensors(chunk_dst, device=device, cap_neighbors=False)
+        base_batch = _align_batch_edge_presence(
+            base_batch,
+            model,
+            has_any_edges=(total_edges > 0),
+            has_struct_edges=(total_struct > 0),
+            has_causal_edges=(total_causal > 0),
+        )
+        base_logits, _ = model.forward_subgraph(**base_batch)
+
+        pert_batch = cache.extract_local_2hop_tensors(
+            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device, cap_neighbors=False
+        )
+        # Check if any edit could leave the entire graph with 0 edges (or 0 struct/causal edges)
+        if is_decoupled:
+            has_pert_struct = total_struct > 0 or any(
+                ex is not None and int(ex[1]) not in model.causal_rel_types for ex in (ex_chunk or [])
+            )
+            has_pert_causal = total_causal > 0 or any(
+                ex is not None and int(ex[1]) in model.causal_rel_types for ex in (ex_chunk or [])
+            )
+            has_pert_any = has_pert_struct or has_pert_causal
+        else:
+            has_pert_struct = False
+            has_pert_causal = False
+            has_pert_any = total_edges > 0 or any(ex is not None for ex in (ex_chunk or []))
+
+        pert_batch = _align_batch_edge_presence(
+            pert_batch,
+            model,
+            has_any_edges=has_pert_any,
+            has_struct_edges=has_pert_struct,
+            has_causal_edges=has_pert_causal,
+        )
+        pert_logits, _ = model.forward_subgraph(**pert_batch)
+
+        chunk_deltas = (pert_logits - base_logits).cpu().numpy()
+        for local_i, orig_i in enumerate(chunk_idx):
+            deltas[orig_i] = chunk_deltas[local_i]
+
+
 @torch.no_grad()
 def exact_counterfactual_logit_shifts(
     model: SignedHGTScorer,
@@ -549,21 +807,99 @@ def exact_counterfactual_logit_shifts(
     device: torch.device = torch.device("cpu"),
     batch_size: int = 128,
 ) -> np.ndarray:
-    """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
+    """Compute exact full-graph delta_eta = eta(G_t + edit) - eta(G_t) without neighbor capping."""
     model.eval()
     n = len(dst_nodes)
     deltas = np.zeros(n, dtype=np.float32)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        chunk_dst = dst_nodes[start:end]
-        sk_chunk = skip_edges[start:end] if skip_edges is not None else None
-        ex_chunk = extra_edges[start:end] if extra_edges is not None else None
+    if n == 0:
+        return deltas
 
-        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
-        pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
-        )
-        base_logits, _ = model.forward_subgraph(**base_batch)
-        pert_logits, _ = model.forward_subgraph(**pert_batch)
-        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
+    cache = _unwrap_ego_cache(ego_cache)
+
+    # Identify active edits (items with neither extra_edge nor skip_edge have exact shift 0.0)
+    active_indices = [
+        i for i in range(n)
+        if (extra_edges is not None and extra_edges[i] is not None)
+        or (skip_edges is not None and skip_edges[i] is not None)
+    ]
+    if not active_indices:
+        return deltas
+
+    if isinstance(model, ChannelDecoupledSignedHGT):
+        causal_set = set(model.causal_rel_types)
+        causal_indices: List[int] = []
+        struct_indices: List[int] = []
+        for i in active_indices:
+            ex = extra_edges[i] if extra_edges is not None else None
+            sk = skip_edges[i] if skip_edges is not None else None
+            ex_is_struct = ex is not None and int(ex[1]) not in causal_set
+            sk_is_struct = sk is not None and int(sk[1]) not in causal_set
+            if ex_is_struct or sk_is_struct:
+                struct_indices.append(i)
+            else:
+                causal_indices.append(i)
+
+        if causal_indices:
+            entry = cache.get_struct_cache_entry(model, device)
+            if entry is None:
+                g = build_full_graph_tensors(cache.node_features, cache.node_type, cache.edges, device)
+                h0, h_struct = model.compute_full_structural_cache(
+                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                )
+                entry = cache.set_struct_cache_entry(
+                    model, device, model.causal_rel_types, h0, h_struct, g["node_type"]
+                )
+            h0 = entry["h0"]
+            h_struct = entry["h_struct"]
+            node_type_t = entry["node_type"]
+            total_causal = cache.count_edges_for_rels(model.causal_rel_types)
+
+            for start in range(0, len(causal_indices), batch_size):
+                chunk_idx = causal_indices[start:start + batch_size]
+                chunk_dst = [int(dst_nodes[i]) for i in chunk_idx]
+                ex_chunk = [extra_edges[i] for i in chunk_idx] if extra_edges is not None else None
+                sk_chunk = [skip_edges[i] for i in chunk_idx] if skip_edges is not None else None
+                dst_t = torch.tensor(chunk_dst, dtype=torch.long, device=device)
+
+                base_c, _ = cache.extract_causal_1hop_tensors(
+                    chunk_dst, model.causal_rel_types, device=device
+                )
+                base_has_causal = torch.full(
+                    (len(chunk_dst),), total_causal > 0, dtype=torch.bool, device=device
+                )
+                base_logits = model.forward_causal_from_struct_cache(
+                    h0, h_struct, node_type_t, dst_t,
+                    base_c["c_src_global"], base_c["c_dst_local"],
+                    base_c["c_rel"], base_c["c_anc"], base_c["c_sign"], base_c["c_beta"],
+                    graph_has_causal=base_has_causal,
+                )
+
+                pert_c, net_delta = cache.extract_causal_1hop_tensors(
+                    chunk_dst, model.causal_rel_types,
+                    extra_edges=ex_chunk, skip_edges=sk_chunk, device=device,
+                )
+                pert_has_causal = torch.from_numpy((total_causal + net_delta) > 0).to(device)
+                pert_logits = model.forward_causal_from_struct_cache(
+                    h0, h_struct, node_type_t, dst_t,
+                    pert_c["c_src_global"], pert_c["c_dst_local"],
+                    pert_c["c_rel"], pert_c["c_anc"], pert_c["c_sign"], pert_c["c_beta"],
+                    graph_has_causal=pert_has_causal,
+                )
+
+                chunk_deltas = (pert_logits - base_logits).cpu().numpy()
+                for local_i, orig_i in enumerate(chunk_idx):
+                    deltas[orig_i] = chunk_deltas[local_i]
+
+        if struct_indices:
+            _eval_uncapped_2hop_indices(
+                model, cache, struct_indices, dst_nodes, extra_edges, skip_edges,
+                device=device, batch_size=batch_size, deltas=deltas,
+            )
+        return deltas
+
+    _eval_uncapped_2hop_indices(
+        model, cache, active_indices, dst_nodes, extra_edges, skip_edges,
+        device=device, batch_size=batch_size, deltas=deltas,
+    )
     return deltas

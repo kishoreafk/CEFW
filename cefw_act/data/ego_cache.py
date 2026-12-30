@@ -8,6 +8,7 @@ invalidating only nodes within 2 hops of newly revealed edges.
 from __future__ import annotations
 
 from collections import deque
+import weakref
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -45,19 +46,60 @@ class EgoSubgraphCache:
         # Outgoing adjacency (used ONLY for 2-hop cache invalidation traversal)
         self.out_adj: List[List[int]] = [[] for _ in range(num_nodes)]
         self.edges = edges.subset(np.arange(len(edges)))
+        self._edge_counts_by_rel: Dict[int, int] = {}
         for s, d, r, a, sg, bt in zip(
             edges.src, edges.dst, edges.rel_type, edges.ancestry, edges.sign, edges.beta
         ):
-            si, di = int(s), int(d)
-            self.in_adj[di].append((si, int(r), int(a), float(sg), float(bt)))
+            si, di, ri = int(s), int(d), int(r)
+            self.in_adj[di].append((si, ri, int(a), float(sg), float(bt)))
             self.out_adj[si].append(di)
+            self._edge_counts_by_rel[ri] = self._edge_counts_by_rel.get(ri, 0) + 1
 
         # Compact ego summary cache: node_id -> np.ndarray [ego_feat_dim]
         self._summary_cache: Dict[int, np.ndarray] = {}
+        # Full-graph structural embedding cache for ChannelDecoupledSignedHGT:
+        # (id(model), str(device)) -> {"model_ref": weakref, "causal_rel_types": frozenset, "h0": Tensor, "h_struct": Tensor, "node_type": Tensor}
+        self._struct_embed_cache: Dict[Tuple[int, str], dict] = {}
         # Raw ego feature dimension: node_feat + per-rel-anc signed stats (3*2*5=30) + weighted 1-hop neighbor feat mean + conflict/deg stats
         self.feat_dim = self.node_features.shape[1]
         self.rel_stat_dim = self.num_rel_types * 2 * 5  # count, pos_beta, neg_beta, net_beta, conflict_idx
         self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
+
+    def total_edge_count(self) -> int:
+        return sum(self._edge_counts_by_rel.values())
+
+    def count_edges_for_rels(self, rel_types: Iterable[int]) -> int:
+        return sum(self._edge_counts_by_rel.get(int(r), 0) for r in rel_types)
+
+    def get_struct_cache_entry(self, model: object, device: torch.device) -> Optional[dict]:
+        key = (id(model), str(device))
+        entry = self._struct_embed_cache.get(key)
+        if entry is None:
+            return None
+        if entry["model_ref"]() is not model:
+            self._struct_embed_cache.pop(key, None)
+            return None
+        return entry
+
+    def set_struct_cache_entry(
+        self,
+        model: object,
+        device: torch.device,
+        causal_rel_types: Iterable[int],
+        h0: torch.Tensor,
+        h_struct: torch.Tensor,
+        node_type: torch.Tensor,
+    ) -> dict:
+        key = (id(model), str(device))
+        entry = {
+            "model_ref": weakref.ref(model),
+            "causal_rel_types": frozenset(int(r) for r in causal_rel_types),
+            "h0": h0,
+            "h_struct": h_struct,
+            "node_type": node_type,
+        }
+        self._struct_embed_cache[key] = entry
+        return entry
 
     def add_edges(self, new_edges: EdgeArray) -> List[int]:
         """Incrementally insert revealed edges and invalidate only affected <=2-hop nodes."""
@@ -65,15 +107,27 @@ class EgoSubgraphCache:
             return []
         self.edges = self.edges.concat(new_edges)
         seeds = set()
+        added_rels = set()
         for s, d, r, a, sg, bt in zip(
             new_edges.src, new_edges.dst, new_edges.rel_type,
             new_edges.ancestry, new_edges.sign, new_edges.beta,
         ):
-            si, di = int(s), int(d)
-            self.in_adj[di].append((si, int(r), int(a), float(sg), float(bt)))
+            si, di, ri = int(s), int(d), int(r)
+            self.in_adj[di].append((si, ri, int(a), float(sg), float(bt)))
             self.out_adj[si].append(di)
+            self._edge_counts_by_rel[ri] = self._edge_counts_by_rel.get(ri, 0) + 1
+            added_rels.add(ri)
             seeds.add(di)
             seeds.add(si)
+
+        # Invalidate cached full-graph structural embeddings only if any added edge is non-causal
+        if self._struct_embed_cache:
+            stale_keys = [
+                k for k, entry in self._struct_embed_cache.items()
+                if not added_rels.issubset(entry["causal_rel_types"])
+            ]
+            for k in stale_keys:
+                del self._struct_embed_cache[k]
 
         # BFS forward up to 2 hops from endpoints to invalidate stale summaries
         affected = set(seeds)
@@ -125,7 +179,6 @@ class EgoSubgraphCache:
             nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
         if extra_edge is not None:
             nbrs = list(nbrs) + [extra_edge]
-        nbrs = self._cap_h1(nbrs)
 
         out = np.zeros(self.ego_dim, dtype=np.float32)
         out[:self.feat_dim] = self.node_features[node_id]
@@ -170,15 +223,20 @@ class EgoSubgraphCache:
             nbr_acc += signed_b * self.node_features[s]
             nbr_w_sum += abs(bt)
 
-            # Bounded 2-hop aggregate signal
+            # 2-hop aggregate signal: uncapped for causal_rel_types; deterministic -abs(beta) ranking otherwise
             h2_nbrs = self.in_adj[s]
-            if len(h2_nbrs) > self.max_h2:
-                h2_nbrs = h2_nbrs[:self.max_h2]
-            for _, r2, _, sg2, bt2 in h2_nbrs:
-                if self.causal_rel_types is not None and r2 not in self.causal_rel_types:
-                    continue
-                h2_signed_sum += sg * sg2 * bt2 * 0.25
-                h2_count += 1.0
+            if self.causal_rel_types is not None:
+                for _, r2, _, sg2, bt2 in h2_nbrs:
+                    if r2 not in self.causal_rel_types:
+                        continue
+                    h2_signed_sum += sg * sg2 * bt2 * 0.25
+                    h2_count += 1.0
+            else:
+                if self.max_h2 > 0 and len(h2_nbrs) > self.max_h2:
+                    h2_nbrs = sorted(h2_nbrs, key=lambda x: (-abs(x[4]), x[0], x[1], x[2]))[:self.max_h2]
+                for _, r2, _, sg2, bt2 in h2_nbrs:
+                    h2_signed_sum += sg * sg2 * bt2 * 0.25
+                    h2_count += 1.0
 
         # Per-(rel, anc) conflict index = 2*min(pos, neg)/(pos+neg+eps)
         for idx in range(self.num_rel_types * 2):
@@ -222,18 +280,110 @@ class EgoSubgraphCache:
         """Compute node summary with one hypothetical edge added."""
         return self._compute_node_summary(dst_node, extra_edge=(src_node, rel_type, ancestry, sign, beta))
 
+    def extract_causal_1hop_tensors(
+        self,
+        center_nodes: Sequence[int],
+        causal_rel_types: Sequence[int],
+        extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
+        skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
+        device: torch.device = torch.device("cpu"),
+    ) -> Tuple[dict, np.ndarray]:
+        """Extract uncapped 1-hop incoming causal edges for center_nodes without mutating in_adj."""
+        causal_set = set(int(r) for r in causal_rel_types)
+        c_src_global: List[int] = []
+        c_dst_local: List[int] = []
+        c_rel: List[int] = []
+        c_anc: List[int] = []
+        c_sign: List[float] = []
+        c_beta: List[float] = []
+        net_causal_delta = np.zeros(len(center_nodes), dtype=np.int64)
+
+        for idx, c_node in enumerate(center_nodes):
+            c = int(c_node)
+            sk = skip_edges[idx] if skip_edges is not None else None
+            ex = extra_edges[idx] if extra_edges is not None else None
+            removed = 0
+            for s, r, a, sg, bt in self.in_adj[c]:
+                if r not in causal_set:
+                    continue
+                if sk is not None and s == sk[0] and r == sk[1] and a == sk[2]:
+                    removed += 1
+                    continue
+                c_src_global.append(s)
+                c_dst_local.append(idx)
+                c_rel.append(r)
+                c_anc.append(a)
+                c_sign.append(sg)
+                c_beta.append(bt)
+            added = 0
+            if ex is not None and int(ex[1]) in causal_set:
+                added = 1
+                c_src_global.append(int(ex[0]))
+                c_dst_local.append(idx)
+                c_rel.append(int(ex[1]))
+                c_anc.append(int(ex[2]))
+                c_sign.append(float(ex[3]))
+                c_beta.append(float(ex[4]))
+            net_causal_delta[idx] = added - removed
+
+        if c_src_global:
+            tensors = {
+                "c_src_global": torch.tensor(c_src_global, dtype=torch.long, device=device),
+                "c_dst_local": torch.tensor(c_dst_local, dtype=torch.long, device=device),
+                "c_rel": torch.tensor(c_rel, dtype=torch.long, device=device),
+                "c_anc": torch.tensor(c_anc, dtype=torch.long, device=device),
+                "c_sign": torch.tensor(c_sign, dtype=torch.float32, device=device),
+                "c_beta": torch.tensor(c_beta, dtype=torch.float32, device=device),
+            }
+        else:
+            tensors = {
+                "c_src_global": torch.zeros(0, dtype=torch.long, device=device),
+                "c_dst_local": torch.zeros(0, dtype=torch.long, device=device),
+                "c_rel": torch.zeros(0, dtype=torch.long, device=device),
+                "c_anc": torch.zeros(0, dtype=torch.long, device=device),
+                "c_sign": torch.zeros(0, dtype=torch.float32, device=device),
+                "c_beta": torch.zeros(0, dtype=torch.float32, device=device),
+            }
+        return tensors, net_causal_delta
+
+    def estimate_local_2hop_edge_count(
+        self,
+        center_node: int,
+        extra_edge: Optional[Tuple[int, int, int, float, float]] = None,
+        skip_edge: Optional[Tuple[int, int, int]] = None,
+    ) -> int:
+        """Estimate uncapped 2-hop incoming edge count for adaptive memory-bounded chunking."""
+        c = int(center_node)
+        seen = {c}
+        total = 0
+        for s, r, a, _, _ in self.in_adj[c]:
+            if skip_edge is not None and s == skip_edge[0] and r == skip_edge[1] and a == skip_edge[2]:
+                continue
+            total += 1
+            if s not in seen:
+                seen.add(s)
+                total += len(self.in_adj[s])
+        if extra_edge is not None:
+            total += 1
+            es = int(extra_edge[0])
+            if es not in seen:
+                seen.add(es)
+                total += len(self.in_adj[es])
+        return total
+
     def extract_local_2hop_tensors(
         self,
         center_nodes: Sequence[int],
         extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
         skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
         device: torch.device = torch.device("cpu"),
+        cap_neighbors: bool = False,
     ) -> dict:
         """Extract a batched disjoint union of local 2-hop ego-subgraphs for exact scorer eval.
 
-        Guarantees that a 2-layer SignedHGT forward pass on this batch produces the
-        exact same logits for `center_nodes` as running on the full bounded graph,
-        without ever re-encoding unrelated nodes!
+        When cap_neighbors=False (default), extracts the full uncapped 2-hop incoming
+        neighborhood so a 2-layer SignedHGT forward pass matches full-graph predict_logits
+        exactly without neighbor eviction.
         """
         node_x_list: List[np.ndarray] = []
         node_type_list: List[int] = []
@@ -269,9 +419,10 @@ class EgoSubgraphCache:
                 h1 = [e for e in h1 if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])]
             if ex is not None:
                 h1 = list(h1) + [ex]
-            h1 = self._cap_h1(h1)
+            if cap_neighbors:
+                h1 = self._cap_h1(h1)
 
-            h1_nodes_seen = set()
+            h1_nodes_seen = {c}
             for s, r, a, sg, bt in h1:
                 sl = get_local(s)
                 edge_src.append(sl); edge_dst.append(c_local)
@@ -280,7 +431,7 @@ class EgoSubgraphCache:
                 if s not in h1_nodes_seen:
                     h1_nodes_seen.add(s)
                     h2 = self.in_adj[s]
-                    if len(h2) > self.max_h2:
+                    if cap_neighbors and len(h2) > self.max_h2:
                         h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
                     for s2, r2, a2, sg2, bt2 in h2:
                         s2l = get_local(s2)
