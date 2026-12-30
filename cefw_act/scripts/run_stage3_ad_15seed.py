@@ -130,6 +130,7 @@ def run_episode(
         edges=oracle.obs_edges,
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+        summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
     )
     go_model = VariationalEIGProxy(ego_dim=ego_cache.ego_dim, latent_dim=32, hidden_dim=96).to(device)
     go_model.load_state_dict(go_init_state)
@@ -402,6 +403,7 @@ def main() -> int:
             edges=oracle.obs_edges_0,
             max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
             max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+            summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
         )
         scorer = SignedHGTScorer(
             in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],

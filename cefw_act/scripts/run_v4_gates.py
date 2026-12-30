@@ -184,10 +184,11 @@ def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
         node_type=oracle.node_type,
         node_ancestry=oracle.node_ancestry,
         edges=oracle.obs_edges,
-        num_rel_types=4,
+        num_rel_types=getattr(oracle, "num_rel_types", 4),
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
         causal_rel_types=CAUSAL_REL_TYPES,
+        summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
     )
 
 

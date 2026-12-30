@@ -404,6 +404,8 @@ class RealADPrimeKGReplayOracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        # Raw static count shortcut columns: obs_t_counts (dim 9), node_ancestry (core_dim + 3), obs_deg (core_dim + 4)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (9, core_dim + 3, core_dim + 4)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(

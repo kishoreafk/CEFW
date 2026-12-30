@@ -549,6 +549,7 @@ class RealT2DPrimeKGReplayOracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         # Build candidate-incident real hidden oracle pool U_0
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)

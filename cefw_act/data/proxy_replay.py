@@ -339,6 +339,7 @@ class RealT2DProxyReplayOracle:
         # Compute observed node degree feature from G_0 ONLY
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, feat_z.shape[1] + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (feat_z.shape[1] + 4,)
 
         # Split genes symmetrically into train / cal / cand (ensuring real held-out tissue conflicts in cand & cal!)
         g_perm = self.rng.permutation(self.num_genes)

@@ -30,6 +30,7 @@ class EgoSubgraphCache:
         max_neighbors_hop1: int = 32,
         max_neighbors_hop2: int = 16,
         causal_rel_types: Optional[Sequence[int]] = None,
+        summary_mask_feat_cols: Optional[Sequence[int]] = None,
     ):
         self.num_nodes = num_nodes
         self.node_features = node_features.astype(np.float32)
@@ -58,6 +59,24 @@ class EgoSubgraphCache:
         self.feat_dim = self.node_features.shape[1]
         self.rel_stat_dim = self.num_rel_types * 2 * 5  # count, pos_beta, neg_beta, net_beta, conflict_idx
         self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
+
+        if summary_mask_feat_cols is not None:
+            raw_mask_cols = sorted(set(int(c) for c in summary_mask_feat_cols))
+            for c in raw_mask_cols:
+                if c < 0 or c >= self.feat_dim:
+                    raise ValueError(
+                        f"summary_mask_feat_cols index {c} out of bounds for feat_dim={self.feat_dim}"
+                    )
+            self.summary_mask_feat_cols: Tuple[int, ...] = tuple(raw_mask_cols)
+        else:
+            self.summary_mask_feat_cols = ()
+
+        offset_nbr = self.feat_dim + self.rel_stat_dim
+        self.summary_mask_cols: Tuple[int, ...] = tuple(
+            list(self.summary_mask_feat_cols)
+            + [offset_nbr + c for c in self.summary_mask_feat_cols]
+        )
+        self._summary_mask_idx = np.array(self.summary_mask_cols, dtype=np.int64)
 
     def add_edges(self, new_edges: EdgeArray) -> List[int]:
         """Incrementally insert revealed edges and invalidate only affected <=2-hop nodes."""
@@ -172,6 +191,12 @@ class EgoSubgraphCache:
 
             # Bounded 2-hop aggregate signal
             h2_nbrs = self.in_adj[s]
+            if skip_edge is not None:
+                sk_s, sk_r, sk_a = skip_edge
+                h2_nbrs = [
+                    e for e in h2_nbrs
+                    if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)
+                ]
             if len(h2_nbrs) > self.max_h2:
                 h2_nbrs = h2_nbrs[:self.max_h2]
             for _, r2, _, sg2, bt2 in h2_nbrs:
@@ -198,6 +223,8 @@ class EgoSubgraphCache:
         out[offset_glob + 3] = sas_net
         out[offset_glob + 4] = eur_net
         out[offset_glob + 5] = h2_signed_sum / max(np.sqrt(h2_count), 1.0)
+        if len(self._summary_mask_idx) > 0:
+            out[self._summary_mask_idx] = 0.0
         return out
 
     def get_ego_summaries(self, node_ids: Sequence[int]) -> np.ndarray:
@@ -221,6 +248,15 @@ class EgoSubgraphCache:
     ) -> np.ndarray:
         """Compute node summary with one hypothetical edge added."""
         return self._compute_node_summary(dst_node, extra_edge=(src_node, rel_type, ancestry, sign, beta))
+
+    def get_swapped_summary(
+        self,
+        dst_node: int,
+        skip_edge: Tuple[int, int, int],
+        extra_edge: Tuple[int, int, int, float, float],
+    ) -> np.ndarray:
+        """Compute node summary with one edge removed and a replacement edge added."""
+        return self._compute_node_summary(dst_node, extra_edge=extra_edge, skip_edge=skip_edge)
 
     def extract_local_2hop_tensors(
         self,
@@ -280,6 +316,11 @@ class EgoSubgraphCache:
                 if s not in h1_nodes_seen:
                     h1_nodes_seen.add(s)
                     h2 = self.in_adj[s]
+                    if sk is not None:
+                        h2 = [
+                            e for e in h2
+                            if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])
+                        ]
                     if len(h2) > self.max_h2:
                         h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
                     for s2, r2, a2, sg2, bt2 in h2:
