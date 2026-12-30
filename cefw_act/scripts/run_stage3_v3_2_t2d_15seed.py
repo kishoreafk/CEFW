@@ -67,6 +67,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 
 
 SEEDS_15 = [42, 123, 2026, 7, 99, 1, 2, 3, 5, 11, 13, 17, 19, 23, 29]
@@ -480,7 +481,9 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),

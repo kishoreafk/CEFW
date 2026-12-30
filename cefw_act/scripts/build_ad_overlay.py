@@ -27,7 +27,7 @@ import ssl
 import time
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -39,6 +39,13 @@ OUT = ROOT / "cache" / "ad_overlays"
 OUT.mkdir(parents=True, exist_ok=True)
 CTX = ssl.create_default_context()
 DISEASE_ID = "MONDO_0004975"
+OT_GRAPHQL_URL = "https://api.platform.opentargets.org/api/v4/graphql"
+EXPECTED_OT_RELEASE = "26.12"
+_LAST_VERIFIED_OT_VERSION: Optional[str] = None
+
+
+class OpenTargetsVersionError(RuntimeError):
+    """Raised when the live Open Targets GraphQL API dataVersion does not match the pinned release."""
 
 AD_EQTL_STUDIES: List[Tuple[str, str, str]] = [
     ("QTS000015", "QTD000171", "QTD000171_GTEx_brain_cortex"),
@@ -138,9 +145,77 @@ def _fetch_ot_part(args: Tuple[str, str, str]) -> List[dict]:
     ]
 
 
-def fetch_ot_2612_graphql_metadata() -> pl.DataFrame:
+def _format_ot_data_version(data_version: Any) -> str:
+    """Normalize Open Targets GraphQL meta.dataVersion into 'YY.MM' format."""
+    if isinstance(data_version, str):
+        cleaned = data_version.strip()
+        if cleaned:
+            return cleaned
+    if isinstance(data_version, dict):
+        year = data_version.get("year")
+        month = data_version.get("month")
+        if year is not None and month is not None:
+            year_str = str(year).strip()
+            month_str = str(month).strip().zfill(2)
+            if year_str and month_str:
+                return f"{year_str}.{month_str}"
+    raise OpenTargetsVersionError(
+        f"Invalid or missing Open Targets GraphQL meta.dataVersion payload: {data_version!r}"
+    )
+
+
+def verify_ot_graphql_data_version(
+    expected_release: str = EXPECTED_OT_RELEASE,
+    url: str = OT_GRAPHQL_URL,
+) -> str:
+    """Query Open Targets GraphQL meta.dataVersion and fail fast on any release mismatch."""
+    query = "{ meta { dataVersion { year month iteration } } }"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"query": query}).encode(),
+        headers={"Content-Type": "application/json", "User-Agent": "cefw-act/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30, context=CTX) as r:
+        payload = json.loads(r.read().decode())
+    if payload.get("errors"):
+        raise OpenTargetsVersionError(
+            f"Open Targets GraphQL meta.dataVersion query returned errors: {payload['errors']}"
+        )
+    data_version = (payload.get("data") or {}).get("meta", {}).get("dataVersion")
+    actual_release = _format_ot_data_version(data_version)
+    if actual_release != expected_release:
+        raise OpenTargetsVersionError(
+            f"Open Targets GraphQL meta.dataVersion mismatch: expected '{expected_release}', got '{actual_release}'"
+        )
+    return actual_release
+
+
+def _record_verified_ot_version_in_manifest(verified_version: str) -> None:
+    """Write or update ot_2612_data_version in ad_overlay_manifest.json."""
+    manifest_p = OUT / "ad_overlay_manifest.json"
+    manifest: Dict[str, Any] = {}
+    if manifest_p.exists():
+        try:
+            manifest = json.loads(manifest_p.read_text())
+        except json.JSONDecodeError:
+            manifest = {}
+    manifest["ot_2612_data_version"] = verified_version
+    manifest_p.write_text(json.dumps(manifest, indent=2))
+
+
+def fetch_ot_2612_graphql_metadata(expected_release: str = EXPECTED_OT_RELEASE) -> pl.DataFrame:
     """Pull exact 26.12 AD target symbols, overall score, datatypeScores, and datasourceScores."""
-    url = "https://api.platform.opentargets.org/api/v4/graphql"
+    global _LAST_VERIFIED_OT_VERSION
+    _LAST_VERIFIED_OT_VERSION = None
+    verified_version = verify_ot_graphql_data_version(
+        expected_release=expected_release,
+        url=OT_GRAPHQL_URL,
+    )
+    _LAST_VERIFIED_OT_VERSION = verified_version
+    print(f"  Verified Open Targets GraphQL meta.dataVersion == {verified_version}")
+
+    url = OT_GRAPHQL_URL
     rows = []
     idx = 0
     size = 500
@@ -184,8 +259,11 @@ def fetch_ot_2612_graphql_metadata() -> pl.DataFrame:
         idx += 1
         if idx * size >= total:
             break
-    print(f"  Fetched {len(rows)} AD targets from OT 26.12 GraphQL")
-    return pl.DataFrame(rows)
+    df = pl.DataFrame(rows)
+    if len(df) > 0:
+        df = df.unique(subset=["targetId"], keep="first", maintain_order=True)
+    print(f"  Fetched {len(df)} unique AD targets from OT {verified_version} GraphQL")
+    return df
 
 
 def merge_ot_2609_2612(df_2612: pl.DataFrame, df_2609: pl.DataFrame) -> pl.DataFrame:
@@ -229,6 +307,9 @@ def download_ot_ad() -> pl.DataFrame:
 
     # 1. 26.12 exact metadata via GraphQL (~15s total, includes symbol + chembl + gwas_cs!)
     df_2612 = fetch_ot_2612_graphql_metadata()
+    verified_version = _LAST_VERIFIED_OT_VERSION or EXPECTED_OT_RELEASE
+    if len(df_2612) > 0:
+        df_2612 = df_2612.unique(subset=["targetId"], keep="first", maintain_order=True)
 
     # 2. 26.09 exact scores from EBI Open Targets 26.09 parquet dump (2 workers + curl retry)
     base_2609 = "https://ftp.ebi.ac.uk/pub/databases/opentargets/platform/26.09/output/association_overall_direct/"
@@ -249,6 +330,7 @@ def download_ot_ad() -> pl.DataFrame:
     merged = merge_ot_2609_2612(df_2612, df_2609)
 
     merged.write_parquet(out_p)
+    _record_verified_ot_version_in_manifest(verified_version)
     n_new = int(((merged["score_2609"] == 0.0) & (merged["score_2612"] > 0.0)).sum())
     n_ch = int((merged["chembl_2612"] > 0.0).sum())
     n_gw = int((merged["gwas_cs_2612"] > 0.0).sum())
@@ -261,9 +343,18 @@ def main() -> int:
     eq = download_eqtl_ad()
     ot = download_ot_ad()
     n_ov = len(set(eq["gene_id"].to_list()) & set(ot["targetId"].to_list()))
+    existing_version = None
+    manifest_p = OUT / "ad_overlay_manifest.json"
+    if manifest_p.exists():
+        try:
+            existing_version = json.loads(manifest_p.read_text()).get("ot_2612_data_version")
+        except json.JSONDecodeError:
+            existing_version = None
+    verified_version = _LAST_VERIFIED_OT_VERSION or existing_version or EXPECTED_OT_RELEASE
     manifest = {
         "disease_id": DISEASE_ID,
         "disease_name": "Alzheimer disease",
+        "ot_2612_data_version": verified_version,
         "eqtl_edges": len(eq),
         "eqtl_genes": int(eq["gene_id"].n_unique()),
         "eqtl_tissues": sorted(eq["tissue"].unique().to_list()),
@@ -273,7 +364,7 @@ def main() -> int:
         "overlap_eqtl_ot": n_ov,
         "elapsed_sec": round(time.perf_counter() - t0, 1),
     }
-    (OUT / "ad_overlay_manifest.json").write_text(json.dumps(manifest, indent=2))
+    manifest_p.write_text(json.dumps(manifest, indent=2))
     print("AD Overlay Manifest:", json.dumps(manifest, indent=2))
     return 0
 

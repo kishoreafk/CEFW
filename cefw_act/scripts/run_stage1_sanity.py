@@ -36,6 +36,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.acquisition.witness_policy import score_cefw_act_queries
 
 
@@ -144,8 +145,10 @@ def main() -> int:
     local_diff = float(np.max(np.abs(full_logits - local_logits.cpu().numpy())))
     print(f"[Stage 1] Local 2-hop vs full-graph max logit diff: {local_diff:.5f}")
 
-    # 4. Build offline masked-edge replay dataset from G_0 (strictly train+cal genes)
-    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    # 4. Build offline masked-edge replay dataset from G_0 (strictly train genes)
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.train_genes
+    forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     t_replay = time.perf_counter()
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges, ego_cache, scorer, allowed,

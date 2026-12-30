@@ -18,6 +18,7 @@ Independent 2nd disease validation using the exact same open-access architecture
 
 from __future__ import annotations
 
+import pickle
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -76,9 +77,37 @@ def load_primekg_ad_stripped_context(
     max_context_nodes: int = 450,
     max_ppi_edges: int = 45000,
     max_ctx_edges: int = 22000,
+    cache_dir: Optional[str | Path] = None,
 ) -> dict:
     """Load PrimeKG and strip ALL direct Alzheimer's Disease edges (assert 0 remain)."""
-    nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
+    primekg_dir = Path(primekg_dir)
+    nodes_path = primekg_dir / "nodes.csv"
+    edges_path = primekg_dir / "edges.csv"
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st_n = nodes_path.stat()
+        st_e = edges_path.stat()
+        key = _hash_cache_key([
+            "primekg_ad",
+            st_n.st_size,
+            st_n.st_mtime_ns,
+            st_e.st_size,
+            st_e.st_mtime_ns,
+            max_context_nodes,
+            max_ppi_edges,
+            max_ctx_edges,
+            gene_symbols,
+        ])
+        cache_path = disk_cache / f"primekg_ad_{key}.pkl"
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as fh:
+                    return pickle.load(fh)
+            except Exception:
+                pass
+
+    nodes = pl.read_csv(nodes_path, infer_schema=False)
     ad_nodes_df = nodes.filter(
         (pl.col("node_type") == "disease")
         & pl.col("node_name").str.to_lowercase().str.contains(r"alzheimer")
@@ -99,7 +128,7 @@ def load_primekg_ad_stripped_context(
     universe_pkg_set = set(universe_pkg_to_gid.keys())
     node_type_map = dict(zip(nodes["node_index"].to_list(), nodes["node_type"].to_list()))
 
-    edges = pl.read_csv(primekg_dir / "edges.csv", infer_schema=False)
+    edges = pl.read_csv(edges_path, infer_schema=False)
     ecols = edges.columns
     x_col = "x_index" if "x_index" in ecols else ecols[2]
     y_col = "y_index" if "y_index" in ecols else ecols[3]
@@ -119,11 +148,13 @@ def load_primekg_ad_stripped_context(
     ctx_adj: Dict[str, List[int]] = {}
     ctx_type: Dict[str, str] = {}
 
-    for rel, x_id, y_id in edges_clean.select([r_col, x_col, y_col]).iter_rows():
+    universe_pkg_list = list(universe_pkg_set)
+    edges_rel = edges_clean.filter(
+        pl.col(x_col).is_in(universe_pkg_list) | pl.col(y_col).is_in(universe_pkg_list)
+    )
+    for rel, x_id, y_id in edges_rel.select([r_col, x_col, y_col]).iter_rows():
         in_x = x_id in universe_pkg_set
         in_y = y_id in universe_pkg_set
-        if not (in_x or in_y):
-            continue
         if in_x:
             gx = universe_pkg_to_gid[x_id]
             ty = node_type_map.get(y_id, "")
@@ -168,7 +199,7 @@ def load_primekg_ad_stripped_context(
         f"  [PrimeKG-AD] Stripped {n_stripped} direct AD edges across {len(ad_node_idx)} nodes ({ad_names[:6]}); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-AD ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
-    return {
+    result = {
         "n_raw_edges": n_raw,
         "n_stripped_ad_edges": n_stripped,
         "ad_nodes_stripped": ad_names,
@@ -178,6 +209,12 @@ def load_primekg_ad_stripped_context(
         "num_ctx_nodes": len(ranked_ctx),
         "ctx_edges": ctx_edges_out,
     }
+    if cache_path is not None:
+        try:
+            _atomic_write_pickle(cache_path, result)
+        except OSError:
+            pass
+    return result
 
 
 class RealADPrimeKGReplayOracle:
@@ -253,7 +290,8 @@ class RealADPrimeKGReplayOracle:
         self.gene_ids = joined["targetId"].to_list()
         self.gene_symbols = joined["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         g_perm = self.rng.permutation(self.num_genes)
         self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
