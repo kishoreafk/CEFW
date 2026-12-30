@@ -25,6 +25,12 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+from cefw_act.data.primekg_strip import (
+    AD_MONDO_IDS,
+    AD_NAME_REGEX,
+    match_disease_nodes,
+    strip_disease_and_2hop_drugs,
+)
 from cefw_act.data.proxy_replay_v3 import _zscore_cols, load_gtex_v10_matrix
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
@@ -72,14 +78,13 @@ def load_primekg_ad_stripped_context(
     max_ppi_edges: int = 45000,
     max_ctx_edges: int = 22000,
 ) -> dict:
-    """Load PrimeKG and strip ALL direct Alzheimer's Disease edges (assert 0 remain)."""
+    """Load PrimeKG and strip AD disease families and 2-hop drugs (assert 0 remain)."""
     nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
-    ad_nodes_df = nodes.filter(
-        (pl.col("node_type") == "disease")
-        & pl.col("node_name").str.to_lowercase().str.contains(r"alzheimer")
+    ad_node_idx, ad_names = match_disease_nodes(
+        nodes,
+        mondo_ids=AD_MONDO_IDS,
+        name_regex=AD_NAME_REGEX,
     )
-    ad_node_idx = set(ad_nodes_df["node_index"].to_list())
-    ad_names = ad_nodes_df["node_name"].to_list()
 
     pkg_genes = nodes.filter(pl.col("node_type") == "gene/protein")
     sym_to_pkg = {}
@@ -101,11 +106,17 @@ def load_primekg_ad_stripped_context(
     r_col = "relation" if "relation" in ecols else ecols[0]
 
     n_raw = len(edges)
-    ad_list = list(ad_node_idx)
-    edges_clean = edges.filter((~pl.col(x_col).is_in(ad_list)) & (~pl.col(y_col).is_in(ad_list)))
-    n_stripped = n_raw - len(edges_clean)
-    rem = edges_clean.filter(pl.col(x_col).is_in(ad_list) | pl.col(y_col).is_in(ad_list))
-    assert len(rem) == 0, f"LEAKAGE: {len(rem)} direct Alzheimer edges remained in PrimeKG!"
+    edges_clean, stripped_drug_idx, n_stripped, n_stripped_drug_edges = (
+        strip_disease_and_2hop_drugs(
+            edges,
+            nodes,
+            ad_node_idx,
+            x_col=x_col,
+            y_col=y_col,
+            disease_label="Alzheimer",
+        )
+    )
+    stripped_all = ad_node_idx | stripped_drug_idx
 
     deg_types = ["gene/protein", "disease", "pathway", "drug", "biological_process", "anatomy"]
     dt_to_col = {t: i for i, t in enumerate(deg_types)}
@@ -142,9 +153,14 @@ def load_primekg_ad_stripped_context(
                 ctx_adj.setdefault(x_id, []).append(gy)
                 ctx_type[x_id] = tx
 
+    leaked_ctx = set(ctx_adj.keys()) & stripped_all
+    assert len(leaked_ctx) == 0, (
+        f"LEAKAGE: {len(leaked_ctx)} stripped AD disease/drug nodes remained in ctx_adj!"
+    )
+
     ranked_ctx = sorted(
         [(k, v) for k, v in ctx_adj.items() if len(v) >= 4],
-        key=lambda kv: -len(kv[1]),
+        key=lambda kv: (-len(kv[1]), kv[0]),
     )[:max_context_nodes]
     ppi_list = sorted(ppi_pairs)
     if len(ppi_list) > max_ppi_edges:
@@ -160,13 +176,16 @@ def load_primekg_ad_stripped_context(
             break
 
     print(
-        f"  [PrimeKG-AD] Stripped {n_stripped} direct AD edges across {len(ad_node_idx)} nodes ({ad_names[:6]}); "
+        f"  [PrimeKG-AD] Stripped {n_stripped} edges across {len(ad_node_idx)} AD disease nodes "
+        f"({ad_names[:6]}) and {len(stripped_drug_idx)} 2-hop drug nodes ({n_stripped_drug_edges} drug edges); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-AD ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
     return {
         "n_raw_edges": n_raw,
         "n_stripped_ad_edges": n_stripped,
         "ad_nodes_stripped": ad_names,
+        "n_stripped_drug_nodes": len(stripped_drug_idx),
+        "n_stripped_drug_edges": n_stripped_drug_edges,
         "genes_matched_primekg": len(universe_pkg_to_gid),
         "pkg_deg_feats": np.log1p(pkg_deg_feats),
         "ppi_pairs": ppi_list,
