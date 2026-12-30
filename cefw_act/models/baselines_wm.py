@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import warnings
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -99,15 +100,12 @@ class EMAGraphJEPA(nn.Module):
         z_u: torch.Tensor,
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
-        outcome_idx: Optional[torch.Tensor] = None,
+        outcome_idx: torch.Tensor,
     ) -> torch.Tensor:
-        feat = torch.cat([z_v, z_u, self.rel_emb(rel_type), self.anc_emb(ancestry)], dim=-1)
-        if outcome_idx is not None:
-            o_e = self.out_emb(outcome_idx)
-        else:
-            p_o = F.softmax(self.probe_outcome(feat), dim=-1)
-            o_e = p_o @ self.out_emb.weight
-        inp = torch.cat([feat, o_e], dim=-1)
+        inp = torch.cat(
+            [z_v, z_u, self.rel_emb(rel_type), self.anc_emb(ancestry), self.out_emb(outcome_idx)],
+            dim=-1,
+        )
         return self.predictor(inp)
 
 
@@ -136,7 +134,7 @@ def train_ema_jepa_baseline(
     txu = torch.from_numpy(train_data["tr_xu"]).to(device)
     trel = torch.from_numpy(train_data["tr_rel"]).to(device)
     tanc = torch.from_numpy(train_data["tr_anc"]).to(device)
-    to_idx = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
+    toid = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
 
     epochs = int(cfg.get("epochs", 35))
     bs = int(cfg.get("batch_size", 256))
@@ -150,7 +148,7 @@ def train_ema_jepa_baseline(
             opt.zero_grad()
             zv = model.encode(txv[it])
             zu = model.encode(txu[it])
-            z_pred = model.predict_latent(zv, zu, trel[it], tanc[it], to_idx[it])
+            z_pred = model.predict_latent(zv, zu, trel[it], tanc[it], toid[it])
             with torch.no_grad():
                 z_tgt = model.target_encoder(txv_full[it])
             loss = F.mse_loss(z_pred, z_tgt)
@@ -176,8 +174,8 @@ def train_ema_jepa_baseline(
     with torch.no_grad():
         zv_tr = model.encode(txv)
         zu_tr = model.encode(txu)
-        zp_tr = model.predict_latent(zv_tr, zu_tr, trel, tanc, to_idx)
-        dz_tr = zp_tr - model.target_encoder(txv)
+        zp_tr = model.predict_latent(zv_tr, zu_tr, trel, tanc, toid)
+        dz_tr = zp_tr - zv_tr
         zv_c = model.encode(cls_xv)
         zu_c = model.encode(cls_xu)
         feat_c = torch.cat([zv_c, zu_c, model.rel_emb(cls_rel), model.anc_emb(cls_anc)], dim=-1)
@@ -216,17 +214,17 @@ def evaluate_ema_jepa(
     o_pred = model.probe_outcome(feat_c).argmax(dim=-1).cpu().numpy() - 1
     acc = float((o_pred == y_cls).mean())
 
-    txv = torch.from_numpy(val_data["tr_xv"]).to(device)
-    txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)
-    txu = torch.from_numpy(val_data["tr_xu"]).to(device)
-    trel = torch.from_numpy(val_data["tr_rel"]).to(device)
-    tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
-    to_idx = torch.from_numpy(outcome_val_to_idx(val_data["tr_outcome"])).to(device)
+    txv = vt["tr_xv"]
+    txv_full = vt["tr_xv_full"]
+    txu = vt["tr_xu"]
+    trel = vt["tr_rel"]
+    tanc = vt["tr_anc"]
+    toid = vt["tr_oidx"]
     tdelta_true = val_data["tr_delta_eta"]
 
     ztv = model.encode(txv)
     ztu = model.encode(txu)
-    zt_pred = model.predict_latent(ztv, ztu, trel, tanc, to_idx)
+    zt_pred = model.predict_latent(ztv, ztu, trel, tanc, toid)
     zt_full = model.target_encoder(txv_full)
     zt_masked_tgt = model.target_encoder(txv)
     dz_pred = zt_pred - zt_masked_tgt
@@ -235,6 +233,20 @@ def evaluate_ema_jepa(
     rho = float(spearmanr(dh, tdelta_true).statistic) if np.std(dh) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
     if np.isnan(rho):
         rho = 0.0
+
+    # Outcome-blind expected shift correlation (marginalizing probe_delta over probe_outcome probabilities)
+    t_feat_c = torch.cat([ztv, ztu, model.rel_emb(trel), model.anc_emb(tanc)], dim=-1)
+    val_o_probs = F.softmax(model.probe_outcome(t_feat_c), dim=-1)
+    exp_delta = torch.zeros(txv.shape[0], device=device, dtype=ztv.dtype)
+    for k_idx in range(3):
+        zt_pred_k = model.predict_latent(ztv, ztu, trel, tanc, torch.full_like(toid, k_idx))
+        d_k = model.probe_delta(zt_pred_k - ztv).squeeze(-1)
+        exp_delta += val_o_probs[:, k_idx] * d_k
+    ed_np = exp_delta.cpu().numpy()
+    rho_exp = float(spearmanr(ed_np, tdelta_true).statistic) if np.std(ed_np) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
+    if np.isnan(rho_exp):
+        rho_exp = 0.0
+
     nn_mask = val_data["tr_outcome"] != 0
     dz_pred_np = dz_pred.cpu().numpy()[nn_mask][:300]
     dz_true_np = (zt_full - zt_masked_tgt).cpu().numpy()[nn_mask][:300]
@@ -249,6 +261,7 @@ def evaluate_ema_jepa(
     return {
         "outcome_acc": round(acc, 4),
         "spearman_rho": round(rho, 4),
+        "spearman_rho_expected": round(rho_exp, 4),
         "recall_at_10": round(delta_r10, 4),
         "state_recall_at_10": round(state_r10, 4),
         "effective_rank": round(erank, 2),
@@ -319,7 +332,7 @@ class VariationalEIGProxy(nn.Module):
         logvar = self.enc_logvar(x).clamp(-5.0, 2.5)
         return mu, logvar
 
-    def posterior_params(
+    def predict_posterior_params(
         self,
         mu_v: torch.Tensor,
         lv_v: torch.Tensor,
@@ -328,15 +341,15 @@ class VariationalEIGProxy(nn.Module):
         anc: torch.Tensor,
         outcome_idx: torch.Tensor,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Compute amortized variational posterior (mu_post, lv_post) conditioned on edge + outcome."""
+        """Predict post-edit diagonal Gaussian posterior (mu1, lv1) given edge + outcome."""
         r_e = self.rel_emb(rel)
         a_e = self.anc_emb(anc)
         o_e = self.out_emb(outcome_idx)
         upd = self.post_delta(torch.cat([mu_v, mu_u, r_e, a_e, o_e], dim=-1))
         d_mu, d_lv = upd.chunk(2, dim=-1)
-        mu_post = mu_v + 0.5 * d_mu
-        lv_post = (lv_v + 0.3 * d_lv).clamp(-5.0, 2.5)
-        return mu_post, lv_post
+        mu1 = mu_v + 0.5 * d_mu
+        lv1 = (lv_v + 0.3 * d_lv).clamp(-5.0, 2.5)
+        return mu1, lv1
 
     def binary_entropy_from_gauss(self, mu_y: torch.Tensor, var_y: torch.Tensor) -> torch.Tensor:
         # Probit approximation to expected Bernoulli entropy under Gaussian logit
@@ -372,7 +385,7 @@ class VariationalEIGProxy(nn.Module):
 
         exp_h1 = torch.zeros_like(h0)
         for k_idx in range(3):
-            mu1, lv1 = self.posterior_params(
+            mu1, lv1 = self.predict_posterior_params(
                 mu_v, lv_v, mu_u, rel, anc, torch.full_like(rel, k_idx)
             )
             var1 = torch.exp(lv1)
@@ -385,19 +398,17 @@ class VariationalEIGProxy(nn.Module):
         return eig, p_o.cpu().numpy()
 
 
-def _diag_gaussian_kl(
+def _gaussian_kl_div(
     mu_tgt: torch.Tensor,
     lv_tgt: torch.Tensor,
-    mu_post: torch.Tensor,
-    lv_post: torch.Tensor,
+    mu_pred: torch.Tensor,
+    lv_pred: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean diagonal Gaussian KL divergence KL(q_tgt || q_post) over batch."""
-    kl_per_dim = 0.5 * (
-        (lv_post - lv_tgt)
-        + (torch.exp(lv_tgt) + (mu_tgt - mu_post).pow(2)) / torch.exp(lv_post).clamp(min=1e-6)
-        - 1.0
-    )
-    return kl_per_dim.sum(dim=-1).mean()
+    """Mean per-dimension KL(N(mu_tgt, exp(lv_tgt)) || N(mu_pred, exp(lv_pred)))."""
+    var_tgt = torch.exp(lv_tgt)
+    var_pred = torch.exp(lv_pred)
+    kl = 0.5 * (lv_pred - lv_tgt + (var_tgt + (mu_tgt - mu_pred).pow(2)) / var_pred - 1.0)
+    return kl.mean()
 
 
 def train_go_cbed_proxy(
@@ -410,7 +421,7 @@ def train_go_cbed_proxy(
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
 ) -> VariationalEIGProxy:
-    """Train variational EIG proxy (GO-CBED) jointly on viability, outcome, and variational posterior matching."""
+    """Train variational EIG proxy (GO-CBED) jointly on viability, outcome, and post-edit posterior."""
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
@@ -418,7 +429,7 @@ def train_go_cbed_proxy(
     model.set_observed_support(obs_r, obs_a)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 0.003)), weight_decay=1e-4)
     beta_kl = float(cfg.get("beta_kl", 0.05))
-    lambda_post = float(cfg.get("lambda_post", 0.25))
+    lambda_post = float(cfg.get("lambda_post", 0.5))
     epochs = int(cfg.get("epochs", 30))
     batch_size = int(cfg.get("batch_size", 256))
 
@@ -438,11 +449,7 @@ def train_go_cbed_proxy(
         txu = torch.from_numpy(train_data["tr_xu"]).to(device)
         trel = torch.from_numpy(train_data["tr_rel"]).to(device)
         tanc = torch.from_numpy(train_data["tr_anc"]).to(device)
-        to_idx = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
-        n = txv.shape[0]
-    else:
-        n = cxv.shape[0]
-    steps = max(1, n // batch_size)
+        toid = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
 
     for _ in range(epochs):
         model.train()
@@ -475,9 +482,23 @@ def train_go_cbed_proxy(
                 post_kl = _diag_gaussian_kl(mu_tgt, lv_tgt, mu_post, lv_post)
                 loss = loss + lambda_post * post_kl
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
+        if has_tr:
+            it = torch.randint(0, txv.shape[0], (min(256, txv.shape[0]),), device=device)
+            t_mu_v, t_lv_v = model.encode_params(txv[it])
+            t_mu_u, _ = model.encode_params(txu[it])
+            mu1, lv1 = model.predict_posterior_params(
+                t_mu_v, t_lv_v, t_mu_u, trel[it], tanc[it], toid[it]
+            )
+            with torch.no_grad():
+                mu_tgt, lv_tgt = model.encode_params(txv_full[it])
+            post_loss = _gaussian_kl_div(mu_tgt, lv_tgt, mu1, lv1)
+        else:
+            post_loss = y_loss.new_tensor(0.0)
+
+        loss = y_loss + beta_kl * kl + 0.5 * o_loss + lambda_post * post_loss
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        opt.step()
 
     model.eval()
     return model
@@ -492,11 +513,17 @@ def online_update_go_cbed(
     outcome_obs: np.ndarray,
     steps: int = 8,
     device: torch.device = torch.device("cpu"),
-    xv_post: Optional[np.ndarray] = None,
+    post_xv: Optional[np.ndarray] = None,
 ) -> None:
     """Simulate GO-CBED joint online variational self-update on revealed edges (surrogate drift)."""
     if len(outcome_obs) == 0:
         return
+    if post_xv is None:
+        warnings.warn(
+            "online_update_go_cbed called without post_xv; skipping post_delta/out_emb posterior update.",
+            UserWarning,
+            stacklevel=2,
+        )
     model.train()
     opt = torch.optim.Adam(model.parameters(), lr=0.002)
     txv = torch.from_numpy(xv_obs.astype(np.float32)).to(device)
@@ -504,7 +531,7 @@ def online_update_go_cbed(
     trel = torch.from_numpy(rel_obs.astype(np.int64)).to(device)
     tanc = torch.from_numpy(anc_obs.astype(np.int64)).to(device)
     ty = torch.from_numpy(outcome_val_to_idx(outcome_obs)).to(device)
-    txv_post = torch.from_numpy(xv_post.astype(np.float32)).to(device) if xv_post is not None else None
+    tpost_xv = torch.from_numpy(post_xv.astype(np.float32)).to(device) if post_xv is not None else None
     for _ in range(steps):
         opt.zero_grad()
         mu_v, lv_v = model.encode_params(txv)
@@ -512,12 +539,15 @@ def online_update_go_cbed(
         logits = model.outcome_head(
             torch.cat([mu_v, mu_u, model.rel_emb(trel), model.anc_emb(tanc)], dim=-1)
         )
-        loss = F.cross_entropy(logits, ty)
-        if txv_post is not None:
-            mu_post, lv_post = model.posterior_params(mu_v, lv_v, mu_u, trel, tanc, ty)
+        o_loss = F.cross_entropy(logits, ty)
+        if tpost_xv is not None:
+            mu1, lv1 = model.predict_posterior_params(mu_v, lv_v, mu_u, trel, tanc, ty)
             with torch.no_grad():
-                mu_tgt, lv_tgt = model.encode_params(txv_post)
-            loss = loss + 0.25 * _diag_gaussian_kl(mu_tgt, lv_tgt, mu_post, lv_post)
+                mu_tgt, lv_tgt = model.encode_params(tpost_xv)
+            post_loss = _gaussian_kl_div(mu_tgt, lv_tgt, mu1, lv1)
+            loss = o_loss + 0.5 * post_loss
+        else:
+            loss = o_loss
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         opt.step()

@@ -164,8 +164,7 @@ def eval_oracle_posthoc_world_models(
         jzv = jepa.encode(xvt); jzu = jepa.encode(xut); jzf = jepa.target_encoder(xvft)
         jzm_tgt = jepa.target_encoder(xvt)
         jzp = jepa.predict_latent(jzv, jzu, rt, at, ot)
-        jdz = jzp - jzm_tgt
-        jdh = jepa.probe_delta(jdz).squeeze(-1).cpu().numpy()
+        jdh = jepa.probe_delta(jzp - jzv).squeeze(-1).cpu().numpy()
         jfeat = torch.cat([jzv, jzu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
         jacc = float(((jepa.probe_outcome(jfeat).argmax(dim=-1).cpu().numpy() - 1) == outs).mean())
         j_rho = float(spearmanr(jdh, d_true).statistic) if np.std(jdh) > 1e-8 else 0.0
@@ -370,11 +369,13 @@ def run_policy_episode(
 
         # GO-CBED online variational self-update (simulates unanchored joint policy/surrogate training)
         if policy_name == "go_cbed":
+            post_xv = ego_cache.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
                 steps=int(cfg["go_cbed_baseline"].get("online_updates_per_round", 10)),
                 device=device,
+                post_xv=post_xv,
             )
 
         # Refresh Mondrian strata & update density-ratio weights + conformal shortlist

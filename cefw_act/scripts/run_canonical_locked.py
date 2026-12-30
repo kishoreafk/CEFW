@@ -509,7 +509,7 @@ def run_locked_episode(
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
-                steps=8, device=device, xv_post=post_xv,
+                steps=8, device=device, post_xv=post_xv,
             )
 
         obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)

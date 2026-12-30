@@ -676,10 +676,11 @@ def run_g2_episode(
             if w and int(d) in top50_full_set
         )
         if policy_name == "go_cbed":
+            post_xv = ego_cache.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
-                steps=8, device=device,
+                steps=8, device=device, post_xv=post_xv,
             )
 
         obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
