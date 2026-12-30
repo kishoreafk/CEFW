@@ -22,8 +22,12 @@ All 31 negative csa_missing_frac outliers clipped to [0, 1] before z-scoring.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import os
+import pickle
+import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import polars as pl
@@ -36,6 +40,84 @@ from cefw_act.data.split_transforms import (
     fit_tissue_pca_zscore,
     split_gene_indices,
 )
+from cefw_act.data.universe_selection import select_temporal_gene_universe
+
+DEFAULT_CACHE_DIR = Path("cache/proxy_replay")
+
+
+def resolve_cache_dir(
+    cache_dir: Optional[str | Path] = None,
+    cfg: Optional[dict] = None,
+) -> Path:
+    """Resolve portable cache directory: explicit arg > CEFW_CACHE_DIR env > cfg > default."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if cfg is not None:
+        cfg_dir = cfg.get("data", {}).get("cache_dir") if isinstance(cfg, dict) else None
+        if cfg_dir is not None and str(cfg_dir).strip():
+            return Path(cfg_dir)
+    return DEFAULT_CACHE_DIR
+
+
+def _active_disk_cache_dir(cache_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return disk cache dir when explicitly passed or when CEFW_CACHE_DIR is set."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return None
+
+
+def _hash_cache_key(parts: Sequence[object]) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        if isinstance(p, (list, tuple)):
+            h.update(f"len={len(p)}:".encode("utf-8"))
+            for item in p:
+                h.update(str(item).encode("utf-8"))
+                h.update(b"\x00")
+        else:
+            h.update(str(p).encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+def _atomic_write_pickle(cache_path: Path, payload: object) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_npz(cache_path: Path, **arrays: np.ndarray) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -78,28 +160,57 @@ EQTL_TO_GTEX_V10 = {
 
 
 def load_gtex_v10_matrix(
-    gtex_path: Path, target_ensg_ids: List[str]
+    gtex_path: Path,
+    target_ensg_ids: List[str],
+    cache_dir: Optional[str | Path] = None,
 ) -> Tuple[np.ndarray, List[str], Dict[str, int]]:
     """Stream GTEx v10 median TPM .gct.gz and extract log1p(TPM) matrix [G, T_all]."""
+    gtex_path = Path(gtex_path)
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st = gtex_path.stat()
+        key = _hash_cache_key(["gtex_v10", gtex_path.name, st.st_size, st.st_mtime_ns, target_ensg_ids])
+        cache_path = disk_cache / f"gtex_v10_{key}.npz"
+        if cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as z:
+                    t_mat = np.array(z["t_mat"], dtype=np.float32)
+                    tissues = [str(t) for t in z["tissues"].tolist()]
+                tissue_to_col = {t: i for i, t in enumerate(tissues)}
+                return t_mat, tissues, tissue_to_col
+            except Exception:
+                pass
+
     id_to_row = {g: i for i, g in enumerate(target_ensg_ids)}
     with gzip.open(gtex_path, "rt") as f:
         _v = f.readline()
         _dims = f.readline()
-        hdr = f.readline().rstrip("\n").split("\t")
+        hdr = f.readline().rstrip("\r\n").split("\t")
         tissues = hdr[2:]
         t_mat = np.zeros((len(target_ensg_ids), len(tissues)), dtype=np.float32)
         filled = 0
         for line in f:
-            parts = line.rstrip("\n").split("\t")
-            ensg = parts[0].split(".")[0]
+            tab_idx = line.find("\t")
+            if tab_idx <= 0:
+                continue
+            first = line[:tab_idx]
+            dot_idx = first.find(".")
+            ensg = first[:dot_idx] if dot_idx != -1 else first
             r_idx = id_to_row.get(ensg)
             if r_idx is None:
                 continue
+            parts = line.rstrip("\r\n").split("\t")
             vals = np.array([float(x) if x else 0.0 for x in parts[2:]], dtype=np.float32)
             t_mat[r_idx] = np.log1p(np.maximum(vals, 0.0))
             filled += 1
     tissue_to_col = {t: i for i, t in enumerate(tissues)}
     print(f"  [GTEx v10] Matched {filled}/{len(target_ensg_ids)} genes across {len(tissues)} tissues")
+    if cache_path is not None:
+        try:
+            _atomic_write_npz(cache_path, t_mat=t_mat, tissues=np.asarray(tissues))
+        except OSError:
+            pass
     return t_mat, tissues, tissue_to_col
 
 
@@ -109,9 +220,37 @@ def load_primekg_stripped_context(
     max_context_nodes: int = 450,
     max_ppi_edges: int = 45000,
     max_ctx_edges: int = 22000,
+    cache_dir: Optional[str | Path] = None,
 ) -> dict:
     """Load PrimeKG nodes.csv + edges.csv and strip ALL direct T2D disease edges."""
-    nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
+    primekg_dir = Path(primekg_dir)
+    nodes_path = primekg_dir / "nodes.csv"
+    edges_path = primekg_dir / "edges.csv"
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st_n = nodes_path.stat()
+        st_e = edges_path.stat()
+        key = _hash_cache_key([
+            "primekg_t2d",
+            st_n.st_size,
+            st_n.st_mtime_ns,
+            st_e.st_size,
+            st_e.st_mtime_ns,
+            max_context_nodes,
+            max_ppi_edges,
+            max_ctx_edges,
+            gene_symbols,
+        ])
+        cache_path = disk_cache / f"primekg_t2d_{key}.pkl"
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as fh:
+                    return pickle.load(fh)
+            except Exception:
+                pass
+
+    nodes = pl.read_csv(nodes_path, infer_schema=False)
     # Identify ALL direct T2D disease nodes (MONDO:0005148, 5408, 5443 + regex guard)
     t2d_nodes_df = nodes.filter(
         (pl.col("node_type") == "disease")
@@ -139,22 +278,23 @@ def load_primekg_stripped_context(
     node_type_map = dict(zip(nodes["node_index"].to_list(), nodes["node_type"].to_list()))
 
     # Read edges.csv (columns: relation, display_relation, x_index, y_index)
-    edges = pl.read_csv(primekg_dir / "edges.csv", infer_schema=False)
+    edges = pl.read_csv(edges_path, infer_schema=False)
     ecols = edges.columns
     x_col = "x_index" if "x_index" in ecols else ecols[2]
     y_col = "y_index" if "y_index" in ecols else ecols[3]
     r_col = "relation" if "relation" in ecols else ecols[0]
 
     n_raw = len(edges)
+    t2d_list = list(t2d_node_idx)
     # Strip EVERY edge touching a direct T2D node
     edges_clean = edges.filter(
-        (~pl.col(x_col).is_in(list(t2d_node_idx))) & (~pl.col(y_col).is_in(list(t2d_node_idx)))
+        (~pl.col(x_col).is_in(t2d_list)) & (~pl.col(y_col).is_in(t2d_list))
     )
     n_stripped = n_raw - len(edges_clean)
 
     # Double-check zero direct T2D edges remain
     rem_t2d = edges_clean.filter(
-        pl.col(x_col).is_in(list(t2d_node_idx)) | pl.col(y_col).is_in(list(t2d_node_idx))
+        pl.col(x_col).is_in(t2d_list) | pl.col(y_col).is_in(t2d_list)
     )
     assert len(rem_t2d) == 0, f"LEAKAGE: {len(rem_t2d)} direct T2D edges remained in PrimeKG!"
 
@@ -168,11 +308,13 @@ def load_primekg_stripped_context(
     ctx_adj: Dict[str, List[int]] = {}
     ctx_type: Dict[str, str] = {}
 
-    for rel, x_id, y_id in edges_clean.select([r_col, x_col, y_col]).iter_rows():
+    universe_pkg_list = list(universe_pkg_set)
+    edges_rel = edges_clean.filter(
+        pl.col(x_col).is_in(universe_pkg_list) | pl.col(y_col).is_in(universe_pkg_list)
+    )
+    for rel, x_id, y_id in edges_rel.select([r_col, x_col, y_col]).iter_rows():
         in_x = x_id in universe_pkg_set
         in_y = y_id in universe_pkg_set
-        if not (in_x or in_y):
-            continue
         if in_x:
             gx = universe_pkg_to_gid[x_id]
             ty = node_type_map.get(y_id, "")
@@ -230,7 +372,7 @@ def load_primekg_stripped_context(
         f"  [PrimeKG] Stripped {n_stripped} direct T2D edges across {len(t2d_node_idx)} T2D nodes ({t2d_names}); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-T2D ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
-    return {
+    result = {
         "n_raw_edges": n_raw,
         "n_stripped_t2d_edges": n_stripped,
         "t2d_nodes_stripped": t2d_names,
@@ -240,6 +382,12 @@ def load_primekg_stripped_context(
         "num_ctx_nodes": len(ranked_ctx),
         "ctx_edges": ctx_edges_out,
     }
+    if cache_path is not None:
+        try:
+            _atomic_write_pickle(cache_path, result)
+        except OSError:
+            pass
+    return result
 
 
 class RealT2DPrimeKGReplayOracle:
@@ -285,42 +433,25 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        # Intersect OT ∩ eQTL r8 ∩ Pan-UKBB (prefer genes with gnomAD v4.1)
-        common_ids = sorted(
-            set(ot["targetId"].to_list())
-            & set(eq["gene_id"].to_list())
-            & set(pan["gene_id"].to_list())
+        universe = select_temporal_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            pan=pan,
+            min_gnomad_genes=2500,
         )
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
-
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        joined = universe.joined
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         # Deterministic disjoint 4-way split FIRST (so all transforms fit strictly on tr_fit!)
         splits = split_gene_indices(

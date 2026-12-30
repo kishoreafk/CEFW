@@ -130,6 +130,8 @@ class SyntheticConflictOracle:
         self.train_genes = splits.train_genes
         self.cal_genes = splits.cal_genes
         self.cand_genes = splits.cand_genes
+        from cefw_act.models.split_guards import validate_gene_splits
+        validate_gene_splits(self.train_genes, self.cal_genes, self.cand_genes)
 
         self.tissue_offset = self.num_genes
         self.disease_offset = self.num_genes + self.num_tissues
@@ -384,14 +386,17 @@ class SyntheticConflictOracle:
                 p_hide = float(np.clip(base_p + low_deg_boost * (1.0 - deg_norm[d]), 0.05, 0.90))
                 is_hidden[i] = self.rng.random() < p_hide
 
-        # Also keep ~40% of train/cal force-hidden witnesses revealed in G_0 so the offline
-        # world model sees authentic high-beta SAS examples inside G_0 during replay training!
-        # (Wait: zero leakage — they are observed in G_0 for train/cal genes only!)
-        train_cal_set = set(int(g) for g in np.concatenate([self.train_genes, self.cal_genes]))
+        # Also keep ~30% of train force-hidden witnesses revealed in G_0 so the offline
+        # world model sees authentic high-beta SAS examples inside G_0 during replay training,
+        # while keeping cal_genes and cand_genes strictly symmetric (0% revealed) at t=0.
+        train_set = set(int(g) for g in self.train_genes)
         for i in range(self.num_full_edges):
-            if all_force_hide[i] == 1 and int(all_dst[i]) in train_cal_set and self.rng.random() < 0.30:
+            if all_force_hide[i] == 1 and int(all_dst[i]) in train_set and self.rng.random() < 0.30:
                 is_hidden[i] = False
 
+        self.all_force_hide = all_force_hide
+        self.all_is_witness = all_is_witness
+        self.is_hidden_0 = is_hidden.copy()
         self.obs_edges_0 = self.full_edges.subset(~is_hidden)
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
