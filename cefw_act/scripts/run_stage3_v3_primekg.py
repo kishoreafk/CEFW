@@ -62,6 +62,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.reproducibility import make_policy_rng
 
 
 def jaccard_topk(a: np.ndarray, b: np.ndarray, k: int = 50) -> float:
@@ -90,7 +91,7 @@ def run_episode(
     seed: int,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,

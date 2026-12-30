@@ -41,6 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -326,7 +327,7 @@ def run_locked_episode(
     save_trace: bool = False,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
     ego_raw = make_ego_cache(oracle, cfg)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 

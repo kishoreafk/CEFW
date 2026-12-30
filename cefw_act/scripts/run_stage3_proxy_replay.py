@@ -34,6 +34,7 @@ from cefw_act.acquisition.conformal_shortlist import (
     compute_density_ratio_weights,
     make_group_ids,
 )
+from cefw_act.reproducibility import make_policy_rng, split_train_val_genes
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -109,7 +110,7 @@ def run_stage3_episode(
     seed: int,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
@@ -373,10 +374,10 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"],
             dropout=cfg["base_scorer"]["dropout"],
         )
-        n_fit = int(len(oracle.train_genes) * 0.8)
+        tr_fit, tr_val = split_train_val_genes(oracle.train_genes, seed)
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.label_2609,
+            tr_fit, tr_val, oracle.label_2609,
             cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()

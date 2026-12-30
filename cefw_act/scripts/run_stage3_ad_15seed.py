@@ -63,6 +63,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.reproducibility import make_policy_rng
 
 
 SEEDS_15 = [42, 123, 2026, 7, 99, 1, 2, 3, 5, 11, 13, 17, 19, 23, 29]
@@ -121,7 +122,7 @@ def run_episode(
     record_flips: bool = False,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,

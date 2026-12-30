@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -422,7 +423,7 @@ def run_g2_episode(
     diversity_rho: float = 0.5,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
     ego_cache = make_ego_cache(oracle, cfg)
     go_model = VariationalEIGProxy(ego_dim=ego_cache.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
     go_model.load_state_dict(go_init_state)

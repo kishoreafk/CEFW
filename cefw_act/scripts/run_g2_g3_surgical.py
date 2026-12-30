@@ -41,6 +41,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.acquisition.witness_policy import (
     score_ecsc_queries,
     score_entropy_queries,
@@ -507,7 +508,7 @@ def run_surgical_episode(
     save_trace: bool = False,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
     ego_cache = make_ego_cache(oracle, cfg)
 
     alpha = float(cfg["conformal"]["alpha"])
