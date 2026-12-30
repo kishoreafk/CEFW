@@ -165,6 +165,18 @@ def summarize_locked(disease: str, data: dict) -> dict:
     jepa_dr10 = np.array([data["per_seed"][s]["wm_audit"]["jepa_val"]["recall_at_10"] for s in seeds])
     ens_rho = np.array([data["per_seed"][s]["wm_audit"]["ens_val"]["spearman_rho"] for s in seeds])
     jepa_rho = np.array([data["per_seed"][s]["wm_audit"]["jepa_val"]["spearman_rho"] for s in seeds])
+    ens_rho_exp_vals = [
+        data["per_seed"][s]["wm_audit"]["ens_val"].get("spearman_rho_expected")
+        for s in seeds
+    ]
+    jepa_rho_exp_vals = [
+        data["per_seed"][s]["wm_audit"]["jepa_val"].get("spearman_rho_expected")
+        for s in seeds
+    ]
+    has_ens_rho_exp = all(v is not None for v in ens_rho_exp_vals)
+    has_jepa_rho_exp = all(v is not None for v in jepa_rho_exp_vals)
+    ens_rho_exp = np.array(ens_rho_exp_vals, dtype=np.float64) if has_ens_rho_exp else None
+    jepa_rho_exp = np.array(jepa_rho_exp_vals, dtype=np.float64) if has_jepa_rho_exp else None
     ens_rmse = np.array([data["per_seed"][s]["wm_audit"]["ens_val"]["delta_rmse"] for s in seeds])
     det_rmse = np.array([data["per_seed"][s]["wm_audit"]["det_val"]["delta_rmse"] for s in seeds])
     ens_rsig = np.array([data["per_seed"][s]["wm_audit"]["ens_val"]["err_sigma_pearson"] for s in seeds])
@@ -179,6 +191,16 @@ def summarize_locked(disease: str, data: dict) -> dict:
     obs_nn = [data["per_seed"][s]["u0_audit"]["obs_val_raw"]["nonnull_auc"] for s in seeds if data["per_seed"][s]["u0_audit"]["obs_val_raw"].get("nonnull_auc") is not None]
     val_auc = np.array([data["per_seed"][s]["scorer_metrics"]["val_auroc"] for s in seeds])
 
+    delta_r10_vs_jepa = paired_stats(ens_dr10, jepa_dr10)
+    rho_vs_jepa = paired_stats(ens_rho, jepa_rho)
+    rho_expected_vs_jepa = (
+        paired_stats(ens_rho_exp, jepa_rho_exp)
+        if (has_ens_rho_exp and has_jepa_rho_exp)
+        else None
+    )
+    ens_rho_exp_mean = round(float(ens_rho_exp.mean()), 4) if has_ens_rho_exp else None
+    jepa_rho_exp_mean = round(float(jepa_rho_exp.mean()), 4) if has_jepa_rho_exp else None
+
     wm_summary = {
         "val_auroc_mean": round(float(val_auc.mean()), 4),
         "obs_val_nn_auc_mean": round(float(np.mean(obs_nn)), 4) if obs_nn else None,
@@ -192,10 +214,27 @@ def summarize_locked(disease: str, data: dict) -> dict:
         "ens_delta_r10_mean": round(float(ens_dr10.mean()), 4),
         "jepa_delta_r10_mean": round(float(jepa_dr10.mean()), 4),
         "delta_r10_ratio": round(float(ens_dr10.mean() / max(jepa_dr10.mean(), 1e-6)), 2),
-        "delta_r10_vs_jepa": paired_stats(ens_dr10, jepa_dr10),
+        "delta_r10_vs_jepa": delta_r10_vs_jepa,
         "ens_rho_mean": round(float(ens_rho.mean()), 4),
         "jepa_rho_mean": round(float(jepa_rho.mean()), 4),
-        "rho_vs_jepa": paired_stats(ens_rho, jepa_rho),
+        "rho_vs_jepa": rho_vs_jepa,
+        "ens_rho_expected_mean": ens_rho_exp_mean,
+        "jepa_rho_expected_mean": jepa_rho_exp_mean,
+        "rho_expected_vs_jepa": rho_expected_vs_jepa,
+        "oracle_conditioned": {
+            "ens_delta_r10_mean": round(float(ens_dr10.mean()), 4),
+            "jepa_delta_r10_mean": round(float(jepa_dr10.mean()), 4),
+            "delta_r10_ratio": round(float(ens_dr10.mean() / max(jepa_dr10.mean(), 1e-6)), 2),
+            "delta_r10_vs_jepa": delta_r10_vs_jepa,
+            "ens_rho_mean": round(float(ens_rho.mean()), 4),
+            "jepa_rho_mean": round(float(jepa_rho.mean()), 4),
+            "rho_vs_jepa": rho_vs_jepa,
+        },
+        "outcome_blind": {
+            "ens_rho_expected_mean": ens_rho_exp_mean,
+            "jepa_rho_expected_mean": jepa_rho_exp_mean,
+            "rho_expected_vs_jepa": rho_expected_vs_jepa,
+        },
         "ens_rmse_mean": round(float(ens_rmse.mean()), 4),
         "det_rmse_mean": round(float(det_rmse.mean()), 4),
         "rmse_rel_change_pct": round(float((ens_rmse.mean() - det_rmse.mean()) / det_rmse.mean() * 100.0), 2),
