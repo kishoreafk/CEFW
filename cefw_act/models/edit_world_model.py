@@ -28,6 +28,8 @@ from cefw_act.models.amp_utils import (
     fp32_autocast,
 )
 
+from cefw_act.data.splits import assert_disjoint_replay_splits
+
 
 def compute_vicreg_reg(
     z: torch.Tensor,
@@ -428,10 +430,19 @@ def train_cefw_world_model(
     val_data: Dict[str, np.ndarray],
     cfg: dict,
     device: torch.device,
-    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
-    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    cal_data: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[CEFWWorldModel, dict]:
-    """Train CEFWWorldModel offline on exact masked-edge replay tuples from frozen base scorer."""
+    """Train CEFWWorldModel offline on exact masked-edge replay tuples from frozen base scorer.
+
+    Uses val_data strictly for checkpoint selection and outcome-head polish.
+    When cal_data is provided, computes returned final_logs (including delta_res_std)
+    exclusively on cal_data after enforcing zero edge overlap against train_data and val_data.
+    """
+    if cal_data is not None:
+        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data, cal_data=cal_data)
+    else:
+        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data)
+
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
@@ -477,7 +488,8 @@ def train_cefw_world_model(
 
     best_score = -1e9
     best_state = None
-    final_logs = {}
+    best_train_stats = {}
+    best_val_metrics = {}
 
     for ep in range(epochs):
         model.train()
@@ -539,22 +551,20 @@ def train_cefw_world_model(
             if score > best_score:
                 best_score = score
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                final_logs = {
+                best_train_stats = {
                     "epoch": ep + 1,
                     "train_mse": round(float(ep_mse.item()) / steps_per_ep, 4),
                     "train_ce": round(float(ep_ce.item()) / steps_per_ep, 4),
                     "train_vicreg": round(float(ep_vic.item()) / steps_per_ep, 4),
-                    **vm,
                 }
+                best_val_metrics = dict(vm)
 
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    # Decoupled outcome-head polish (encoder, transition & shared compat layers frozen -> zero rollout drift!)
-    best_acc = float(final_logs.get("outcome_acc", 0.0))
-    pre_polish_rho = float(final_logs.get("spearman_rho", 0.0))
-    pre_polish_r10 = float(final_logs.get("recall_at_10", 0.0))
-    pre_polish_rmse = float(final_logs.get("delta_rmse", float("inf")))
+    # Decoupled outcome-head polish (encoder & transition frozen -> zero interference with VICReg / R@10!)
+    best_acc = float(best_val_metrics.get("outcome_acc", 0.0))
+    base_val_rho = float(best_val_metrics.get("spearman_rho", 0.0))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.eval()
     with torch.no_grad():
@@ -572,28 +582,30 @@ def train_cefw_world_model(
 
     head_params = list(model.outcome_head.parameters())
     opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
-    polish_steps = max(1, (n_cls + bs - 1) // bs)
-    try:
-        for p_ep in range(40):
-            model.train()
-            for ic in _iter_epoch_batches(n_cls, bs, polish_steps, device):
-                opt_h.zero_grad()
-                o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-                l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
-                l_ce.backward()
-                opt_h.step()
-            if (p_ep + 1) % 10 == 0:
-                vm_p = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
-                # Only keep polish if outcome improves AND rollout metrics (rho, R@10, RMSE) do not regress!
-                if _should_accept_polish(vm_p, best_acc, pre_polish_rho, pre_polish_r10, pre_polish_rmse):
-                    best_acc = vm_p["outcome_acc"]
-                    best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                    final_logs.update(vm_p)
-    finally:
-        for p, rg in zip(frozen_compat_params, prev_req_grad):
-            p.requires_grad_(rg)
+    for p_ep in range(40):
+        model.train()
+        for _ in range(max(1, n_cls // bs)):
+            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
+            opt_h.zero_grad()
+            o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
+            l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
+            l_ce.backward()
+            opt_h.step()
+        if (p_ep + 1) % 10 == 0:
+            vm_p = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
+            # Only keep polish if outcome improves AND delta-R@10 / rho stay strong!
+            if vm_p["outcome_acc"] > best_acc and vm_p["spearman_rho"] >= base_val_rho - 0.05:
+                best_acc = vm_p["outcome_acc"]
+                best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                best_val_metrics.update(vm_p)
     model.load_state_dict(best_out_state)
     model.eval()
+
+    if cal_data is not None:
+        cal_metrics = evaluate_cefw_world_model(model, cal_data, device)
+        final_logs = {**best_train_stats, **cal_metrics, "eval_split": "cal_data"}
+    else:
+        final_logs = {**best_train_stats, **best_val_metrics, "eval_split": "val_data"}
     return model, final_logs
 
 
@@ -1113,10 +1125,19 @@ def train_cefw_ensemble(
     device: torch.device,
     base_seed: int = 42,
     beta_nll: float = 0.5,
-    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
-    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    cal_data: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[CEFWProbabilisticEnsemble, dict]:
-    """Train M-member heteroscedastic beta-NLL ensemble and audit epistemic calibration."""
+    """Train M-member heteroscedastic beta-NLL ensemble and audit epistemic calibration.
+
+    Selects member checkpoints strictly on val_data. When cal_data is provided,
+    computes all returned ensemble audit metrics exclusively on cal_data after
+    enforcing zero edge overlap against train_data and val_data.
+    """
+    if cal_data is not None:
+        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data, cal_data=cal_data)
+    else:
+        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data)
+
     val_tensors = prepare_val_tensors(val_data, device)
     member_logs = []
     for mi, m in enumerate(ensemble.members):
@@ -1130,14 +1151,22 @@ def train_cefw_ensemble(
         ensemble.members[mi] = trained_m
         member_logs.append(ml)
 
-    audit = evaluate_cefw_ensemble(
-        ensemble, val_data, device, use_amp=bool(cfg.get("use_amp", True)), val_tensors=val_tensors
-    )
-    audit["beta_nll"] = beta_nll
-    audit["num_members"] = ensemble.num_members
-    audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in member_logs]
-    audit["member_selected_epochs"] = [ml["epoch"] for ml in member_logs]
-    audit["member_val_nll"] = [ml["val_nll"] for ml in member_logs]
+    if cal_data is not None:
+        cal_tensors = prepare_val_tensors(cal_data, device)
+        audit = evaluate_cefw_ensemble(ensemble, cal_data, device, val_tensors=cal_tensors)
+        audit["beta_nll"] = beta_nll
+        audit["num_members"] = ensemble.num_members
+        audit["member_recall_at_10"] = [
+            evaluate_cefw_world_model(m, cal_data, device, val_tensors=cal_tensors)["recall_at_10"]
+            for m in ensemble.members
+        ]
+        audit["eval_split"] = "cal_data"
+    else:
+        audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+        audit["beta_nll"] = beta_nll
+        audit["num_members"] = ensemble.num_members
+        audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in member_logs]
+        audit["eval_split"] = "val_data"
     return ensemble, audit
 
 

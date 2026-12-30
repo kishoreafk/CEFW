@@ -17,14 +17,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
-from cefw_act.models.amp_utils import (
-    PaddedSequential,
-    align_dim_8,
-    amp_autocast,
-    create_grad_scaler,
-    fp32_autocast,
-)
+from cefw_act.data.splits import assert_disjoint_splits
+from cefw_act.data.synthetic_oracle import EdgeArray, NODE_GENE, REL_GENE_DISEASE, REL_GENE_TISSUE
 
 
 class SignedHGTLayer(nn.Module):
@@ -858,12 +852,30 @@ def build_full_graph_tensors(
     }
 
 
-DEFAULT_SPLIT_FRACTIONS: dict = {
-    "fit": 0.65,
-    "es": 0.15,
-    "cal": 0.10,
-    "eval": 0.10,
-}
+def filter_inductive_edges(
+    edges: EdgeArray,
+    node_type: np.ndarray,
+    allowed_genes: np.ndarray,
+) -> EdgeArray:
+    """Filter edges inductively using EdgeArray.subset.
+
+    Retains only edges whose endpoints are both either non-gene context nodes
+    (node_type != NODE_GENE) or explicitly listed in allowed_genes. This prevents
+    1-hop and 2-hop message passing through held-out genes.
+    """
+    node_type_arr = np.asarray(node_type)
+    allowed_nodes = node_type_arr != NODE_GENE
+    allowed_genes_arr = np.asarray(allowed_genes, dtype=np.int64).ravel()
+    if allowed_genes_arr.size > 0:
+        allowed_nodes[allowed_genes_arr] = True
+    if len(edges) == 0:
+        return edges.subset(np.zeros(0, dtype=bool))
+    edge_mask = allowed_nodes[edges.src] & allowed_nodes[edges.dst]
+    return edges.subset(edge_mask)
+
+
+_FULL_GRAPH_CACHE_MAX_ENTRIES = 4
+_FULL_GRAPH_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 
 
 def partition_train_genes(
@@ -956,26 +968,36 @@ def train_base_scorer(
     cfg: dict,
     device: torch.device,
 ) -> Tuple[SignedHGTScorer, dict]:
-    """Train the 2-layer Signed-HGT base scorer on observed graph G_0 and freeze it.
+    """Train the 2-layer Signed-HGT base scorer inductively on observed graph G_0 and freeze it."""
+    train_genes = np.asarray(train_genes, dtype=np.int64).ravel()
+    val_genes = np.asarray(val_genes, dtype=np.int64).ravel()
+    assert_disjoint_splits(train_genes=train_genes, val_genes=val_genes)
 
-    Uses shuffled mini-batches of ``train_genes`` of size ``cfg["batch_size"]``,
-    optional cosine annealing LR decay, per-epoch evaluation on ``val_genes`` (``tr_es``),
-    and early stopping with configurable patience.
-    """
     model = model.to(device)
-    batch_size = _resolve_batch_size(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
-    max_full_graph_edges = int(cfg.get("max_full_graph_edges", DEFAULT_MAX_FULL_GRAPH_EDGES))
-    force_minibatch = bool(cfg.get("force_minibatch", False))
-    use_minibatch = force_minibatch or (len(edges) > max_full_graph_edges)
+    train_edges = filter_inductive_edges(edges, node_type, train_genes)
+    val_edges = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))
+    g_tr = build_full_graph_tensors(node_features, node_type, train_edges, device)
+    g_val = build_full_graph_tensors(node_features, node_type, val_edges, device)
+    split_edges_tr = (
+        model.split_graph_edges(
+            g_tr["edge_src"], g_tr["edge_dst"], g_tr["edge_rel"],
+            g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+        )
+        if hasattr(model, "split_graph_edges")
+        else None
+    )
+    split_edges_val = (
+        model.split_graph_edges(
+            g_val["edge_src"], g_val["edge_dst"], g_val["edge_rel"],
+            g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
+        )
+        if hasattr(model, "split_graph_edges")
+        else None
+    )
 
-    lr = float(cfg.get("lr", 0.003))
-    weight_decay = float(cfg.get("weight_decay", 0.0005))
-    epochs = int(cfg.get("epochs", 40))
-    batch_size = max(1, int(cfg.get("batch_size", 256)))
-    lr_schedule = str(cfg.get("lr_schedule", "cosine")).lower()
-    lr_min = float(cfg.get("lr_min", lr * 0.05))
-    patience = int(cfg.get("early_stopping_patience", 10))
-    min_delta = float(cfg.get("early_stopping_min_delta", 1e-4))
+    y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
+    tr_idx = torch.from_numpy(train_genes).to(device)
+    va_idx = torch.from_numpy(val_genes).to(device)
 
     opt = torch.optim.AdamW(
         model.parameters(),
@@ -1079,31 +1101,28 @@ def train_base_scorer(
     for ep in range(epochs):
         model.train()
         opt.zero_grad()
-        train_loss_val = 0.0
-        if n_train > 0:
-            for start in range(0, n_train, batch_size):
-                chunk = train_genes_arr[start : start + batch_size]
-                batch = graph_index.extract_2hop_batch(chunk, device=device)
-                chunk_logits, _ = model.forward_subgraph(**batch)
-                chunk_y = torch.from_numpy(labels_f32[chunk]).to(device)
-                chunk_loss = (
-                    F.binary_cross_entropy_with_logits(chunk_logits, chunk_y, reduction="sum")
-                    / float(n_train)
-                )
-                chunk_loss.backward()
-                train_loss_val += float(chunk_loss.item())
+        logits, _ = model.forward_subgraph(
+            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+            split_edges=split_edges_tr,
+        )
+        loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
+        loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
         opt.step()
 
         if (ep + 1) % 5 == 0 or ep == epochs - 1:
             model.eval()
             with torch.no_grad():
-                val_logits = _eval_minibatch_logits(val_genes_arr)
-                val_y = torch.from_numpy(labels_f32[val_genes_arr]).to(device)
-                v_loss = float(F.binary_cross_entropy_with_logits(val_logits, val_y).item())
-                v_probs = torch.sigmoid(val_logits).cpu().numpy()
-                v_acc = float(((v_probs >= 0.5) == labels[val_genes_arr]).mean())
-            history.append({"epoch": ep + 1, "train_bce": train_loss_val, "val_bce": v_loss, "val_acc": v_acc})
+                val_logits, _ = model.forward_subgraph(
+                    g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
+                    g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
+                    split_edges=split_edges_val,
+                )
+                v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
+                v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
+                v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
+            history.append({"epoch": ep + 1, "train_bce": float(loss.item()), "val_bce": v_loss, "val_acc": v_acc})
             if v_loss < best_loss:
                 best_loss = v_loss
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1114,14 +1133,24 @@ def train_base_scorer(
 
     from sklearn.metrics import average_precision_score, roc_auc_score
     with torch.no_grad():
-        val_probs = torch.sigmoid(_eval_minibatch_logits(val_genes_arr)).cpu().numpy()
-        train_probs = torch.sigmoid(_eval_minibatch_logits(train_genes_arr)).cpu().numpy()
+        val_logits, _ = model.forward_subgraph(
+            g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
+            g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
+            split_edges=split_edges_val,
+        )
+        val_probs = torch.sigmoid(val_logits).cpu().numpy()
+        tr_logits, _ = model.forward_subgraph(
+            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+            split_edges=split_edges_tr,
+        )
+        tr_probs = torch.sigmoid(tr_logits).cpu().numpy()
     metrics = {
         "val_bce": round(best_loss, 4),
-        "val_auprc": round(float(average_precision_score(labels[val_genes_arr], val_probs)), 4),
-        "val_auroc": round(float(roc_auc_score(labels[val_genes_arr], val_probs)), 4),
-        "val_acc": round(float(((val_probs >= 0.5) == labels[val_genes_arr]).mean()), 4),
-        "train_auroc": round(float(roc_auc_score(labels[train_genes_arr], train_probs)), 4),
+        "val_auprc": round(float(average_precision_score(labels[val_genes], val_probs[val_genes])), 4),
+        "val_auroc": round(float(roc_auc_score(labels[val_genes], val_probs[val_genes])), 4),
+        "val_acc": round(float(((val_probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
+        "train_auroc": round(float(roc_auc_score(labels[train_genes], tr_probs[train_genes])), 4),
     }
     return model, metrics
 
