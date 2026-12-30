@@ -41,43 +41,125 @@ def _logit(p: float) -> float:
     return float(np.log(pc / (1.0 - pc)))
 
 
+def _compute_pps_inclusion_probs(pi_t: np.ndarray, b: int) -> np.ndarray:
+    """Compute exact without-replacement inclusion probabilities summing to b via water-filling."""
+    m = len(pi_t)
+    if b >= m:
+        return np.ones(m, dtype=np.float64)
+    p = np.maximum(np.asarray(pi_t, dtype=np.float64), 0.0)
+    p_sum = float(p.sum())
+    if p_sum <= 1e-15:
+        return np.full(m, float(b) / float(m), dtype=np.float64)
+    p = p / p_sum
+
+    p_inc = np.zeros(m, dtype=np.float64)
+    free = np.ones(m, dtype=bool)
+    rem_b = float(b)
+    for _ in range(m):
+        if not np.any(free) or rem_b <= 1e-12:
+            break
+        free_p = p[free]
+        free_sum = float(free_p.sum())
+        if free_sum <= 1e-15:
+            p_inc[free] = rem_b / float(free.sum())
+            break
+        scaled = rem_b * (free_p / free_sum)
+        over = scaled >= 1.0 - 1e-12
+        if not np.any(over):
+            p_inc[free] = scaled
+            break
+        free_idx = np.where(free)[0]
+        certain_idx = free_idx[over]
+        p_inc[certain_idx] = 1.0
+        free[certain_idx] = False
+        rem_b -= float(len(certain_idx))
+    return np.clip(p_inc, 0.0, 1.0)
+
+
+def _sample_pps_without_replacement(
+    p_inc: np.ndarray,
+    b: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Sample b distinct items with exact marginal inclusion probabilities p_inc."""
+    m = len(p_inc)
+    if b >= m:
+        return np.arange(m, dtype=np.int64)
+    certain = np.where(p_inc >= 1.0 - 1e-12)[0]
+    if len(certain) >= b:
+        return certain[:b].astype(np.int64)
+
+    rem_b = b - len(certain)
+    free = np.where(p_inc < 1.0 - 1e-12)[0]
+    perm = free[rng.permutation(len(free))]
+    p_perm = p_inc[perm]
+    cdf = np.cumsum(p_perm)
+    if cdf[-1] > 0.0:
+        cdf = cdf * (float(rem_b) / float(cdf[-1]))
+    u = float(rng.uniform(0.0, 1.0))
+    targets = u + np.arange(rem_b, dtype=np.float64)
+    pos = np.searchsorted(cdf, targets, side="right")
+    pos = np.clip(pos, 0, len(perm) - 1)
+    sampled = perm[pos]
+    if len(certain) > 0:
+        return np.concatenate([certain, sampled]).astype(np.int64)
+    return sampled.astype(np.int64)
+
+
 def select_batch_with_eps_floor(
     scores: np.ndarray,
     batch_size: int,
     eps_greedy: float,
     temperature: float,
     rng: np.random.Generator,
+    sampling_mode: str = "greedy_floor",
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Select B distinct query positions with exact policy probabilities pi_t(e) >= eps/|U_t|.
+    """Select B distinct query positions with exact logged inclusion probabilities.
 
-    Constructs the mixed distribution:
-        pi_t(e) = (1 - eps) * softmax(z_score / temp) + eps / |U_t|
-    and samples B items without replacement (with top-biased exploration floor).
-    Returns (selected_local_indices [B], exact_pi_t [B]).
+    Supports two sampling modes:
+      - "greedy_floor" (default): deterministic top-score exploit slots (logged pi = 1.0)
+        plus uniform random explore slots from remaining items (logged pi = n_explore / len(rem)).
+      - "exact_pi": samples B distinct items without replacement directly from the mixed
+        distribution pi_t = (1 - eps) * softmax(z_score / temp) + eps / |U_t| using exact
+        PPS sampling and returns exact marginal inclusion probabilities.
+
+    Returns (selected_local_indices [B], exact_inclusion_probs [B]).
     """
+    if sampling_mode not in ("greedy_floor", "exact_pi"):
+        raise ValueError(f"Unsupported sampling_mode: {sampling_mode!r}")
+
     m = len(scores)
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
 
     s = np.asarray(scores, dtype=np.float64)
-    s_std = np.std(s)
-    if s_std > 1e-10:
-        s_norm = (s - s.max()) / max(s_std * temperature, 1e-6)
-        s_norm = np.clip(s_norm, -30.0, 0.0)
-        p_pol = np.exp(s_norm)
-        p_pol /= p_pol.sum()
-    else:
-        p_pol = np.full(m, 1.0 / m, dtype=np.float64)
+    if sampling_mode == "exact_pi":
+        s_std = np.std(s)
+        if s_std > 1e-10:
+            s_norm = (s - s.max()) / max(s_std * temperature, 1e-6)
+            s_norm = np.clip(s_norm, -30.0, 0.0)
+            p_pol = np.exp(s_norm)
+            p_pol /= p_pol.sum()
+        else:
+            p_pol = np.full(m, 1.0 / m, dtype=np.float64)
 
-    pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
-    pi_t /= pi_t.sum()
+        pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
+        pi_t /= pi_t.sum()
+        p_inc = _compute_pps_inclusion_probs(pi_t, b)
+        chosen = _sample_pps_without_replacement(p_inc, b, rng)
+        return chosen, p_inc[chosen]
 
     # Exact greedy-plus-epsilon-floor selection: reserve floor slots uniformly at random,
-    # pick remaining slots deterministically by highest utility (exact inclusion probabilities recorded).
-    n_explore = int(round(b * eps_greedy))
-    if eps_greedy > 0 and n_explore == 0 and rng.random() < (b * eps_greedy):
-        n_explore = 1
+    # pick remaining slots deterministically by highest utility, and log exact inclusion probs.
+    base_explore = int(round(b * eps_greedy))
+    stochastic_single = eps_greedy > 0.0 and base_explore == 0
+    if stochastic_single:
+        p_bern = min(1.0, float(b * eps_greedy))
+        n_explore = 1 if rng.random() < p_bern else 0
+    else:
+        p_bern = 0.0
+        n_explore = min(base_explore, b)
     n_exploit = b - n_explore
 
     order = np.argsort(-s, kind="mergesort")
@@ -86,14 +168,32 @@ def select_batch_with_eps_floor(
         rem = order[n_exploit:]
         if len(rem) <= n_explore:
             explore_idx = rem
+            p_exp = 1.0
         else:
             explore_idx = rng.choice(rem, size=n_explore, replace=False)
+            p_exp = float(n_explore) / float(len(rem))
         chosen = np.concatenate([exploit_idx, explore_idx]).astype(np.int64)
+        if stochastic_single:
+            border_item = int(order[b - 1])
+            rem_len = max(m - (b - 1), 1)
+            explore_probs = np.where(
+                explore_idx == border_item,
+                (1.0 - p_bern) + p_bern / float(rem_len),
+                p_bern / float(rem_len),
+            )
+            chosen_pi = np.concatenate([np.ones(len(exploit_idx), dtype=np.float64), explore_probs])
+        else:
+            chosen_pi = np.concatenate([
+                np.ones(len(exploit_idx), dtype=np.float64),
+                np.full(len(explore_idx), p_exp, dtype=np.float64),
+            ])
     else:
         chosen = exploit_idx.astype(np.int64)
+        chosen_pi = np.ones(len(chosen), dtype=np.float64)
+        if stochastic_single and len(chosen) > 0:
+            rem_len = max(m - (b - 1), 1)
+            chosen_pi[-1] = (1.0 - p_bern) + p_bern / float(rem_len)
 
-    # Recorded single-draw policy probability (bounded below by eps_greedy / |U_t|)
-    chosen_pi = np.maximum(pi_t[chosen], eps_greedy / float(m))
     return chosen, chosen_pi
 
 
@@ -314,70 +414,117 @@ def select_batch_greedy_diverse(
     temperature: float,
     rng: np.random.Generator,
     diversity_rho: float = 0.5,
+    sampling_mode: str = "greedy_floor",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Greedy submodular batch selection with per-gene diminishing returns rho^{c(v)} and eps floor.
 
-    Reserves n_explore uniform random floor slots (preserving exact pi_t(e) >= eps/|U_t|),
-    and greedily picks remaining slots multiplying utility by diversity_rho^{c(v)} where c(v)
-    is how many edges incident to gene v have already been selected in the current batch.
+    Supports two sampling modes:
+      - "greedy_floor" (default): greedily picks n_exploit slots deterministically (logged pi = 1.0)
+        with diversity decay rho^{c(v)} and picks n_explore uniform random floor slots from
+        remaining items (logged pi = n_explore / len(rem)).
+      - "exact_pi": samples B distinct items without replacement directly from the mixed
+        distribution pi_t = (1 - eps) * softmax(z_score / temp) + eps / |U_t| using exact
+        PPS sampling and returns exact marginal inclusion probabilities.
     """
+    if sampling_mode not in ("greedy_floor", "exact_pi"):
+        raise ValueError(f"Unsupported sampling_mode: {sampling_mode!r}")
+
     m = len(scores)
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
 
     s = np.asarray(scores, dtype=np.float64)
-    s_std = np.std(s)
-    if s_std > 1e-10:
-        s_norm = np.clip((s - s.max()) / max(s_std * temperature, 1e-6), -30.0, 0.0)
-        p_pol = np.exp(s_norm)
-        p_pol /= p_pol.sum()
-    else:
-        p_pol = np.full(m, 1.0 / m, dtype=np.float64)
-    pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
-    pi_t /= pi_t.sum()
+    if sampling_mode == "exact_pi":
+        s_std = np.std(s)
+        if s_std > 1e-10:
+            s_norm = np.clip((s - s.max()) / max(s_std * temperature, 1e-6), -30.0, 0.0)
+            p_pol = np.exp(s_norm)
+            p_pol /= p_pol.sum()
+        else:
+            p_pol = np.full(m, 1.0 / m, dtype=np.float64)
+        pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
+        pi_t /= pi_t.sum()
+        p_inc = _compute_pps_inclusion_probs(pi_t, b)
+        chosen_arr = _sample_pps_without_replacement(p_inc, b, rng)
+        return chosen_arr, p_inc[chosen_arr]
 
-    n_explore = int(round(b * eps_greedy))
-    if eps_greedy > 0 and n_explore == 0 and rng.random() < (b * eps_greedy):
-        n_explore = 1
+    base_explore = int(round(b * eps_greedy))
+    stochastic_single = eps_greedy > 0.0 and base_explore == 0
+    if stochastic_single:
+        p_bern = min(1.0, float(b * eps_greedy))
+        n_explore = 1 if rng.random() < p_bern else 0
+    else:
+        p_bern = 0.0
+        n_explore = min(base_explore, b)
     n_exploit = b - n_explore
 
     available = np.ones(m, dtype=bool)
     gene_counts: Dict[int, int] = {}
-    chosen: list = []
+    greedy_picks: list = []
+    # Compute b deterministic greedy picks when stochastic_single so we know the border item
+    n_greedy_steps = b if stochastic_single else n_exploit
 
     if diversity_rho >= 1.0:
         order = np.argsort(-s, kind="mergesort")
-        for idx in order[:n_exploit]:
+        for idx in order[:n_greedy_steps]:
             ii = int(idx)
-            chosen.append(ii)
-            available[ii] = False
+            greedy_picks.append(ii)
     else:
         eff_scores = s.copy()
-        for _ in range(n_exploit):
+        avail_tmp = np.ones(m, dtype=bool)
+        for _ in range(n_greedy_steps):
             # Tie-break deterministically by index
-            pick = int(np.argmax(np.where(available, eff_scores, -np.inf)))
-            chosen.append(pick)
-            available[pick] = False
+            pick = int(np.argmax(np.where(avail_tmp, eff_scores, -np.inf)))
+            greedy_picks.append(pick)
+            avail_tmp[pick] = False
             g = int(dst_nodes[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
             # Decay remaining edges touching gene g by diversity_rho
             if diversity_rho > 0.0:
-                same_g = (dst_nodes == g) & available
+                same_g = (dst_nodes == g) & avail_tmp
                 eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
             else:
-                eff_scores[(dst_nodes == g) & available] = -1e12
+                eff_scores[(dst_nodes == g) & avail_tmp] = -1e12
+
+    exploit_list = greedy_picks[:n_exploit]
+    for ii in exploit_list:
+        available[ii] = False
 
     if n_explore > 0:
         rem = np.where(available)[0]
         if len(rem) <= n_explore:
-            chosen.extend(rem.tolist())
+            explore_idx = rem
+            p_exp = 1.0
         else:
-            chosen.extend(rng.choice(rem, size=n_explore, replace=False).tolist())
+            explore_idx = rng.choice(rem, size=n_explore, replace=False)
+            p_exp = float(n_explore) / float(len(rem))
+        chosen_arr = np.concatenate([
+            np.array(exploit_list, dtype=np.int64),
+            explore_idx.astype(np.int64),
+        ])
+        if stochastic_single:
+            border_item = int(greedy_picks[b - 1])
+            rem_len = max(m - (b - 1), 1)
+            explore_probs = np.where(
+                explore_idx == border_item,
+                (1.0 - p_bern) + p_bern / float(rem_len),
+                p_bern / float(rem_len),
+            )
+            chosen_pi = np.concatenate([np.ones(len(exploit_list), dtype=np.float64), explore_probs])
+        else:
+            chosen_pi = np.concatenate([
+                np.ones(len(exploit_list), dtype=np.float64),
+                np.full(len(explore_idx), p_exp, dtype=np.float64),
+            ])
+    else:
+        chosen_arr = np.array(exploit_list, dtype=np.int64)
+        chosen_pi = np.ones(len(chosen_arr), dtype=np.float64)
+        if stochastic_single and len(chosen_arr) > 0:
+            rem_len = max(m - (b - 1), 1)
+            chosen_pi[-1] = (1.0 - p_bern) + p_bern / float(rem_len)
 
-    chosen_arr = np.array(chosen, dtype=np.int64)
-    chosen_pi = np.maximum(pi_t[chosen_arr], eps_greedy / float(m))
     return chosen_arr, chosen_pi
 
 

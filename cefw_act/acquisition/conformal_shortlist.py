@@ -89,18 +89,23 @@ class ConformalShortlistTracker:
         mvcp_eta: float = 0.08,
         use_mondrian_tv: bool = False,
         min_mondrian_group_n: int = 10,
+        max_weight: Optional[float] = None,
     ):
         self.alpha = float(alpha)
+        # Kept for API backward compatibility; no longer used as a 0.05 clamp on O(1/|U_t|) propensities.
         self.eps_min = float(eps_min)
         self.tv_gamma = float(tv_gamma)
         self.use_mvcp = bool(use_mvcp)
         self.mvcp_eta = float(mvcp_eta)
         self.use_mondrian_tv = bool(use_mondrian_tv)
         self.min_mondrian_group_n = int(min_mondrian_group_n)
+        self.max_weight = float(max_weight) if max_weight is not None else None
 
-        # History of per-calibration-node round tags & inverse-propensity importance weights
+        # History of per-calibration-node round tags & inverse-propensity / density-ratio weights
         self._cal_round_weights: Optional[np.ndarray] = None
         self._cal_last_updated_round: Optional[np.ndarray] = None
+        self._has_direct_propensity_updates: bool = False
+        self._disjoint_weights_updated_round: Optional[int] = None
         # Baseline naive quantile fitted at round 0 (unweighted, no active-shift update)
         self._naive_q0: Optional[float] = None
         self._naive_cal_scores_0: Optional[np.ndarray] = None
@@ -108,6 +113,8 @@ class ConformalShortlistTracker:
     def reset(self, num_cal: int) -> None:
         self._cal_round_weights = np.ones(num_cal, dtype=np.float64)
         self._cal_last_updated_round = np.zeros(num_cal, dtype=np.int64)
+        self._has_direct_propensity_updates = False
+        self._disjoint_weights_updated_round = None
         self._naive_q0 = None
         self._naive_cal_scores_0 = None
 
@@ -117,19 +124,56 @@ class ConformalShortlistTracker:
         queried_dst_genes: np.ndarray,
         selection_probs: np.ndarray,
         round_idx: int,
+        cal_logits: Optional[np.ndarray] = None,
+        cal_groups: Optional[np.ndarray] = None,
+        cand_logits: Optional[np.ndarray] = None,
+        cand_groups: Optional[np.ndarray] = None,
+        pool_size: Optional[int] = None,
     ) -> None:
-        """Update importance weights for calibration entries affected by active acquisition."""
-        if self._cal_round_weights is None:
+        """Update importance weights for calibration entries affected by active acquisition.
+
+        When queried_dst_genes overlap cal_gene_ids, applies pool-aware inverse-propensity
+        weights (optionally bounded by max_weight, without distorting O(1/|U_t|) exploration
+        probabilities). When cal_gene_ids and queried_dst_genes are disjoint, falls back to
+        unlabeled (logit, group) covariate density-ratio weights (Tibshirani et al. 2019)
+        if logits and groups are provided (otherwise computed automatically in
+        calibrate_and_evaluate).
+        """
+        if self._cal_round_weights is None or len(self._cal_round_weights) != len(cal_gene_ids):
             self.reset(len(cal_gene_ids))
+
         id_to_pos = {int(g): i for i, g in enumerate(cal_gene_ids)}
+        # Pool-aware numerical floor: never clamps valid O(1/|U_t|) exploration probabilities
+        if pool_size is not None and pool_size > 0:
+            p_floor = max(1e-12, min(self.eps_min / float(pool_size), 1.0 / float(pool_size)))
+        else:
+            p_floor = 1e-12
+
+        matched = 0
         for g, p in zip(queried_dst_genes, selection_probs):
             pos = id_to_pos.get(int(g))
             if pos is not None:
-                p_safe = max(float(p), self.eps_min)
-                # Clipped Horvitz-Thompson style importance ratio
-                iw = min(1.0 / p_safe, 1.0 / self.eps_min)
+                matched += 1
+                p_safe = max(float(p), p_floor)
+                iw = 1.0 / p_safe
+                if self.max_weight is not None:
+                    iw = min(iw, self.max_weight)
                 self._cal_round_weights[pos] = 0.5 * self._cal_round_weights[pos] + 0.5 * iw
                 self._cal_last_updated_round[pos] = round_idx
+
+        if matched > 0:
+            self._has_direct_propensity_updates = True
+        elif (
+            cal_logits is not None
+            and cal_groups is not None
+            and cand_logits is not None
+            and cand_groups is not None
+        ):
+            w_dr = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+            if self.max_weight is not None:
+                w_dr = np.minimum(w_dr, self.max_weight)
+            self._cal_round_weights = w_dr
+            self._disjoint_weights_updated_round = int(round_idx)
 
     def _compute_mvcp_quantiles(
         self,
@@ -141,35 +185,42 @@ class ConformalShortlistTracker:
     ) -> np.ndarray:
         """Multivalid Conformal Prediction (MVCP) group-conditional quantile adjustment.
 
-        Computes exact weighted group-conditional quantiles and applies shrinkage toward
-        q_base proportional to effective sample size (ESS), preventing small-group
-        overfitting while eliminating worst-group undercoverage (e.g. SAS / low-degree).
+        Computes exact weighted group-conditional quantiles with finite-sample test_weight
+        in every quantile and empirical coverage check denominator, applying shrinkage toward
+        q_base only when effective sample size (ESS) falls below the stratum threshold.
         """
         q_out = np.full(len(cand_groups), q_base, dtype=np.float64)
         if not self.use_mvcp:
             return q_out
 
-        # Iterative multivalid residual patching (Jung et al. / Bastani et al. spirit)
+        min_stratum_n = max(self.min_mondrian_group_n, 15)
+        ess_threshold = float(min_stratum_n)
         unique_g = np.unique(np.concatenate([cal_groups, cand_groups]))
         group_q: Dict[int, float] = {}
         for g in unique_g:
             m_cal = cal_groups == g
-            if m_cal.sum() < 15:
+            if int(m_cal.sum()) < min_stratum_n:
                 group_q[int(g)] = q_base
                 continue
             sc_g = cal_scores[m_cal]
-            w_g = cal_weights[m_cal]
-            # Effective sample size for shrinkage stability
-            ess = (w_g.sum() ** 2) / max((w_g ** 2).sum(), 1e-12)
-            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=float(np.mean(w_g)))
-            # Blend group quantile with global quantile; always protect against undercoverage
-            lam = ess / (ess + 25.0)
-            q_blend = (1.0 - lam) * q_base + lam * q_g
-            # Check weighted empirical coverage on group g; nudge up if below 1 - alpha
-            cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(np.sum(w_g), 1e-12))
-            if cov_g < (1.0 - self.alpha):
-                q_blend = max(q_blend, q_g)
-            # Mild margin for finite-sample active shift protection
+            w_g = np.maximum(cal_weights[m_cal].astype(np.float64), 0.0)
+            w_g_sum = float(w_g.sum())
+            if w_g_sum <= 1e-12:
+                w_g = np.ones_like(w_g)
+                w_g_sum = float(len(w_g))
+            tw_g = float(np.mean(w_g))
+            ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
+            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_g)
+
+            if ess < ess_threshold:
+                lam = ess / ess_threshold
+                q_blend = (1.0 - lam) * q_base + lam * q_g
+                # Finite-sample weighted empirical coverage check including test_weight in denominator
+                cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(w_g_sum + tw_g, 1e-12))
+                if cov_g < (1.0 - self.alpha):
+                    q_blend = max(q_blend, q_g)
+            else:
+                q_blend = q_g
             group_q[int(g)] = float(np.clip(q_blend, 0.0, 1.0))
 
         for i, g in enumerate(cand_groups):
@@ -184,13 +235,15 @@ class ConformalShortlistTracker:
         cand_groups: np.ndarray,
         q_tv_global: float,
     ) -> np.ndarray:
-        """Exact finite-sample Mondrian (degree x CSA) + Barber et al. TV-decay quantiles.
+        """Exact finite-sample Mondrian (degree x CSA) + weighted TV/covariate quantiles.
 
-        Uses w_tv_i = gamma^(t - i_last) with test_weight = 1.0 per stratum (zero shrinkage
-        and zero density-ratio distortion). At round 0 all w_tv_i = 1, yielding the exact
-        finite-sample ceil((n_g + 1)(1 - alpha))-th order statistic per stratum.
+        Uses scale-consistent finite-sample test_weight = mean(w_g) per stratum (equivalent to
+        normalizing stratum calibration weights to mean 1.0 with test_weight = 1.0) so uniform
+        aging never inflates test mass above alpha. Applies shrinkage toward q_tv_global only
+        when effective sample size falls below min_mondrian_group_n.
         """
         q_out = np.full(len(cand_groups), q_tv_global, dtype=np.float64)
+        ess_threshold = float(self.min_mondrian_group_n)
         unique_g = np.unique(np.concatenate([cal_groups, cand_groups]))
         group_q: Dict[int, float] = {}
         for g in unique_g:
@@ -198,9 +251,25 @@ class ConformalShortlistTracker:
             if int(m_cal.sum()) < self.min_mondrian_group_n:
                 group_q[int(g)] = q_tv_global
                 continue
-            group_q[int(g)] = weighted_conformal_quantile(
-                cal_scores[m_cal], w_tv[m_cal], self.alpha, test_weight=1.0
-            )
+            sc_g = cal_scores[m_cal]
+            w_g = np.maximum(w_tv[m_cal].astype(np.float64), 0.0)
+            w_g_sum = float(w_g.sum())
+            if w_g_sum <= 1e-12:
+                w_g = np.ones_like(w_g)
+                w_g_sum = float(len(w_g))
+            tw_g = float(np.mean(w_g))
+            ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
+            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_g)
+
+            if ess < ess_threshold:
+                lam = ess / ess_threshold
+                q_blend = (1.0 - lam) * q_tv_global + lam * q_g
+                cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(w_g_sum + tw_g, 1e-12))
+                if cov_g < (1.0 - self.alpha):
+                    q_blend = max(q_blend, q_g)
+                group_q[int(g)] = float(np.clip(q_blend, 0.0, 1.0))
+            else:
+                group_q[int(g)] = q_g
         for i, g in enumerate(cand_groups):
             q_out[i] = group_q.get(int(g), q_tv_global)
         return q_out
@@ -255,37 +324,50 @@ class ConformalShortlistTracker:
         q_naive = self._naive_q0
         naive_cov = float((cand_true_scores <= q_naive).mean())
 
-        # 2) Barber et al. (2023) TV-decay weights w_i = gamma^(t - i_last)
+        # 2) Barber et al. (2023) TV-decay weights normalized per calibration pool so
+        # uniform aging never inflates test_weight / (sum(w_tv) + test_weight) above alpha.
         age = np.maximum(round_idx - self._cal_last_updated_round, 0).astype(np.float64)
-        w_tv = self.tv_gamma ** age
+        if len(age) > 0:
+            rel_age = age - float(np.min(age))
+            w_tv_raw = self.tv_gamma ** rel_age
+            w_tv = w_tv_raw / max(float(np.mean(w_tv_raw)), 1e-12)
+        else:
+            w_tv = np.ones(0, dtype=np.float64)
         q_tv = weighted_conformal_quantile(cal_scores, w_tv, self.alpha, test_weight=1.0)
         tv_cov = float((cand_true_scores <= q_tv).mean())
 
-        # 3) Policy-importance weights (optional density-ratio adjustment only when supplied)
+        # 3) Policy-importance / Tibshirani et al. (2019) covariate shift weights
         w_iw = self._cal_round_weights.copy()
         if cand_shift_weights is not None and len(cand_shift_weights) == len(w_iw):
             w_iw = w_iw * np.clip(cand_shift_weights, 0.2, 5.0)
+        elif (
+            not self._has_direct_propensity_updates
+            and self._disjoint_weights_updated_round != int(round_idx)
+        ):
+            w_dr = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+            if self.max_weight is not None:
+                w_dr = np.minimum(w_dr, self.max_weight)
+            w_iw = w_iw * w_dr
         # Normalize mean weight to 1.0 for clean finite-sample test_weight=1.0 semantics
-        w_iw_norm = w_iw / max(float(w_iw.mean()), 1e-12)
+        w_iw_norm = w_iw / max(float(w_iw.mean()), 1e-12) if len(w_iw) > 0 else w_iw
         q_iw = weighted_conformal_quantile(cal_scores, w_iw_norm, self.alpha, test_weight=1.0)
         iw_cov = float((cand_true_scores <= q_iw).mean())
 
+        w_comb = w_iw_norm * w_tv
+        if len(w_comb) > 0:
+            w_comb = w_comb / max(float(w_comb.mean()), 1e-12)
+
         if self.use_mondrian_tv:
-            # 4a) Exact finite-sample Mondrian (degree x CSA) + TV-decay (v3.1 fix)
-            q_base = q_tv
+            # 4a) Finite-sample Mondrian (degree x CSA) + normalized TV/covariate weights
+            q_base = weighted_conformal_quantile(cal_scores, w_comb, self.alpha, test_weight=1.0)
             q_per_node = self._compute_mondrian_tv_quantiles(
-                cal_scores, w_tv, cal_groups, cand_groups, q_tv
+                cal_scores, w_comb, cal_groups, cand_groups, q_base
             )
         else:
-            # 4b) Legacy MVCP + Policy-Importance * TV-Decay (Stages 1/2/v2/v3)
-            w_comb = w_iw_norm * w_tv
-            w_comb = w_comb / max(float(w_comb.mean()), 1e-12)
+            # 4b) MVCP + Policy-Importance/Covariate * TV-Decay (Stages 1/2/v2/v3)
             q_global = weighted_conformal_quantile(cal_scores, w_comb, self.alpha, test_weight=1.0)
-
-            # Conservative finite-sample active-shift drift check: compare unweighted current cal vs weighted
             q_curr_unw = weighted_conformal_quantile(cal_scores, np.ones(len(cal_scores)), self.alpha, test_weight=1.0)
             q_base = max(q_global, 0.5 * (q_global + q_curr_unw))
-
             q_per_node = self._compute_mvcp_quantiles(cal_scores, w_comb, cal_groups, cand_groups, q_base)
 
         # Prediction sets C_hat_t(v)
@@ -332,6 +414,8 @@ def compute_density_ratio_weights(
     Used strictly on unlabeled logits + metadata (zero label leakage!) so importance-weighted
     conformal quantiles adapt cleanly when active acquisition shifts the candidate pool.
     """
+    if len(cal_logits) == 0 or len(cand_logits) == 0:
+        return np.ones(len(cal_logits), dtype=np.float64)
     edges = np.linspace(-6.0, 6.0, 9)
     cal_bin = np.digitize(cal_logits, edges)
     cand_bin = np.digitize(cand_logits, edges)
@@ -352,9 +436,23 @@ def compute_density_ratio_weights(
     return w
 
 
-def make_group_ids(node_ancestry: np.ndarray, obs_degree: np.ndarray, is_conflict_obs: np.ndarray) -> Tuple[np.ndarray, Dict[int, str]]:
-    """Create interpretable multivalid strata from observable metadata only (zero leakage!)."""
-    deg_med = float(np.median(obs_degree)) if len(obs_degree) > 0 else 0.0
+def compute_degree_cutoff(obs_degree: np.ndarray) -> float:
+    """Compute calibration-derived median observed degree cutoff for shared Mondrian strata."""
+    return float(np.median(obs_degree)) if len(obs_degree) > 0 else 0.0
+
+
+def make_group_ids(
+    node_ancestry: np.ndarray,
+    obs_degree: np.ndarray,
+    is_conflict_obs: np.ndarray,
+    deg_cutoff: Optional[float] = None,
+) -> Tuple[np.ndarray, Dict[int, str]]:
+    """Create interpretable multivalid strata from observable metadata only (zero leakage!).
+
+    When deg_cutoff is provided (e.g. computed once on cal_genes via compute_degree_cutoff),
+    that shared threshold is reused so cal_genes and cand_genes share identical Mondrian strata.
+    """
+    deg_med = float(deg_cutoff) if deg_cutoff is not None else compute_degree_cutoff(obs_degree)
     low_deg = (obs_degree <= deg_med).astype(np.int64)
     # 4 groups: (ancestry in {EUR=0, SAS=1}) x (degree in {high=0, low=1})
     groups = node_ancestry.astype(np.int64) * 2 + low_deg

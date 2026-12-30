@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from cefw_act.acquisition.conformal_shortlist import (
     ConformalShortlistTracker,
+    compute_degree_cutoff,
     compute_density_ratio_weights,
     make_group_ids,
 )
@@ -135,11 +136,12 @@ def run_stage3_episode(
     cp.reset(len(oracle.cal_genes))
 
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_cutoff = compute_degree_cutoff(obs_deg_0[oracle.cal_genes])
     cal_groups, g_names = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes))
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_cutoff=deg_cutoff
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes))
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_cutoff=deg_cutoff
     )
     # Rename groups clearly for Pan-UKBB CSA strata
     g_names = {
