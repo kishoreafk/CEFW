@@ -1,8 +1,8 @@
 """Stage 3 v4 Zero-Leakage Replay Oracles (T2D + AD) with:
   1. Explicit relation separation:
-       - REL_GENE_GENE    = 0  (PrimeKG PPI — structural unsigned)
-       - REL_GENE_TISSUE  = 1  (eQTL Catalogue SuSiE — causal signed)
-       - REL_GENE_DISEASE = 2  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_TISSUE  = 0  (eQTL Catalogue SuSiE — causal signed)
+       - REL_GENE_DISEASE = 1  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_GENE    = 2  (PrimeKG PPI — structural unsigned)
        - REL_GENE_CTX     = 3  (PrimeKG non-target disease/pathway/drug — structural unsigned)
      so ChannelDecoupledSignedHGT normalizes causal signed edges strictly by causal degree
      (never total PrimeKG degree), eliminating degree dilution.
@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_ad import (
     AD_EQTL_TO_GTEX_V10,
     AD_HELDOUT_TISSUES,
@@ -214,7 +215,32 @@ class RealT2Dv4Oracle:
         self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
-        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache, overlay_cache=overlay_cache)
+        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
+
+    def _build(self, primekg_cache=None, gtex_cache=None) -> None:
+        ot = pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet")
+        eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
+        pan = pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet")
+        gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
+
+        n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
+        n_gt1_csa = int((pan["csa_missing_frac"] > 1).sum())
+        pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
+        self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
+
+        joined = select_inductive_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+            ],
+            max_genes=self.max_genes,
+            pan=pan,
+            min_gnomad_genes=2500,
+        )
 
     def _build(self, primekg_cache=None, gtex_cache=None, overlay_cache=None) -> None:
         if overlay_cache is not None and overlay_cache.get("max_genes") == self.max_genes:
@@ -376,7 +402,8 @@ class RealT2Dv4Oracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        csa_miss = ov["csa_miss"]
+        csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
         gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
         self.node_ancestry[:self.num_genes] = gene_anc
@@ -399,6 +426,7 @@ class RealT2Dv4Oracle:
         pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)
 
         core_dim = 17 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
         self.node_features[:self.num_genes, :17] = feat_base_z
@@ -421,7 +449,12 @@ class RealT2Dv4Oracle:
             self.node_features[i, core_dim + 3] = float(self.node_ancestry[i])
 
         # Build edges with explicit REL_GENE_CTX = 3 for PrimeKG context (separating causal vs struct!)
-        eq_agg = ov["eq_agg"]
+        eq_f = eq.filter(pl.col("gene_id").is_in(self.gene_ids))
+        eq_agg = eq_f.group_by(["gene_id", "tissue"]).agg([
+            pl.col("beta").mean().alias("mean_beta"),
+            pl.col("se").mean().alias("mean_se"),
+            pl.col("pip").max().alias("max_pip"),
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -511,6 +544,8 @@ class RealT2Dv4Oracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        # Raw static count shortcut column: obs_deg (core_dim + 4)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(
@@ -533,7 +568,8 @@ class RealT2Dv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:
@@ -694,7 +730,27 @@ class RealADv4Oracle:
         self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
-        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache, overlay_cache=overlay_cache)
+        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
+
+    def _build(self, primekg_cache=None, gtex_cache=None) -> None:
+        ot_v4 = self.ad_overlay_dir / "ot_ad_2609_2612_v4.parquet"
+        ot = pl.read_parquet(ot_v4 if ot_v4.exists() else (self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet"))
+        self.ot_source_file = ot_v4.name if ot_v4.exists() else "ot_ad_2609_2612_merged.parquet"
+        eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
+        gn = pl.read_parquet(self.gnomad_path)
+        joined = select_inductive_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+            ],
+            max_genes=self.max_genes,
+            pan=None,
+            min_gnomad_genes=2500,
+        )
 
     def _build(self, primekg_cache=None, gtex_cache=None, overlay_cache=None) -> None:
         obs_t_set, hid_t_set = set(self.obs_tissues), set(self.heldout_tissues)
@@ -839,9 +895,9 @@ class RealADv4Oracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        obs_t_counts = ov["obs_t_counts"]
+        obs_t_set, hid_t_set = set(self.obs_tissues), set(self.heldout_tissues)
+        eq_f = eq.filter(pl.col("gene_id").is_in(self.gene_ids))
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (obs_t_counts <= 1).astype(np.int64)
         for t in self.heldout_tissues:
             self.node_ancestry[tissue_to_nid[t]] = ANC_SAS
 
@@ -859,28 +915,33 @@ class RealADv4Oracle:
         pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)
 
         core_dim = 10 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
-        self.node_features[:self.num_genes, :10] = feat_base_z
-        self.node_features[:self.num_genes, 10:16] = pkg_deg_z
-        self.node_features[:self.num_genes, 16:24] = gene_expr_pca8
-        self.node_features[:self.num_genes, 24:40] = gene_t_pca16
+        self.node_features[:self.num_genes, :9] = feat_base_z
+        self.node_features[:self.num_genes, 9:15] = pkg_deg_z
+        self.node_features[:self.num_genes, 15:23] = gene_expr_pca8
+        self.node_features[:self.num_genes, 23:39] = gene_t_pca16
         if self.esm2_pca_dim > 0:
-            self.node_features[:self.num_genes, 40:core_dim] = esm2_pca
+            self.node_features[:self.num_genes, 39:core_dim] = esm2_pca
 
         for t_name in self.all_tissues:
             nid = tissue_to_nid[t_name]
-            self.node_features[nid, 24:40] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
+            self.node_features[nid, 23:39] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
             if "ROSMAP" in t_name:
-                self.node_features[nid, 16] = 0.25
+                self.node_features[nid, 15] = 0.25
             elif "OneK1K" in t_name:
-                self.node_features[nid, 16] = -0.25
+                self.node_features[nid, 15] = -0.25
 
         for i in range(self.num_nodes):
             self.node_features[i, core_dim + self.node_type[i]] = 1.0
             self.node_features[i, core_dim + 3] = float(self.node_ancestry[i])
 
-        eq_agg = ov["eq_agg"]
+        eq_agg = eq_f.group_by(["gene_id", "tissue"]).agg([
+            pl.col("beta").mean().alias("mean_beta"),
+            pl.col("se").mean().alias("mean_se"),
+            pl.col("pip").max().alias("max_pip"),
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -941,6 +1002,8 @@ class RealADv4Oracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        # Raw static count shortcut columns: obs_t_counts (dim 9), node_ancestry (core_dim + 3), obs_deg (core_dim + 4)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (9, core_dim + 3, core_dim + 4)
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(
@@ -960,7 +1023,8 @@ class RealADv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:

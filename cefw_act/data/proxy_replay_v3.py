@@ -222,44 +222,15 @@ def load_primekg_stripped_context(
     max_ctx_edges: int = 22000,
     cache_dir: Optional[str | Path] = None,
 ) -> dict:
-    """Load PrimeKG nodes.csv + edges.csv and strip ALL direct T2D disease edges."""
-    primekg_dir = Path(primekg_dir)
-    nodes_path = primekg_dir / "nodes.csv"
-    edges_path = primekg_dir / "edges.csv"
-    disk_cache = _active_disk_cache_dir(cache_dir)
-    cache_path: Optional[Path] = None
-    if disk_cache is not None:
-        st_n = nodes_path.stat()
-        st_e = edges_path.stat()
-        key = _hash_cache_key([
-            "primekg_t2d",
-            st_n.st_size,
-            st_n.st_mtime_ns,
-            st_e.st_size,
-            st_e.st_mtime_ns,
-            max_context_nodes,
-            max_ppi_edges,
-            max_ctx_edges,
-            gene_symbols,
-        ])
-        cache_path = disk_cache / f"primekg_t2d_{key}.pkl"
-        if cache_path.exists():
-            try:
-                with open(cache_path, "rb") as fh:
-                    return pickle.load(fh)
-            except Exception:
-                pass
-
-    nodes = pl.read_csv(nodes_path, infer_schema=False)
-    # Identify ALL direct T2D disease nodes (MONDO:0005148, 5408, 5443 + regex guard)
-    t2d_nodes_df = nodes.filter(
-        (pl.col("node_type") == "disease")
-        & pl.col("node_name").str.to_lowercase().str.contains(
-            r"type 2 diabetes|type ii diabetes|diabetes mellitus.*type 2|t2d"
-        )
+    """Load PrimeKG nodes.csv + edges.csv and strip T2D disease families and 2-hop drugs."""
+    nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
+    # Identify ALL T2D disease-family nodes via MONDO/MONDO_grouped IDs + phenotype regex
+    t2d_node_idx, t2d_names = match_disease_nodes(
+        nodes,
+        mondo_ids=T2D_MONDO_IDS,
+        name_regex=T2D_NAME_REGEX,
+        exclude_regex=T2D_EXCLUDE_REGEX,
     )
-    t2d_node_idx = set(t2d_nodes_df["node_index"].to_list())
-    t2d_names = t2d_nodes_df["node_name"].to_list()
 
     # Map PrimeKG gene/protein symbols -> node_index
     pkg_genes = nodes.filter(pl.col("node_type") == "gene/protein")
@@ -285,18 +256,18 @@ def load_primekg_stripped_context(
     r_col = "relation" if "relation" in ecols else ecols[0]
 
     n_raw = len(edges)
-    t2d_list = list(t2d_node_idx)
-    # Strip EVERY edge touching a direct T2D node
-    edges_clean = edges.filter(
-        (~pl.col(x_col).is_in(t2d_list)) & (~pl.col(y_col).is_in(t2d_list))
+    # Strip EVERY edge touching a T2D disease-family node or a 2-hop T2D-linked drug node
+    edges_clean, stripped_drug_idx, n_stripped, n_stripped_drug_edges = (
+        strip_disease_and_2hop_drugs(
+            edges,
+            nodes,
+            t2d_node_idx,
+            x_col=x_col,
+            y_col=y_col,
+            disease_label="T2D",
+        )
     )
-    n_stripped = n_raw - len(edges_clean)
-
-    # Double-check zero direct T2D edges remain
-    rem_t2d = edges_clean.filter(
-        pl.col(x_col).is_in(t2d_list) | pl.col(y_col).is_in(t2d_list)
-    )
-    assert len(rem_t2d) == 0, f"LEAKAGE: {len(rem_t2d)} direct T2D edges remained in PrimeKG!"
+    stripped_all = t2d_node_idx | stripped_drug_idx
 
     # Compute T2D-stripped PrimeKG structural degree features per gene:
     # [ppi, disease_non_t2d, pathway, drug, biological_process, anatomy]
@@ -346,10 +317,16 @@ def load_primekg_stripped_context(
                 else:
                     lst.append(gy)
 
+    # Verify zero stripped disease or 2-hop drug nodes leaked into ctx_adj
+    leaked_ctx = set(ctx_adj.keys()) & stripped_all
+    assert len(leaked_ctx) == 0, (
+        f"LEAKAGE: {len(leaked_ctx)} stripped T2D disease/drug nodes remained in ctx_adj!"
+    )
+
     # Select top non-T2D context nodes (balanced across disease / pathway / drug, deg >= 4)
     ranked_ctx = sorted(
         [(k, v) for k, v in ctx_adj.items() if len(v) >= 4],
-        key=lambda kv: -len(kv[1]),
+        key=lambda kv: (-len(kv[1]), kv[0]),
     )[:max_context_nodes]
 
     # Cap PPI deterministically if huge (prefer keeping all up to max_ppi_edges)
@@ -359,23 +336,19 @@ def load_primekg_stripped_context(
         step = len(ppi_list) / float(max_ppi_edges)
         ppi_list = [ppi_list[int(i * step)] for i in range(max_ppi_edges)]
 
-    ctx_edges_out = []
-    for c_idx, (c_pkg, g_list) in enumerate(ranked_ctx):
-        for g in sorted(set(g_list)):
-            ctx_edges_out.append((c_idx, g, ctx_type[c_pkg]))
-            if len(ctx_edges_out) >= max_ctx_edges:
-                break
-        if len(ctx_edges_out) >= max_ctx_edges:
-            break
+    ctx_edges_out = cap_primekg_context_edges(ranked_ctx, ctx_type, max_ctx_edges)
 
     print(
-        f"  [PrimeKG] Stripped {n_stripped} direct T2D edges across {len(t2d_node_idx)} T2D nodes ({t2d_names}); "
+        f"  [PrimeKG] Stripped {n_stripped} edges across {len(t2d_node_idx)} T2D disease nodes "
+        f"({t2d_names[:6]}) and {len(stripped_drug_idx)} 2-hop drug nodes ({n_stripped_drug_edges} drug edges); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-T2D ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
     result = {
         "n_raw_edges": n_raw,
         "n_stripped_t2d_edges": n_stripped,
         "t2d_nodes_stripped": t2d_names,
+        "n_stripped_drug_nodes": len(stripped_drug_idx),
+        "n_stripped_drug_edges": n_stripped_drug_edges,
         "genes_matched_primekg": len(universe_pkg_to_gid),
         "pkg_deg_feats": np.log1p(pkg_deg_feats),
         "ppi_pairs": ppi_list,
@@ -433,22 +406,22 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        universe = select_temporal_gene_universe(
+        joined = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=pan,
             min_gnomad_genes=2500,
         )
-        joined = universe.joined
-        self.gene_ids = universe.gene_ids
-        self.gene_symbols = universe.gene_symbols
+
+        self.gene_ids = joined["targetId"].to_list()
+        self.gene_symbols = joined["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
@@ -519,6 +492,7 @@ class RealT2DPrimeKGReplayOracle:
 
         # Observable ancestry tag (median split on clipped csa_missing_frac fitted strictly on tr_fit)
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
         gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
         self.node_ancestry[:self.num_genes] = gene_anc
@@ -582,7 +556,7 @@ class RealT2DPrimeKGReplayOracle:
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
             pl.len().alias("n_cs"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -685,6 +659,7 @@ class RealT2DPrimeKGReplayOracle:
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         # Build candidate-incident real hidden oracle pool U_0
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)

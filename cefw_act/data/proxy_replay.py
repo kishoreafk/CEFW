@@ -101,22 +101,22 @@ class RealT2DProxyReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        universe = select_temporal_gene_universe(
+        joined_meta = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=pan,
             min_gnomad_genes=2000,
         )
-        joined_meta = universe.joined
-        self.gene_ids = universe.gene_ids
-        self.gene_symbols = universe.gene_symbols
+
+        self.gene_ids = joined_meta["targetId"].to_list()
+        self.gene_symbols = joined_meta["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
@@ -153,9 +153,10 @@ class RealT2DProxyReplayOracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        # Observable ancestry tag: mark genes with high CSA coverage vs depleted (median split on clipped csa_missing_frac)
+        # Observable ancestry tag: mark genes with high CSA coverage vs depleted (train-only median split on clipped csa_missing_frac)
         csa_miss = np.nan_to_num(joined_meta["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0)
         csa_miss = np.clip(csa_miss, 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
         # Genes with low csa_missing_frac (richer CSA evidence) = 1; depleted = 0 (threshold fit strictly on tr_fit!)
         gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
@@ -207,7 +208,7 @@ class RealT2DProxyReplayOracle:
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
             pl.len().alias("n_cs"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -292,7 +293,7 @@ class RealT2DProxyReplayOracle:
             by_var = eq_obs.group_by("variant").agg(
                 pl.col("gene_id").alias("genes"),
                 pl.col("beta").alias("betas"),
-            ).filter(pl.col("genes").list.len() >= 2)
+            ).filter(pl.col("genes").list.len() >= 2).sort("variant")
             gg_seen = set()
             for r in by_var.iter_rows(named=True):
                 gs = r["genes"]; bs = r["betas"]
@@ -399,15 +400,20 @@ class RealT2DProxyReplayOracle:
         self._queried_mask = np.zeros(len(q_src), dtype=bool)
         self.round_idx = 0
 
-        # Refresh tissue node features as average of connected observed G_0 genes (zero leakage!)
-        for tid in range(self.tissue_offset, self.disease_offset):
-            m = (self.obs_edges_0.src == tid) & (self.obs_edges_0.dst < self.num_genes)
-            if m.sum() > 0:
-                self.node_features[tid, :feat_z.shape[1]] = self.node_features[self.obs_edges_0.dst[m], :feat_z.shape[1]].mean(axis=0)
-        # EUR panel summary from observed G_0
-        m_eur = (self.obs_edges_0.src == self.eur_panel_id) & (self.obs_edges_0.dst < self.num_genes)
-        if m_eur.sum() > 0:
-            self.node_features[self.eur_panel_id, :feat_z.shape[1]] = self.node_features[self.obs_edges_0.dst[m_eur], :feat_z.shape[1]].mean(axis=0)
+        # Refresh tissue & EUR panel node features as average of connected train_genes ONLY (zero leakage!)
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.train_genes,
+            num_genes=self.num_genes,
+            core_dim=feat_z.shape[1],
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=feat_z.shape[1],
+            eur_panel_id=self.eur_panel_id,
+            eur_core_end=feat_z.shape[1],
+        )
 
         self.assert_no_leakage()
 

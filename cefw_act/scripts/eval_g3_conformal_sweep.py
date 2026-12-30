@@ -36,9 +36,8 @@ def replay_trace_config(
     t_sc = float(trace["T_scorer"]) if use_t_scorer else 1.0
     cal_y = np.array(trace["cal_y"], dtype=np.int64)
     cand_y = np.array(trace["cand_y"], dtype=np.int64)
-    cal_g = np.array(trace["cal_groups"], dtype=np.int64)
-    cand_g = np.array(trace["cand_groups"], dtype=np.int64)
-    cal_ids = np.array(trace["cal_gene_ids"], dtype=np.int64)
+    default_cal_g = np.array(trace["cal_groups"], dtype=np.int64)
+    default_cand_g = np.array(trace["cand_groups"], dtype=np.int64)
 
     cp = ConformalShortlistTracker(
         alpha=alpha_eff, eps_min=0.05, tv_gamma=gamma,
@@ -51,19 +50,21 @@ def replay_trace_config(
     max_cal_age_is_t = True
     for r_obj in trace["rounds"]:
         t = int(r_obj["round"])
-        if t > 0 and r_obj["queried_dst_genes"]:
-            cp.update_propensity_weights(
-                cal_ids,
-                np.array(r_obj["queried_dst_genes"], dtype=np.int64),
-                np.array(r_obj["pi_sel"], dtype=np.float64),
-                round_idx=t,
-            )
-        # Check exact uniform-age property (cal_genes cap cand_genes = empty)
-        if not np.all(cp._cal_last_updated_round == 0):
-            max_cal_age_is_t = False
+        cal_g = np.array(r_obj.get("cal_groups", default_cal_g), dtype=np.int64)
+        cand_g = np.array(r_obj.get("cand_groups", default_cand_g), dtype=np.int64)
+        cal_deg = np.array(r_obj["cal_degrees"], dtype=np.float64) if "cal_degrees" in r_obj else None
+        cand_deg = np.array(r_obj["cand_degrees"], dtype=np.float64) if "cand_degrees" in r_obj else None
 
         cal_l = np.array(r_obj["cal_logits"], dtype=np.float64) / t_sc
         cand_l = np.array(r_obj["cand_logits"], dtype=np.float64) / t_sc
+
+        cp.update_density_ratio_weights(
+            cal_l, cal_g, cand_l, cand_g,
+            round_idx=t, cal_degrees=cal_deg, cand_degrees=cand_deg,
+        )
+        if t > 0 and not np.all(cp._cal_last_updated_round == 0):
+            max_cal_age_is_t = False
+
         snap = cp.calibrate_and_evaluate(
             cal_l, cal_y, cal_g, cand_l, cand_y, cand_g,
             round_idx=t, group_names=strata_names, cand_shift_weights=None,
@@ -78,6 +79,7 @@ def replay_trace_config(
             "ambiguous_count": snap.ambiguous_count,
             "avg_set_size": snap.avg_set_size,
             "q_global": snap.q_global,
+            "cal_weights": cp.cal_weights.tolist(),
             "under_cov_090": max(0.0, target_nominal - snap.empirical_coverage),
         })
     return {"rounds": round_rows, "all_cal_age_eq_t": max_cal_age_is_t}
@@ -110,7 +112,8 @@ def sweep_disease(disease: str, data: dict) -> dict:
     g_names = list(strata_names.values())
     traced_pols = [p for p in data["per_seed"][seeds[0]]["conformal_traces"].keys()]
 
-    # Verify replay fidelity against online logs at (off, 0.95, 0.10)
+    # Verify replay fidelity against online logs at primary_gamma (0.95 surgical, 0.80 canonical)
+    prim_g = float(data.get("primary_gamma", 0.95))
     max_replay_err = 0.0
     all_age_eq_t = True
     t_scorers = [float(data["per_seed"][s]["t_scorer_info"]["T_scorer"]) for s in seeds]
@@ -121,7 +124,9 @@ def sweep_disease(disease: str, data: dict) -> dict:
         for gid, gn in strata_names.items():
             n_g_counts[gn].append(int((cg == gid).sum()))
         for p in traced_pols:
-            rep = replay_trace_config(data["per_seed"][s]["conformal_traces"][p], strata_names, False, 0.95, 0.10)
+            tr_p = data["per_seed"][s]["conformal_traces"][p]
+            base_gamma = float(tr_p.get("tv_gamma", prim_g))
+            rep = replay_trace_config(tr_p, strata_names, False, base_gamma, 0.10)
             all_age_eq_t = all_age_eq_t and rep["all_cal_age_eq_t"]
             online = data["per_seed"][s]["policies"][p]["rounds"]
             for rr, oo in zip(rep["rounds"], online):
@@ -142,7 +147,7 @@ def sweep_disease(disease: str, data: dict) -> dict:
                     max_cell = 0.0
                     fin_strata = {gn: [] for gn in g_names}
                     r0_strata = {gn: [] for gn in g_names}
-                    all_sl, fin_sl, all_amb, all_sz = [], [], [], []
+                    all_sl, fin_sl, all_amb, all_sz, per_seed_ws = [], [], [], [], []
                     for s in seeds:
                         rep = replay_trace_config(
                             data["per_seed"][s]["conformal_traces"][pol], strata_names, use_ts, g, a_eff
@@ -157,11 +162,18 @@ def sweep_disease(disease: str, data: dict) -> dict:
                             all_sz.append(rr["avg_set_size"])
                         fin_covs.append(rds[-1]["cov"])
                         fin_sl.append(rds[-1]["shortlist_size"])
+                        seed_fin_gvals = []
                         for gn in g_names:
                             if gn in rds[-1]["group_coverages"]:
                                 fin_strata[gn].append(rds[-1]["group_coverages"][gn])
+                                seed_fin_gvals.append(rds[-1]["group_coverages"][gn])
                             if gn in rds[0]["group_coverages"]:
                                 r0_strata[gn].append(rds[0]["group_coverages"][gn])
+                        per_seed_ws.append(min(seed_fin_gvals) if seed_fin_gvals else rds[-1]["cov"])
+                    per_seed_ws_arr = np.array(per_seed_ws, dtype=np.float64)
+                    mean_ps_ws = float(np.mean(per_seed_ws_arr))
+                    std_ps_ws = float(np.std(per_seed_ws_arr, ddof=1)) if len(per_seed_ws_arr) > 1 else 0.0
+                    frac_below_0895 = float(np.mean(per_seed_ws_arr < 0.895))
                     fin_st_mean = {gn: round(float(np.mean(fin_strata[gn])), 4) for gn in g_names}
                     r0_st_mean = {gn: round(float(np.mean(r0_strata[gn])), 4) for gn in g_names}
                     ws_fin = min(fin_st_mean.values())
@@ -183,6 +195,10 @@ def sweep_disease(disease: str, data: dict) -> dict:
                         "worst_stratum_final_name": ws_name,
                         "worst_stratum_final_cov": round(ws_fin, 4),
                         "worst_stratum_under_090": round(max(0.0, 0.90 - ws_fin), 4),
+                        "mean_per_seed_worst_stratum_cov": round(mean_ps_ws, 4),
+                        "std_per_seed_worst_stratum_cov": round(std_ps_ws, 4),
+                        "frac_seeds_below_0895": round(frac_below_0895, 4),
+                        "g3_pass": bool(mean_ps_ws >= 0.895),
                         "mean_shortlist_size": round(float(np.mean(all_sl)), 2),
                         "final_shortlist_size": round(float(np.mean(fin_sl)), 2),
                         "mean_ambiguous_count": round(float(np.mean(all_amb)), 2),
@@ -200,7 +216,7 @@ def sweep_disease(disease: str, data: dict) -> dict:
         "cal_stratum_mean_n": {gn: round(float(np.mean(v)), 1) for gn, v in n_g_counts.items()},
         "t_scorer_summary": {
             "mean": round(float(np.mean(t_scorers)), 4),
-            "std": round(float(np.std(t_scorers)), 4),
+            "std": round(float(np.std(t_scorers, ddof=1)) if len(t_scorers) > 1 else 0.0, 4),
             "min": round(float(min(t_scorers)), 4),
             "max": round(float(max(t_scorers)), 4),
             "nll_before_mean": round(float(np.mean([x["nll_before"] for x in ts_infos])), 4),
@@ -213,51 +229,73 @@ def sweep_disease(disease: str, data: dict) -> dict:
     }
 
 
+def _select_target_policy(grid_by_policy: dict, requested: str | None = None) -> str:
+    if requested and requested in grid_by_policy:
+        return requested
+    for candidate in ("cefw_canonical", "ecsc_raw_taucal"):
+        if candidate in grid_by_policy:
+            return candidate
+    return next(iter(grid_by_policy.keys()))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ad-json", default="/home/antigravity/cefw_act/reports/surg_ad_15seed.json")
-    ap.add_argument("--t2d-json", default="/home/antigravity/cefw_act/reports/surg_t2d_15seed.json")
-    ap.add_argument("--out-sweep", default="/home/antigravity/cefw_act/reports/g3_conformal_sweep.json")
-    ap.add_argument("--out-verdict", default="/home/antigravity/cefw_act/reports/g3_surgical_verdict.json")
+    ap.add_argument("--ad-json", default=str(ROOT / "cefw_act/reports/surg_ad_15seed.json"))
+    ap.add_argument("--t2d-json", default=str(ROOT / "cefw_act/reports/surg_t2d_15seed.json"))
+    ap.add_argument("--out-sweep", default=str(ROOT / "cefw_act/reports/g3_conformal_sweep.json"))
+    ap.add_argument("--out-verdict", default=str(ROOT / "cefw_act/reports/g3_surgical_verdict.json"))
+    ap.add_argument("--policy", default=None, help="Policy to evaluate for G3 verdict (auto-detects cefw_canonical or ecsc_raw_taucal)")
     args = ap.parse_args()
 
     out = {"diseases": {}}
+    primary_gammas = {}
     for dname, p in [("t2d", Path(args.t2d_json)), ("ad", Path(args.ad_json))]:
         if not p.exists():
             print(f"Skipping missing {p}")
             continue
         data = json.loads(p.read_text())
+        primary_gammas[dname] = float(data.get("primary_gamma", 0.95))
         out["diseases"][dname] = sweep_disease(dname, data)
         dd = out["diseases"][dname]
+        pol_key = _select_target_policy(dd["grid_by_policy"], args.policy)
         print(f"\n=== G3 SWEEP: {dname.upper()} (n={dd['num_seeds']}, replay_err={dd['max_replay_err']}, all_cal_age==t: {dd['all_cal_age_eq_t']}) ===")
         print(f"  T_scorer: mean={dd['t_scorer_summary']['mean']:.3f} [{dd['t_scorer_summary']['min']:.3f}, {dd['t_scorer_summary']['max']:.3f}] | "
               f"NLL {dd['t_scorer_summary']['nll_before_mean']:.4f}->{dd['t_scorer_summary']['nll_after_mean']:.4f} | "
               f"ECE {dd['t_scorer_summary']['ece_before_mean']:.4f}->{dd['t_scorer_summary']['ece_after_mean']:.4f}")
-        print(f"  Ranking invariance (ecsc_raw_taucal): {dd['ranking_invariance_checks'].get('ecsc_raw_taucal')}")
+        print(f"  Ranking invariance ({pol_key}): {dd['ranking_invariance_checks'].get(pol_key)}")
         print(f"  cal stratum mean n_g: {dd['cal_stratum_mean_n']}")
-        print("  Policy=ecsc_raw_taucal:")
-        print(f"  {'T_sc':>5} {'gamma':>5} {'a_eff':>5} {'theo_t5':>7} {'marg':>6} {'fin':>6} {'minC':>6} {'ws_fin':>6} {'SL_sz':>6} {'setSz':>6} | ws_name")
-        for r in dd["grid_by_policy"]["ecsc_raw_taucal"]:
+        print(f"  Policy={pol_key}:")
+        print(f"  {'T_sc':>5} {'gamma':>5} {'a_eff':>5} {'theo_t5':>7} {'marg':>6} {'fin':>6} {'minC':>6} {'ws_ps':>6} {'ws_f':>6} {'g3':>4} {'SL_sz':>6} {'setSz':>6} | ws_name")
+        for r in dd["grid_by_policy"][pol_key]:
             if r["alpha_eff"] in (0.10, 0.09, 0.085) and r["gamma"] in (0.95, 0.85, 0.80):
+                g3_lbl = "PASS" if r["g3_pass"] else "FAIL"
                 print(
                     f"  {str(r['T_scorer_on']):>5} {r['gamma']:5.2f} {r['alpha_eff']:5.3f} {r['theo_eff_target_t5']:7.4f} "
                     f"{r['marginal_mean_cov']:6.4f} {r['final_marginal_cov']:6.4f} {r['min_cell_cov']:6.4f} "
-                    f"{r['worst_stratum_final_cov']:6.4f} {r['mean_shortlist_size']:6.1f} {r['mean_set_size']:6.3f} | {r['worst_stratum_final_name']}"
+                    f"{r['mean_per_seed_worst_stratum_cov']:6.4f} {r['worst_stratum_final_cov']:6.4f} {g3_lbl:>4} "
+                    f"{r['mean_shortlist_size']:6.1f} {r['mean_set_size']:6.3f} | {r['worst_stratum_final_name']}"
                 )
 
     Path(args.out_sweep).write_text(json.dumps(out, indent=2))
 
-    # Pick cleanest joint recommended config meeting worst-stratum >= 0.895 across BOTH T2D and AD
+    # Pick cleanest joint recommended config meeting unbiased mean_per_seed_worst_stratum_cov >= 0.895 across BOTH T2D and AD
     # Prefer: (1) alpha_eff=0.10 (no nominal alpha tightening!) if achievable, else smallest tightening;
     #         (2) minimal shortlist-size inflation above baseline (off, 0.95, 0.10).
-    verdict = {"target_worst_stratum_final": 0.895, "baseline_config": {"T_scorer_on": False, "gamma": 0.95, "alpha_eff": 0.10}}
+    verdict = {
+        "target_worst_stratum_final": 0.895,
+        "g3_gate_metric": "mean_per_seed_worst_stratum_cov",
+        "baseline_config": {"T_scorer_on": False, "gamma": 0.95, "alpha_eff": 0.10},
+    }
     if "t2d" in out["diseases"] and "ad" in out["diseases"]:
-        t_rows = {(r["T_scorer_on"], r["gamma"], r["alpha_eff"]): r for r in out["diseases"]["t2d"]["grid_by_policy"]["ecsc_raw_taucal"]}
-        a_rows = {(r["T_scorer_on"], r["gamma"], r["alpha_eff"]): r for r in out["diseases"]["ad"]["grid_by_policy"]["ecsc_raw_taucal"]}
+        t_pol = _select_target_policy(out["diseases"]["t2d"]["grid_by_policy"], args.policy)
+        a_pol = _select_target_policy(out["diseases"]["ad"]["grid_by_policy"], args.policy)
+        verdict["evaluated_policies"] = {"t2d": t_pol, "ad": a_pol}
+        t_rows = {(r["T_scorer_on"], r["gamma"], r["alpha_eff"]): r for r in out["diseases"]["t2d"]["grid_by_policy"][t_pol]}
+        a_rows = {(r["T_scorer_on"], r["gamma"], r["alpha_eff"]): r for r in out["diseases"]["ad"]["grid_by_policy"][a_pol]}
         passing = []
         for k in t_rows:
             rt, ra = t_rows[k], a_rows[k]
-            if rt["worst_stratum_final_cov"] >= 0.895 and ra["worst_stratum_final_cov"] >= 0.895:
+            if rt["mean_per_seed_worst_stratum_cov"] >= 0.895 and ra["mean_per_seed_worst_stratum_cov"] >= 0.895:
                 passing.append((0 if k[2] == 0.10 else 1, -k[1], 0 if not k[0] else 1, rt["mean_shortlist_size"] + ra["mean_shortlist_size"], k, rt, ra))
         passing.sort()
         verdict["num_passing_configs_0895"] = len(passing)
@@ -265,6 +303,19 @@ def main() -> int:
         verdict["baseline_ad"] = a_rows[(False, 0.95, 0.10)]
         verdict["t_scorer_only_t2d"] = t_rows[(True, 0.95, 0.10)]
         verdict["t_scorer_only_ad"] = a_rows[(True, 0.95, 0.10)]
+
+        prim_t_key = (False, primary_gammas.get("t2d", 0.95), 0.10)
+        prim_a_key = (False, primary_gammas.get("ad", 0.95), 0.10)
+        if prim_t_key in t_rows and prim_a_key in a_rows:
+            verdict["primary_config"] = {
+                "t2d": {"T_scorer_on": prim_t_key[0], "gamma": prim_t_key[1], "alpha_eff": prim_t_key[2]},
+                "ad": {"T_scorer_on": prim_a_key[0], "gamma": prim_a_key[1], "alpha_eff": prim_a_key[2]},
+            }
+            verdict["primary_t2d"] = t_rows[prim_t_key]
+            verdict["primary_ad"] = a_rows[prim_a_key]
+            verdict["primary_t2d_verdict"] = "PASS" if t_rows[prim_t_key]["mean_per_seed_worst_stratum_cov"] >= 0.895 else "FAIL"
+            verdict["primary_ad_verdict"] = "PASS" if a_rows[prim_a_key]["mean_per_seed_worst_stratum_cov"] >= 0.895 else "FAIL"
+
         if passing:
             _, _, _, _, best_k, bt, ba = passing[0]
             verdict["recommended_config"] = {"T_scorer_on": best_k[0], "gamma": best_k[1], "alpha_eff": best_k[2]}
@@ -272,10 +323,10 @@ def main() -> int:
             verdict["recommended_ad"] = ba
             verdict["verdict"] = "PASS"
         else:
-            verdict["verdict"] = "PARTIAL_OR_FAIL"
-        # Also report best alpha_eff=0.10 config (pure gamma/T_scorer)
+            verdict["verdict"] = "FAIL"
+        # Also report best alpha_eff=0.10 config (pure gamma/T_scorer) using unbiased per-seed worst-stratum coverage
         a10_cands = [
-            (min(t_rows[k]["worst_stratum_final_cov"], a_rows[k]["worst_stratum_final_cov"]), k, t_rows[k], a_rows[k])
+            (min(t_rows[k]["mean_per_seed_worst_stratum_cov"], a_rows[k]["mean_per_seed_worst_stratum_cov"]), k, t_rows[k], a_rows[k])
             for k in t_rows if k[2] == 0.10
         ]
         a10_cands.sort(reverse=True)
@@ -283,6 +334,8 @@ def main() -> int:
             "config": {"T_scorer_on": a10_cands[0][1][0], "gamma": a10_cands[0][1][1], "alpha_eff": 0.10},
             "t2d_ws": a10_cands[0][2]["worst_stratum_final_cov"],
             "ad_ws": a10_cands[0][3]["worst_stratum_final_cov"],
+            "t2d_mean_per_seed_ws": a10_cands[0][2]["mean_per_seed_worst_stratum_cov"],
+            "ad_mean_per_seed_ws": a10_cands[0][3]["mean_per_seed_worst_stratum_cov"],
             "t2d_marg": a10_cands[0][2]["marginal_mean_cov"],
             "ad_marg": a10_cands[0][3]["marginal_mean_cov"],
             "t2d_sl": a10_cands[0][2]["mean_shortlist_size"],
@@ -290,8 +343,8 @@ def main() -> int:
         }
         print(f"\n[G3 SURGICAL VERDICT] {verdict['verdict']} | passing={len(passing)} | best_a10={verdict['best_alpha010_config']}")
         if passing:
-            print(f"  recommended: {verdict['recommended_config']} | T2D ws={verdict['recommended_t2d']['worst_stratum_final_cov']:.4f} (marg {verdict['recommended_t2d']['marginal_mean_cov']:.4f}, SL {verdict['recommended_t2d']['mean_shortlist_size']:.1f}) | "
-                  f"AD ws={verdict['recommended_ad']['worst_stratum_final_cov']:.4f} (marg {verdict['recommended_ad']['marginal_mean_cov']:.4f}, SL {verdict['recommended_ad']['mean_shortlist_size']:.1f})")
+            print(f"  recommended: {verdict['recommended_config']} | T2D ws_ps={verdict['recommended_t2d']['mean_per_seed_worst_stratum_cov']:.4f} (legacy {verdict['recommended_t2d']['worst_stratum_final_cov']:.4f}, marg {verdict['recommended_t2d']['marginal_mean_cov']:.4f}, SL {verdict['recommended_t2d']['mean_shortlist_size']:.1f}) | "
+                  f"AD ws_ps={verdict['recommended_ad']['mean_per_seed_worst_stratum_cov']:.4f} (legacy {verdict['recommended_ad']['worst_stratum_final_cov']:.4f}, marg {verdict['recommended_ad']['marginal_mean_cov']:.4f}, SL {verdict['recommended_ad']['mean_shortlist_size']:.1f})")
     Path(args.out_verdict).write_text(json.dumps(verdict, indent=2))
     return 0
 

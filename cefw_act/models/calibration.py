@@ -16,6 +16,7 @@ from sklearn.metrics import roc_auc_score
 
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.edit_world_model import (
+    CEFWProbabilisticEnsemble,
     CEFWProbabilisticMember,
     compute_vicreg_reg,
     outcome_val_to_idx,
@@ -33,6 +34,11 @@ def _softmax_np(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
     z = z - np.max(z, axis=-1, keepdims=True)
     ez = np.exp(np.clip(z, -40.0, 40.0))
     return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
+
+
+def _ens_probs_from_member_logits(logits_m: np.ndarray, temp: float = 1.0) -> np.ndarray:
+    """logits_m: [M, N, 3] -> mean softmax probability [N, 3] at temperature `temp`."""
+    return _softmax_np(logits_m, temp=temp).mean(axis=0)
 
 
 def compute_ece(probs: np.ndarray, y_bin: np.ndarray, n_bins: int = 10) -> float:
@@ -301,18 +307,22 @@ def fit_loto_outcome_temp_matched(
     seed: int,
     max_pos_edges: int = 3200,
     neg_null_ratio: float = 0.30,
-    loto_epochs: int = 35,
+    loto_epochs: Optional[int] = None,
     tissue_matched_neg: bool = True,
     forbidden_genes: Optional[np.ndarray] = None,
+    num_members: int = 5,
 ) -> Tuple[float, dict]:
     """4-fold Leave-One-Observed-Tissue-Out temperature calibration strictly inside G_0.
 
-    Uses tissue-matched negative sampling (matching replay_dataset.py) so sparse tissues
-    such as van_de_Bunt_islet are not flooded with synthetic negatives.
+    Trains an M-member CEFWProbabilisticEnsemble (matching the deployed 5-member,
+    90-epoch world model) with tissue-matched negative sampling (matching
+    replay_dataset.py) and averages member softmax probabilities before fitting
+    T_out (Guo et al. 2017).
     """
     allowed_genes = validate_allowed_genes(
         allowed_genes, forbidden_genes, context="fit_loto_outcome_temp_matched"
     )
+    epochs = int(wm_cfg.get("epochs", 90)) if loto_epochs is None else int(loto_epochs)
     rng = np.random.default_rng(seed + 777)
     allowed_set = set(int(g) for g in allowed_genes)
     obs = oracle.obs_edges_0
@@ -338,11 +348,14 @@ def fit_loto_outcome_temp_matched(
     ancs = obs.ancestry[cand_idx]
     o_pos = np.where(obs.sign[cand_idx] >= 0, 1, -1).astype(np.int64)
 
-    xv_pos = np.stack(
-        [ego_wm.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
+    if hasattr(ego_wm, "get_masked_summaries"):
+        xv_pos = ego_wm.get_masked_summaries(dsts, srcs, rels, ancs)
+    else:
+        xv_pos = np.stack(
+            [ego_wm.get_masked_summary(int(d), int(s), int(r), int(a))
+             for s, d, r, a in zip(srcs, dsts, rels, ancs)],
+            axis=0,
+        )
     xu_pos = ego_wm.get_ego_summaries(srcs.tolist())
 
     obs_key_set = set(zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist()))
@@ -386,8 +399,10 @@ def fit_loto_outcome_temp_matched(
     wd = float(wm_cfg.get("weight_decay", 0.001))
     var_c = float(wm_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(wm_cfg.get("vicreg_cov_coeff", 0.08))
+    embed_dim = int(wm_cfg.get("embed_dim", 64))
+    hidden_dim = int(wm_cfg.get("hidden_dim", 128))
 
-    oof_logits, oof_y = [], []
+    oof_member_logits, oof_y = [], []
     per_tissue = {}
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -395,11 +410,6 @@ def fit_loto_outcome_temp_matched(
         va_m = all_src == t_hold
         if tr_m.sum() < 32 or va_m.sum() < 8:
             continue
-        torch.manual_seed(seed + 3001 + fi)
-        m = CEFWProbabilisticMember(
-            ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
-        ).to(device)
-        opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
         xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
         xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
         rt_tr = torch.from_numpy(all_rel[tr_m]).to(device)
@@ -407,51 +417,70 @@ def fit_loto_outcome_temp_matched(
         yy_tr = torch.from_numpy(all_y[tr_m]).to(device)
         counts = torch.bincount(yy_tr, minlength=3).float().clamp(min=1.0)
         ce_w = (counts.sum() / (3.0 * counts)).to(device)
-        steps = max(1, len(xv_tr) // bs)
-        for _ in range(loto_epochs):
-            m.train()
-            for _ in range(steps):
-                opt.zero_grad()
-                idx = torch.randint(0, len(xv_tr), (min(bs, len(xv_tr)),), device=device)
-                zv = m.encode(xv_tr[idx])
-                zu = m.encode(xu_tr[idx])
-                logits = m.predict_outcome_logits(zv, zu, rt_tr[idx], at_tr[idx])
-                loss_ce = F.cross_entropy(logits, yy_tr[idx], weight=ce_w)
-                loss_vic, _, _ = compute_vicreg_reg(torch.cat([zv, zu], dim=0), var_coeff=var_c, cov_coeff=cov_c)
-                (loss_ce + 0.5 * loss_vic).backward()
-                torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
-                opt.step()
-        m.eval()
+
+        ens = CEFWProbabilisticEnsemble(
+            ego_dim=ego_wm.ego_dim,
+            num_members=num_members,
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            num_rel_types=4,
+        ).to(device)
+        for mi, m in enumerate(ens.members):
+            member_seed = seed + 3001 + fi * 101 + mi * 1009
+            torch.manual_seed(member_seed)
+            m_rng = np.random.default_rng(member_seed)
+            boot_n = min(len(xv_tr), max(16, int(0.85 * len(xv_tr))))
+            boot_idx = torch.from_numpy(m_rng.choice(len(xv_tr), size=boot_n, replace=False)).to(device)
+            opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=2e-4)
+            steps = max(1, len(boot_idx) // bs)
+            for _ in range(epochs):
+                m.train()
+                for _ in range(steps):
+                    opt.zero_grad()
+                    idx = boot_idx[torch.randint(0, len(boot_idx), (min(bs, len(boot_idx)),), device=device)]
+                    zv = m.encode(xv_tr[idx])
+                    zu = m.encode(xu_tr[idx])
+                    logits = m.predict_outcome_logits(zv, zu, rt_tr[idx], at_tr[idx])
+                    loss_ce = F.cross_entropy(logits, yy_tr[idx], weight=ce_w)
+                    loss_vic, _, _ = compute_vicreg_reg(torch.cat([zv, zu], dim=0), var_coeff=var_c, cov_coeff=cov_c)
+                    (loss_ce + 0.5 * loss_vic).backward()
+                    torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
+                    opt.step()
+                scheduler.step()
+        ens.eval()
         with torch.no_grad():
-            l_va = m.predict_outcome_logits(
-                m.encode(torch.from_numpy(all_xv[va_m]).to(device)),
-                m.encode(torch.from_numpy(all_xu[va_m]).to(device)),
+            l_va_m = ens.predict_outcome_logits_members(
+                torch.from_numpy(all_xv[va_m]).to(device),
+                torch.from_numpy(all_xu[va_m]).to(device),
                 torch.from_numpy(all_rel[va_m]).to(device),
                 torch.from_numpy(all_anc[va_m]).to(device),
             ).cpu().numpy()
         y_va = all_y[va_m]
-        oof_logits.append(l_va)
+        oof_member_logits.append(l_va_m)
         oof_y.append(y_va)
-        per_tissue[tid_to_name[t_hold]] = compute_3class_cal_metrics(_softmax_np(l_va, 1.0), y_va)
+        per_tissue[tid_to_name[t_hold]] = compute_3class_cal_metrics(_ens_probs_from_member_logits(l_va_m, 1.0), y_va)
 
-    if not oof_logits:
-        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
+    if not oof_member_logits:
+        return 1.0, {"T_out_loto": 1.0, "num_members": num_members, "loto_epochs": epochs, "status": "insufficient_folds"}
 
-    L = np.concatenate(oof_logits, axis=0)
+    L_m = np.concatenate(oof_member_logits, axis=1)
     Y = np.concatenate(oof_y, axis=0)
 
     def nll(log_t: float) -> float:
-        p = np.clip(_softmax_np(L, float(np.exp(log_t))), 1e-7, 1.0)
+        p = np.clip(_ens_probs_from_member_logits(L_m, float(np.exp(log_t))), 1e-7, 1.0)
         return float(-np.mean(np.log(p[np.arange(len(Y)), Y])))
 
     res = minimize_scalar(nll, bounds=(np.log(0.5), np.log(15.0)), method="bounded")
     t_opt = float(np.exp(res.x))
     return t_opt, {
         "T_out_loto": round(t_opt, 4),
+        "num_members": num_members,
+        "loto_epochs": epochs,
         "tissue_matched_neg": tissue_matched_neg,
         "pos_t_dist": {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)},
         "neg_t_dist": {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)},
-        "before": compute_3class_cal_metrics(_softmax_np(L, 1.0), Y),
-        "after": compute_3class_cal_metrics(_softmax_np(L, t_opt), Y),
+        "before": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, 1.0), Y),
+        "after": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, t_opt), Y),
         "per_obs_tissue": per_tissue,
     }
