@@ -32,6 +32,7 @@ from cefw_act.data.primekg_strip import (
     strip_disease_and_2hop_drugs,
 )
 from cefw_act.data.proxy_replay_v3 import _zscore_cols, load_gtex_v10_matrix
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -228,36 +229,25 @@ class RealADPrimeKGReplayOracle:
         ot = pl.read_parquet(self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")
         eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
         gn = pl.read_parquet(self.gnomad_path)
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        common_ids = sorted(set(ot["targetId"].to_list()) & set(eq["gene_id"].to_list()))
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
-
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
+        universe = select_temporal_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            pan=None,
+            min_gnomad_genes=2500,
         )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        joined = universe.joined
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         g_perm = self.rng.permutation(self.num_genes)
         self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
