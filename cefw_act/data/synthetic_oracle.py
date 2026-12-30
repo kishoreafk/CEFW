@@ -371,7 +371,7 @@ class SyntheticConflictOracle:
                 p_hide = float(np.clip(base_p + low_deg_boost * (1.0 - deg_norm[d]), 0.05, 0.90))
                 is_hidden[i] = self.rng.random() < p_hide
 
-        # Also keep ~40% of train/cal force-hidden witnesses revealed in G_0 so the offline
+        # Also keep ~30% of train/cal force-hidden witnesses revealed in G_0 so the offline
         # world model sees authentic high-beta SAS examples inside G_0 during replay training!
         # (Wait: zero leakage — they are observed in G_0 for train/cal genes only!)
         train_cal_set = set(int(g) for g in np.concatenate([self.train_genes, self.cal_genes]))
