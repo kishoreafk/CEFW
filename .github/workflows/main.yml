@@ -1,0 +1,30 @@
+- name: Kaggle Script Action
+  # You may pin to the exact commit or the version.
+  # uses: KevKibe/kaggle-script-action@af79a10174a6c3758bb1db4c5cf564b50bd46d0e
+  uses: KevKibe/kaggle-script-action@v1.0.5
+  with:
+    # kaggle username
+    username: 
+    # kaggle token
+    key: 
+    # The title of the kernel
+    title: 
+    # Custom script content to run in the notebook
+    custom_script: # default is print('Success')
+
+    # Whether or not kernel should run on a GPU.
+    enable_gpu: # optional, default is true
+    # Whether or not kernel should run on a TPU.
+    enable_tpu: # optional, default is false
+    # Whether or not kernel should be able to access the internet.
+    enable_internet: # optional, default is true
+    # A list of data sources that kernel should use. Each dataset is specified as {username}/{dataset-slug}.
+    dataset_sources: # optional, default is 
+    # A list of competition data sources that kernel should use.
+    competition_sources: # optional, default is 
+    # A list of kernel data sources that kernel should use. Each dataset is specified as {username}/{kernel-slug}.
+    kernel_sources: # optional, default is 
+    # Duration (in seconds) before checking the status of kernel execution completion
+    sleep_time: # optional, default is 15
+    # Subdirectory inside /kaggle/working/$REPO_NAME where dependencies are installed and the custom script is run
+    working_subdir: # optional, default is 
