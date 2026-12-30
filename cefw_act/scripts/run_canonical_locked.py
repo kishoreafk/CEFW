@@ -77,6 +77,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_ensemble,
     train_cefw_world_model,
 )
+from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
     _sigmoid_np,
@@ -246,6 +247,8 @@ def fit_loto_outcome_temp_matched(
         m = CEFWProbabilisticMember(
             ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
         ).to(device)
+        loto_obs_r, loto_obs_a = compute_observed_support(all_rel[tr_m], all_anc[tr_m], num_rel_types=4, num_ancestries=2)
+        m.set_observed_support(loto_obs_r, loto_obs_a)
         opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
         xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
         xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
@@ -268,6 +271,7 @@ def fit_loto_outcome_temp_matched(
                 (loss_ce + 0.5 * loss_vic).backward()
                 torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
                 opt.step()
+                m.zero_unobserved_residuals()
         m.eval()
         with torch.no_grad():
             l_va = m.predict_outcome_logits(
@@ -653,12 +657,14 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
-        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
+        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with multi-relation + TISSUE-MATCHED neg_null!
         tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_raw_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+            max_pos_edges=4000, neg_null_ratio=0.30, target_rel_types=CAUSAL_REL_TYPES,
+            tissue_matched_neg=True,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
@@ -672,18 +678,28 @@ def main() -> int:
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
         det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        det_wm, det_val = train_cefw_world_model(det_wm, tr_wm, va_wm, cfg["world_model"], device)
+        det_wm, det_val = train_cefw_world_model(
+            det_wm, tr_wm, va_wm, cfg["world_model"], device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_wm, cfg["jepa_baseline"], device)
+        jepa, jepa_val = train_ema_jepa_baseline(
+            jepa, tr_wm, va_wm, cfg["jepa_baseline"], device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         go_model = VariationalEIGProxy(ego_dim=ego_raw_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
         go_model = train_go_cbed_proxy(
             go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
             oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
         )
         go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 

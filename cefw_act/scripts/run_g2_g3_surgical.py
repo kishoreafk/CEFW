@@ -63,6 +63,7 @@ from cefw_act.models.edit_world_model import (
     outcome_val_to_idx,
     train_cefw_ensemble,
 )
+from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_v4_gates import (
     jaccard_topk,
@@ -295,6 +296,8 @@ def fit_loto_outcome_temp(
         m = CEFWProbabilisticMember(
             ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
         ).to(device)
+        loto_obs_r, loto_obs_a = compute_observed_support(all_rel[tr_m], all_anc[tr_m], num_rel_types=4, num_ancestries=2)
+        m.set_observed_support(loto_obs_r, loto_obs_a)
         opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
 
         xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
@@ -318,6 +321,7 @@ def fit_loto_outcome_temp(
                 (loss_ce + 0.5 * loss_vic).backward()
                 torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
                 opt.step()
+                m.zero_unobserved_residuals()
 
         m.eval()
         with torch.no_grad():
@@ -837,10 +841,12 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            target_rel_types=CAUSAL_REL_TYPES,
         )
         # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
         t_out_loto, loto_audit = fit_loto_outcome_temp(
@@ -848,7 +854,10 @@ def main() -> int:
         )
         # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_data
         u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_data, t_out_loto, device)

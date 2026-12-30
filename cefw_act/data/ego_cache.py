@@ -30,6 +30,7 @@ class EgoSubgraphCache:
         max_neighbors_hop1: int = 32,
         max_neighbors_hop2: int = 16,
         causal_rel_types: Optional[Sequence[int]] = None,
+        allow_anc_delta: Optional[bool] = None,
     ):
         self.num_nodes = num_nodes
         self.node_features = node_features.astype(np.float32)
@@ -39,6 +40,10 @@ class EgoSubgraphCache:
         self.max_h1 = max_neighbors_hop1
         self.max_h2 = max_neighbors_hop2
         self.causal_rel_types = set(int(r) for r in causal_rel_types) if causal_rel_types is not None else None
+        # Strictly determined from initial G_0 edges so anc=1 delta slots stay zero when anc=1 is absent from G_0
+        self.has_observed_anc1 = (
+            bool(np.any(edges.ancestry == 1)) if allow_anc_delta is None else bool(allow_anc_delta)
+        )
 
         # Incoming adjacency: dst -> list of (src, rel_type, ancestry, sign, beta)
         self.in_adj: List[List[Tuple[int, int, int, float, float]]] = [[] for _ in range(num_nodes)]
@@ -145,14 +150,25 @@ class EgoSubgraphCache:
 
         causal_count = 0
         for s, r, a, sg, bt in nbrs:
-            slot = (r * 2 + a) * 5
-            out[offset_stats + slot] += 1.0
-            if sg >= 0:
-                out[offset_stats + slot + 1] += bt
-            else:
-                out[offset_stats + slot + 2] += bt
             signed_b = sg * bt
-            out[offset_stats + slot + 3] += signed_b
+            # Block 1 [0 .. num_rel_types-1]: ancestry-pooled per-relation stats
+            pooled_slot = r * 5
+            out[offset_stats + pooled_slot] += 1.0
+            if sg >= 0:
+                out[offset_stats + pooled_slot + 1] += bt
+            else:
+                out[offset_stats + pooled_slot + 2] += bt
+            out[offset_stats + pooled_slot + 3] += signed_b
+
+            # Block 2 [num_rel_types .. 2*num_rel_types-1]: optional anc=1 delta stats (masked to 0 if anc=1 absent from G_0)
+            if self.has_observed_anc1 and a == 1:
+                delta_slot = (self.num_rel_types + r) * 5
+                out[offset_stats + delta_slot] += 1.0
+                if sg >= 0:
+                    out[offset_stats + delta_slot + 1] += bt
+                else:
+                    out[offset_stats + delta_slot + 2] += bt
+                out[offset_stats + delta_slot + 3] += signed_b
 
             # When causal_rel_types is enabled, keep global causal balance & neighbor
             # mean strictly un-diluted by unsigned PrimeKG PPI / context edges!
@@ -163,8 +179,11 @@ class EgoSubgraphCache:
                 pos_total += bt
             else:
                 neg_total += bt
-            if a == 1:
-                sas_net += signed_b
+            if self.has_observed_anc1:
+                if a == 1:
+                    sas_net += signed_b
+                else:
+                    eur_net += signed_b
             else:
                 eur_net += signed_b
             nbr_acc += signed_b * self.node_features[s]
