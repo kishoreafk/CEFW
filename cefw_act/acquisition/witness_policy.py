@@ -152,46 +152,72 @@ def score_cefw_act_queries(
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
-        o_probs = F.softmax(wm.predict_outcome_logits(zv, zu, rt, at), dim=-1).cpu().numpy()
+        r_e = wm.rel_emb(rt)
+        a_e = wm.anc_emb(at)
+        b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
+        o_probs = F.softmax(
+            wm.predict_outcome_logits(zv, zu, rt, at, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e),
+            dim=-1,
+        ).cpu().numpy()
         pred_probs[start:end] = o_probs
 
         d_mat = np.zeros((end - start, 3), dtype=np.float32)
-        for k_idx in range(3):
+        for k_idx in (0, 2):
             ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-            _, dh = wm.rollout(zv, zu, rt, at, ok)
+            _, dh = wm.rollout(zv, zu, rt, at, ok, s_feats=s_feats, r_e=r_e, a_e=a_e)
             d_mat[:, k_idx] = dh.cpu().numpy()
         pred_deltas[start:end] = d_mat
 
         dp = dst_pos[start:end]
-        for j in range(end - start):
-            pos = dp[j]
-            if pos < 0:
-                continue
-            q_v = float(q_per_node[pos])
-            eta_v = float(cand_logits[pos])
-            eta_after = eta_v + d_mat[j]
+        v_mask = dp >= 0
+        if np.any(v_mask):
+            v_pos = dp[v_mask]
+            q_v = q_per_node[v_pos].astype(np.float64)
+            eta_v = cand_logits[v_pos].astype(np.float64)
+            d_v = d_mat[v_mask].astype(np.float64)
+            p_v = o_probs[v_mask].astype(np.float64)
+            eta_after = eta_v[:, None] + d_v
 
             # 1) Expected Conformal Ambiguity Reduction inside C_t
-            amb_reduction = 0.0
-            if q_v > 0.5:
-                lo_logit = _logit(1.0 - q_v)
-                hi_logit = _logit(q_v)
-                p_amb_0 = float(_prob_in_interval(np.array([eta_v]), sigma, lo_logit, hi_logit)[0])
-                p_amb_after = _prob_in_interval(eta_after, sigma, lo_logit, hi_logit)
-                amb_reduction = max(float(np.sum(o_probs[j] * (p_amb_0 - p_amb_after))), 0.0)
+            amb_reduction = np.zeros(len(v_pos), dtype=np.float64)
+            q_gt_half = q_v > 0.5
+            if np.any(q_gt_half):
+                q_sel = q_v[q_gt_half]
+                p_lo = np.clip(1.0 - q_sel, 1e-5, 1.0 - 1e-5)
+                p_hi = np.clip(q_sel, 1e-5, 1.0 - 1e-5)
+                lo_logit = np.log(p_lo / (1.0 - p_lo))
+                hi_logit = np.log(p_hi / (1.0 - p_hi))
+                s_inv = 1.0 / max(float(sigma), 1e-4)
+                eta_q = eta_v[q_gt_half]
+                p_amb_0 = np.clip(
+                    _normal_cdf((hi_logit - eta_q) * s_inv) - _normal_cdf((lo_logit - eta_q) * s_inv),
+                    0.0, 1.0,
+                )
+                eta_after_q = eta_after[q_gt_half]
+                p_amb_after = np.clip(
+                    _normal_cdf((hi_logit[:, None] - eta_after_q) * s_inv)
+                    - _normal_cdf((lo_logit[:, None] - eta_after_q) * s_inv),
+                    0.0, 1.0,
+                )
+                amb_reduction[q_gt_half] = np.maximum(
+                    np.sum(p_v[q_gt_half] * (p_amb_0[:, None] - p_amb_after), axis=1),
+                    0.0,
+                )
 
             # 2) Expected Top-50 Shortlist-Boundary Crossing Probability (strictly from predicted shifts!)
-            p_in_0 = float(1.0 - _normal_cdf(np.array([(top50_bdry_logit - eta_v) / sigma]))[0])
+            p_in_0 = 1.0 - _normal_cdf((top50_bdry_logit - eta_v) / sigma)
             p_in_after = 1.0 - _normal_cdf((top50_bdry_logit - eta_after) / sigma)
-            exp_rank_flip = float(np.sum(o_probs[j] * np.abs(p_in_after - p_in_0)))
+            exp_rank_flip = np.sum(p_v * np.abs(p_in_after - p_in_0[:, None]), axis=1)
 
             # 3) Expected non-null absolute shift magnitude (catches hidden high-beta drivers!)
-            exp_abs_shift = float(np.sum(o_probs[j] * np.abs(d_mat[j])))
+            exp_abs_shift = np.sum(p_v * np.abs(d_v), axis=1)
 
-            pool_w = 1.0 if top_k_mask[pos] else 0.20
-            scores[start + j] = pool_w * (
-                1.2 * amb_reduction + 3.0 * exp_rank_flip + 0.20 * exp_abs_shift
-            )
+            pool_w = np.where(top_k_mask[v_pos], 1.0, 0.20)
+            batch_scores = np.zeros(end - start, dtype=np.float32)
+            batch_scores[v_mask] = (
+                pool_w * (1.2 * amb_reduction + 3.0 * exp_rank_flip + 0.20 * exp_abs_shift)
+            ).astype(np.float32)
+            scores[start:end] = batch_scores
 
     return scores, {"pred_probs": pred_probs, "pred_deltas": pred_deltas, "valid": valid}
 
@@ -352,22 +378,31 @@ def select_batch_greedy_diverse(
             ii = int(idx)
             chosen.append(ii)
             available[ii] = False
-    else:
+    elif n_exploit > 0:
         eff_scores = s.copy()
+        dst_arr = np.asarray(dst_nodes)
+        dst_order = np.argsort(dst_arr)
+        sorted_dst = dst_arr[dst_order]
+
         for _ in range(n_exploit):
             # Tie-break deterministically by index
-            pick = int(np.argmax(np.where(available, eff_scores, -np.inf)))
+            pick = int(np.argmax(eff_scores))
             chosen.append(pick)
             available[pick] = False
-            g = int(dst_nodes[pick])
+            eff_scores[pick] = -np.inf
+            g = int(dst_arr[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
             # Decay remaining edges touching gene g by diversity_rho
-            if diversity_rho > 0.0:
-                same_g = (dst_nodes == g) & available
-                eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
-            else:
-                eff_scores[(dst_nodes == g) & available] = -1e12
+            lo = int(np.searchsorted(sorted_dst, g, side="left"))
+            hi = int(np.searchsorted(sorted_dst, g, side="right"))
+            g_idx = dst_order[lo:hi]
+            same_g = g_idx[available[g_idx]]
+            if same_g.size > 0:
+                if diversity_rho > 0.0:
+                    eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
+                else:
+                    eff_scores[same_g] = -1e12
 
     if n_explore > 0:
         rem = np.where(available)[0]
@@ -464,12 +499,15 @@ def score_ecsc_queries(
         else:
             zv = z_all_single[vi]
             zu = z_all_single[ui]
-            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+            r_e = wm.rel_emb(rt)
+            a_e = wm.anc_emb(at)
+            b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
+            o_logits = wm.predict_outcome_logits(zv, zu, rt, at, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e)
             p_b = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
             mu_b = torch.zeros((end - start, 3), device=device, dtype=torch.float32)
-            for k_idx in range(3):
+            for k_idx in (0, 2):
                 ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-                _, dh = wm.rollout(zv, zu, rt, at, ok)
+                _, dh = wm.rollout(zv, zu, rt, at, ok, s_feats=s_feats, r_e=r_e, a_e=a_e)
                 mu_b[:, k_idx] = dh
             sig_b = torch.full((end - start, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
             sig_b[:, 1] = 0.0

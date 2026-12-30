@@ -7,6 +7,7 @@ invalidating only nodes within 2 hops of newly revealed edges.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import deque
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -44,13 +45,18 @@ class EgoSubgraphCache:
         self.in_adj: List[List[Tuple[int, int, int, float, float]]] = [[] for _ in range(num_nodes)]
         # Outgoing adjacency (used ONLY for 2-hop cache invalidation traversal)
         self.out_adj: List[List[int]] = [[] for _ in range(num_nodes)]
-        self.edges = edges.subset(np.arange(len(edges)))
         for s, d, r, a, sg, bt in zip(
             edges.src, edges.dst, edges.rel_type, edges.ancestry, edges.sign, edges.beta
         ):
             si, di = int(s), int(d)
             self.in_adj[di].append((si, int(r), int(a), float(sg), float(bt)))
             self.out_adj[si].append(di)
+
+        # Pre-sorted incoming adjacency (-abs(beta) order, stable on ties) for O(1) slicing in _cap_h1 and 2-hop extraction
+        self._in_adj_sorted: List[List[Tuple[int, int, int, float, float]]] = [
+            sorted(adj, key=lambda x: -abs(x[4])) if len(adj) > 1 else list(adj)
+            for adj in self.in_adj
+        ]
 
         # Compact ego summary cache: node_id -> np.ndarray [ego_feat_dim]
         self._summary_cache: Dict[int, np.ndarray] = {}
@@ -63,17 +69,24 @@ class EgoSubgraphCache:
         """Incrementally insert revealed edges and invalidate only affected <=2-hop nodes."""
         if len(new_edges) == 0:
             return []
-        self.edges = self.edges.concat(new_edges)
         seeds = set()
+        touched_dst = set()
         for s, d, r, a, sg, bt in zip(
             new_edges.src, new_edges.dst, new_edges.rel_type,
             new_edges.ancestry, new_edges.sign, new_edges.beta,
         ):
             si, di = int(s), int(d)
-            self.in_adj[di].append((si, int(r), int(a), float(sg), float(bt)))
+            edge_t = (si, int(r), int(a), float(sg), float(bt))
+            self.in_adj[di].append(edge_t)
+            self._in_adj_sorted[di].append(edge_t)
             self.out_adj[si].append(di)
             seeds.add(di)
             seeds.add(si)
+            touched_dst.add(di)
+
+        for di in touched_dst:
+            if len(self._in_adj_sorted[di]) > 1:
+                self._in_adj_sorted[di].sort(key=lambda x: -abs(x[4]))
 
         # BFS forward up to 2 hops from endpoints to invalidate stale summaries
         affected = set(seeds)
@@ -91,21 +104,36 @@ class EgoSubgraphCache:
             self._summary_cache.pop(n, None)
         return sorted(affected)
 
+    @staticmethod
+    def _insert_sorted_edge(
+        nbrs: List[Tuple[int, int, int, float, float]],
+        extra_edge: Tuple[int, int, int, float, float],
+    ) -> List[Tuple[int, int, int, float, float]]:
+        pos = bisect_right(nbrs, -abs(extra_edge[4]), key=lambda x: -abs(x[4]))
+        out = list(nbrs)
+        out.insert(pos, extra_edge)
+        return out
+
     def _cap_h1(
         self,
         nbrs: List[Tuple[int, int, int, float, float]],
+        is_sorted: bool = False,
     ) -> List[Tuple[int, int, int, float, float]]:
         if len(nbrs) <= self.max_h1:
             return nbrs
         if self.causal_rel_types is not None:
             causal = [e for e in nbrs if e[1] in self.causal_rel_types]
-            struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
-            causal.sort(key=lambda x: -abs(x[4]))
+            if not is_sorted:
+                causal.sort(key=lambda x: -abs(x[4]))
             if len(causal) >= self.max_h1:
                 return causal[:self.max_h1]
             rem = self.max_h1 - len(causal)
-            struct.sort(key=lambda x: -abs(x[4]))
+            struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
+            if not is_sorted:
+                struct.sort(key=lambda x: -abs(x[4]))
             return causal + struct[:rem]
+        if is_sorted:
+            return nbrs[:self.max_h1]
         return sorted(nbrs, key=lambda x: -abs(x[4]))[:self.max_h1]
 
     def _compute_node_summary(
@@ -119,13 +147,13 @@ class EgoSubgraphCache:
         Supports exact hypothetical single-edge addition (`extra_edge`) or
         removal (`skip_edge`) without mutating the underlying graph cache.
         """
-        nbrs = self.in_adj[node_id]
+        nbrs = self._in_adj_sorted[node_id]
         if skip_edge is not None:
             sk_s, sk_r, sk_a = skip_edge
             nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
         if extra_edge is not None:
-            nbrs = list(nbrs) + [extra_edge]
-        nbrs = self._cap_h1(nbrs)
+            nbrs = self._insert_sorted_edge(nbrs, extra_edge)
+        nbrs = self._cap_h1(nbrs, is_sorted=True)
 
         out = np.zeros(self.ego_dim, dtype=np.float32)
         out[:self.feat_dim] = self.node_features[node_id]
@@ -262,14 +290,14 @@ class EgoSubgraphCache:
             center_local_idx.append(c_local)
 
             # 1-hop incoming neighbors of center c
-            h1 = self.in_adj[c]
+            h1 = self._in_adj_sorted[c]
             sk = skip_edges[idx] if skip_edges is not None else None
             ex = extra_edges[idx] if extra_edges is not None else None
             if sk is not None:
                 h1 = [e for e in h1 if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])]
             if ex is not None:
-                h1 = list(h1) + [ex]
-            h1 = self._cap_h1(h1)
+                h1 = self._insert_sorted_edge(h1, ex)
+            h1 = self._cap_h1(h1, is_sorted=True)
 
             h1_nodes_seen = set()
             for s, r, a, sg, bt in h1:
@@ -279,9 +307,9 @@ class EgoSubgraphCache:
                 edge_sign.append(sg); edge_beta.append(bt)
                 if s not in h1_nodes_seen:
                     h1_nodes_seen.add(s)
-                    h2 = self.in_adj[s]
+                    h2 = self._in_adj_sorted[s]
                     if len(h2) > self.max_h2:
-                        h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
+                        h2 = h2[:self.max_h2]
                     for s2, r2, a2, sg2, bt2 in h2:
                         s2l = get_local(s2)
                         edge_src.append(s2l); edge_dst.append(sl)

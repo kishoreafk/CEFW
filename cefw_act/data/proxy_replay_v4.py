@@ -202,6 +202,7 @@ class RealT2Dv4Oracle:
             gtex_mat, gtex_tissues, t_to_col = load_gtex_v10_matrix(self.gtex_path, self.gene_ids)
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
+        self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
         # Train-only GTEx PCA-16 across 68 tissues + gene PCA-8
         X_t_train = gtex_mat[self.train_genes, :].T
@@ -581,6 +582,7 @@ class RealADv4Oracle:
             gtex_mat, gtex_tissues, t_to_col = load_gtex_v10_matrix(self.gtex_path, self.gene_ids)
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
+        self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
         X_t_train = gtex_mat[self.train_genes, :].T
         X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
