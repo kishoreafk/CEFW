@@ -57,6 +57,7 @@ from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
+    partition_train_genes,
     predict_logits,
     predict_mc_dropout_probs,
     train_base_scorer,
@@ -83,6 +84,7 @@ from cefw_act.scripts.run_g2_g3_surgical import (
     _softmax_np,
     audit_u0_per_study,
     compute_3class_cal_metrics,
+    compute_ece,
     fit_scorer_temperature,
 )
 from cefw_act.scripts.run_v4_gates import (
@@ -358,6 +360,7 @@ def run_locked_episode(
     new_m = oracle.is_new_2612[oracle.cand_genes]
     clin_m = oracle.has_clinical_2612[oracle.cand_genes]
 
+    t_scale = max(float(t_scorer), 1e-6)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     snap = cp.calibrate_and_evaluate(
@@ -394,6 +397,12 @@ def run_locked_episode(
         ndcg50 = ndcg_at_k(cl, s_2612, k=stab_k)
         top_idx = np.argsort(-cl)[:stab_k]
         p_c = _sigmoid_np(cl)
+        p_c_cal = _sigmoid_np(cl / t_scale)
+        y_f = y_2612.astype(np.float64)
+        p_raw_clip = np.clip(p_c, 1e-7, 1.0 - 1e-7)
+        p_cal_clip = np.clip(p_c_cal, 1e-7, 1.0 - 1e-7)
+        cand_nll_raw = float(-np.mean(y_f * np.log(p_raw_clip) + (1.0 - y_f) * np.log(1.0 - p_raw_clip)))
+        cand_nll_cal = float(-np.mean(y_f * np.log(p_cal_clip) + (1.0 - y_f) * np.log(1.0 - p_cal_clip)))
         target = 1.0 - alpha
         ws_cov = min(snap_cur.group_coverages.values()) if snap_cur.group_coverages else snap_cur.empirical_coverage
         logs.append({
@@ -411,8 +420,12 @@ def run_locked_episode(
             "ndcg_at_50_2612": round(ndcg50, 4),
             "new_2612_hits_at_50": int(new_m[top_idx].sum()),
             "clinical_hits_at_50": int(clin_m[top_idx].sum()),
-            "auprc_2612": round(float(average_precision_score(y_2612, p_c)), 4),
-            "auroc_2612": round(float(roc_auc_score(y_2612, p_c)), 4),
+            "auprc_2612": round(float(average_precision_score(y_2612, p_c_cal)), 4),
+            "auroc_2612": round(float(roc_auc_score(y_2612, p_c_cal)), 4),
+            "cand_nll_raw": round(cand_nll_raw, 4),
+            "cand_nll_cal": round(cand_nll_cal, 4),
+            "cand_ece_raw": compute_ece(p_c, y_f),
+            "cand_ece_cal": compute_ece(p_c_cal, y_f),
             "empirical_coverage": snap_cur.empirical_coverage,
             "under_coverage": round(max(0.0, target - snap_cur.empirical_coverage), 4),
             "worst_stratum_coverage": round(ws_cov, 4),
@@ -440,10 +453,13 @@ def run_locked_episode(
             local_sel = rng.choice(len(queries), size=min(batch_size, len(queries)), replace=False)
             pi_sel = np.full(len(local_sel), 1.0 / len(queries), dtype=np.float64)
         elif policy_name == "entropy":
-            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
+            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits / t_scale)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
-            mc_p = predict_mc_dropout_probs(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8)
+            mc_p = predict_mc_dropout_probs(
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges,
+                oracle.cand_genes, device, mc_samples=8, temperature=t_scale,
+            )
             sc = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "jepa":
@@ -637,15 +653,17 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_es, tr_cal, tr_eval = partition_train_genes(
+            oracle.train_genes,
+            oracle.label_2609,
+            seed=seed,
+            split_fractions=cfg["base_scorer"].get("split_fractions"),
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_es, oracle.label_2609, cfg["base_scorer"], device,
         )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_cal, tr_eval, device)
 
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -711,7 +729,10 @@ def main() -> int:
         rt = pol_res["cefw_ecsc_raw_taucal"]
         print(
             f"  [{disease.upper()} {si+1}/{len(seeds)} s={seed:4d} {time.perf_counter()-ts:.1f}s] "
-            f"valAUC={sm['val_auroc']:.3f} T_out={t_out_loto:.2f} loto_nnAUC={loto_audit['before'].get('nonnull_auc')} "
+            f"esAUC={sm['val_auroc']:.3f} esBCE={sm['val_bce']:.4f} "
+            f"evalNLL={t_scorer_info['nll_before']:.4f}->{t_scorer_info['nll_after']:.4f} "
+            f"evalECE={t_scorer_info['ece_before']:.3f}->{t_scorer_info['ece_after']:.3f} "
+            f"T_sc={t_scorer:.2f} T_out={t_out_loto:.2f} loto_nnAUC={loto_audit['before'].get('nonnull_auc')} "
             f"u0_ECE={u0_audit['u0_all_raw']['ece_nn']:.3f}->{u0_audit['u0_all_Tout']['ece_nn']:.3f} | "
             f"CAN={cc['aussc_jaccard50']:.3f} raw={rt['aussc_jaccard50']:.3f} ent={ee['aussc_jaccard50']:.3f} "
             f"rnd={rr['aussc_jaccard50']:.3f} jepa={pol_res['jepa']['aussc_jaccard50']:.3f} go={pol_res['go_cbed']['aussc_jaccard50']:.3f} | "
@@ -720,6 +741,13 @@ def main() -> int:
             flush=True,
         )
         per_seed[str(seed)] = {
+            "split_summary": {
+                "n_train_total": int(len(oracle.train_genes)),
+                "n_tr_fit": int(len(tr_fit)),
+                "n_tr_es": int(len(tr_es)),
+                "n_tr_cal": int(len(tr_cal)),
+                "n_tr_eval": int(len(tr_eval)),
+            },
             "scorer_metrics": sm,
             "t_scorer_info": t_scorer_info,
             "j50_0": round(float(j50_0), 4),

@@ -53,6 +53,7 @@ from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
+    partition_train_genes,
     predict_logits,
     train_base_scorer,
 )
@@ -148,30 +149,68 @@ def compute_3class_cal_metrics(probs3: np.ndarray, y_idx: np.ndarray) -> dict:
     }
 
 
-def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.device) -> Tuple[float, dict]:
-    """Fit single scalar T_scorer minimizing BCE NLL on train_val (strictly inside train_genes)."""
-    va_logits, _ = predict_logits(
-        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_val, device
+def fit_scorer_temperature(
+    scorer,
+    oracle,
+    tr_cal: np.ndarray,
+    tr_eval: np.ndarray,
+    device: torch.device,
+) -> Tuple[float, dict]:
+    """Fit single scalar T_scorer minimizing BCE NLL on tr_cal and audit strictly on disjoint tr_eval."""
+    cal_set = set(int(g) for g in tr_cal)
+    eval_set = set(int(g) for g in tr_eval)
+    if len(cal_set) == 0 or len(eval_set) == 0:
+        raise ValueError("tr_cal and tr_eval must both be non-empty")
+    if cal_set & eval_set:
+        raise ValueError("tr_cal and tr_eval must be pairwise disjoint")
+
+    cal_logits, _ = predict_logits(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_cal, device
     )
-    y_va = oracle.label_2609[tr_val].astype(np.float64)
+    y_cal = oracle.label_2609[tr_cal].astype(np.float64)
 
-    def nll(log_t: float) -> float:
+    def cal_nll(log_t: float) -> float:
         t = float(np.exp(log_t))
-        p = np.clip(_sigmoid_np(va_logits / t), 1e-7, 1.0 - 1e-7)
-        return float(-np.mean(y_va * np.log(p) + (1.0 - y_va) * np.log(1.0 - p)))
+        p = np.clip(_sigmoid_np(cal_logits / t), 1e-7, 1.0 - 1e-7)
+        return float(-np.mean(y_cal * np.log(p) + (1.0 - y_cal) * np.log(1.0 - p)))
 
-    res = minimize_scalar(nll, bounds=(np.log(0.3), np.log(5.0)), method="bounded")
+    res = minimize_scalar(cal_nll, bounds=(np.log(0.3), np.log(5.0)), method="bounded")
     t_opt = float(np.exp(res.x))
-    p_bef = _sigmoid_np(va_logits)
-    p_aft = _sigmoid_np(va_logits / t_opt)
+
+    eval_logits, _ = predict_logits(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_eval, device
+    )
+    y_eval = oracle.label_2609[tr_eval].astype(np.float64)
+
+    def _bce(logits_arr: np.ndarray, y_arr: np.ndarray, t: float) -> float:
+        p = np.clip(_sigmoid_np(logits_arr / t), 1e-7, 1.0 - 1e-7)
+        return float(-np.mean(y_arr * np.log(p) + (1.0 - y_arr) * np.log(1.0 - p)))
+
+    p_cal_bef = _sigmoid_np(cal_logits)
+    p_cal_aft = _sigmoid_np(cal_logits / t_opt)
+    p_eval_bef = _sigmoid_np(eval_logits)
+    p_eval_aft = _sigmoid_np(eval_logits / t_opt)
+    auroc_eval = (
+        round(float(roc_auc_score(y_eval, p_eval_bef)), 4)
+        if len(np.unique(y_eval)) == 2
+        else None
+    )
     return t_opt, {
         "T_scorer": round(t_opt, 4),
-        "n_train_val": int(len(tr_val)),
-        "nll_before": round(nll(0.0), 4),
-        "nll_after": round(float(res.fun), 4),
-        "ece_before": compute_ece(p_bef, y_va),
-        "ece_after": compute_ece(p_aft, y_va),
-        "auroc_check": round(float(roc_auc_score(y_va, p_bef)), 4),
+        "n_cal_fit": int(len(tr_cal)),
+        "n_cal_eval": int(len(tr_eval)),
+        "n_train_val": int(len(tr_eval)),
+        "nll_before": round(_bce(eval_logits, y_eval, 1.0), 4),
+        "nll_after": round(_bce(eval_logits, y_eval, t_opt), 4),
+        "ece_before": compute_ece(p_eval_bef, y_eval),
+        "ece_after": compute_ece(p_eval_aft, y_eval),
+        "brier_before": round(float(np.mean((p_eval_bef - y_eval) ** 2)), 4),
+        "brier_after": round(float(np.mean((p_eval_aft - y_eval) ** 2)), 4),
+        "auroc_check": auroc_eval,
+        "cal_fit_nll_before": round(cal_nll(0.0), 4),
+        "cal_fit_nll_after": round(float(res.fun), 4),
+        "cal_fit_ece_before": compute_ece(p_cal_bef, y_cal),
+        "cal_fit_ece_after": compute_ece(p_cal_aft, y_cal),
     }
 
 
@@ -539,6 +578,7 @@ def run_surgical_episode(
     new_m = oracle.is_new_2612[oracle.cand_genes]
     clin_m = oracle.has_clinical_2612[oracle.cand_genes]
 
+    t_scale = max(float(t_scorer), 1e-6)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     init_ranks = _compute_ranks_1idx(cand_logits)
@@ -588,6 +628,12 @@ def run_surgical_episode(
         ndcg50 = ndcg_at_k(cl, s_2612, k=stab_k)
         top_idx = np.argsort(-cl)[:stab_k]
         p_c = _sigmoid_np(cl)
+        p_c_cal = _sigmoid_np(cl / t_scale)
+        y_f = y_2612.astype(np.float64)
+        p_raw_clip = np.clip(p_c, 1e-7, 1.0 - 1e-7)
+        p_cal_clip = np.clip(p_c_cal, 1e-7, 1.0 - 1e-7)
+        cand_nll_raw = float(-np.mean(y_f * np.log(p_raw_clip) + (1.0 - y_f) * np.log(1.0 - p_raw_clip)))
+        cand_nll_cal = float(-np.mean(y_f * np.log(p_cal_clip) + (1.0 - y_f) * np.log(1.0 - p_cal_clip)))
         target = 1.0 - alpha
         ws_cov = min(snap_cur.group_coverages.values()) if snap_cur.group_coverages else snap_cur.empirical_coverage
         logs.append({
@@ -605,8 +651,12 @@ def run_surgical_episode(
             "ndcg_at_50_2612": round(ndcg50, 4),
             "new_2612_hits_at_50": int(new_m[top_idx].sum()),
             "clinical_hits_at_50": int(clin_m[top_idx].sum()),
-            "auprc_2612": round(float(average_precision_score(y_2612, p_c)), 4),
-            "auroc_2612": round(float(roc_auc_score(y_2612, p_c)), 4),
+            "auprc_2612": round(float(average_precision_score(y_2612, p_c_cal)), 4),
+            "auroc_2612": round(float(roc_auc_score(y_2612, p_c_cal)), 4),
+            "cand_nll_raw": round(cand_nll_raw, 4),
+            "cand_nll_cal": round(cand_nll_cal, 4),
+            "cand_ece_raw": compute_ece(p_c, y_f),
+            "cand_ece_cal": compute_ece(p_c_cal, y_f),
             "empirical_coverage": snap_cur.empirical_coverage,
             "under_coverage": round(max(0.0, target - snap_cur.empirical_coverage), 4),
             "worst_stratum_coverage": round(ws_cov, 4),
@@ -631,7 +681,7 @@ def run_surgical_episode(
 
         aux = {}
         if pol_cfg["kind"] == "entropy":
-            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
+            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits / t_scale)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
             tau_k_0 = float(np.sort(cand_logits)[-min(stab_k, len(cand_logits))])
             tau_audit.append({
@@ -820,16 +870,18 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_es, tr_cal, tr_eval = partition_train_genes(
+            oracle.train_genes,
+            oracle.label_2609,
+            seed=seed,
+            split_fractions=cfg["base_scorer"].get("split_fractions"),
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_es, oracle.label_2609, cfg["base_scorer"], device,
         )
-        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on train_val NLL
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        # Fix 1 (G3): post-hoc temperature scaling T_scorer fitted on tr_cal, audited strictly on tr_eval
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_cal, tr_eval, device)
 
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -900,6 +952,13 @@ def main() -> int:
             flush=True,
         )
         per_seed[str(seed)] = {
+            "split_summary": {
+                "n_train_total": int(len(oracle.train_genes)),
+                "n_tr_fit": int(len(tr_fit)),
+                "n_tr_es": int(len(tr_es)),
+                "n_tr_cal": int(len(tr_cal)),
+                "n_tr_eval": int(len(tr_eval)),
+            },
             "scorer_metrics": sm,
             "t_scorer_info": t_scorer_info,
             "j50_0": round(float(j50_0), 4),

@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
+from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, partition_train_genes, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
@@ -115,15 +115,17 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_es, tr_cal, tr_eval = partition_train_genes(
+            oracle.train_genes,
+            oracle.label_2609,
+            seed=seed,
+            split_fractions=cfg["base_scorer"].get("split_fractions"),
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_es, oracle.label_2609, cfg["base_scorer"], device,
         )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_cal, tr_eval, device)
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
