@@ -29,6 +29,16 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+from cefw_act.data.inductive_pipeline import (
+    aggregate_train_only_node_features,
+    cap_primekg_context_edges,
+    fit_inductive_gtex_features,
+    select_inductive_gene_universe,
+    split_gene_universe,
+    train_only_median_threshold,
+    train_only_quantile_labels,
+    zscore_train_only,
+)
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -205,10 +215,10 @@ def load_primekg_stripped_context(
                 else:
                     lst.append(gy)
 
-    # Select top non-T2D context nodes (balanced across disease / pathway / drug, deg >= 4)
+    # Select top non-T2D context nodes (balanced across disease / pathway / drug, unique deg >= 4)
     ranked_ctx = sorted(
-        [(k, v) for k, v in ctx_adj.items() if len(v) >= 4],
-        key=lambda kv: -len(kv[1]),
+        [(k, sorted(set(v))) for k, v in ctx_adj.items() if len(set(v)) >= 4],
+        key=lambda kv: (-len(kv[1]), str(kv[0])),
     )[:max_context_nodes]
 
     # Cap PPI deterministically if huge (prefer keeping all up to max_ppi_edges)
@@ -218,14 +228,7 @@ def load_primekg_stripped_context(
         step = len(ppi_list) / float(max_ppi_edges)
         ppi_list = [ppi_list[int(i * step)] for i in range(max_ppi_edges)]
 
-    ctx_edges_out = []
-    for c_idx, (c_pkg, g_list) in enumerate(ranked_ctx):
-        for g in sorted(set(g_list)):
-            ctx_edges_out.append((c_idx, g, ctx_type[c_pkg]))
-            if len(ctx_edges_out) >= max_ctx_edges:
-                break
-        if len(ctx_edges_out) >= max_ctx_edges:
-            break
+    ctx_edges_out = cap_primekg_context_edges(ranked_ctx, ctx_type, max_ctx_edges)
 
     print(
         f"  [PrimeKG] Stripped {n_stripped} direct T2D edges across {len(t2d_node_idx)} T2D nodes ({t2d_names}); "
@@ -284,37 +287,19 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        # Intersect OT ∩ eQTL r8 ∩ Pan-UKBB (prefer genes with gnomAD v4.1)
-        common_ids = sorted(
-            set(ot["targetId"].to_list())
-            & set(eq["gene_id"].to_list())
-            & set(pan["gene_id"].to_list())
+        joined = select_inductive_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            max_genes=self.max_genes,
+            pan=pan,
+            min_gnomad_genes=2500,
         )
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
-
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
 
         self.gene_ids = joined["targetId"].to_list()
         self.gene_symbols = joined["symbol"].to_list()
@@ -322,10 +307,9 @@ class RealT2DPrimeKGReplayOracle:
         gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
 
         # Random symmetric train / cal / cand split FIRST (so GTEx PCA-16 fits strictly on train_genes!)
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(
+            self.num_genes, self.num_candidates, self.num_cal_genes, self.rng
+        )
         cand_set = set(int(g) for g in self.cand_genes)
 
         # Load (or reuse cached) T2D-stripped PrimeKG context
@@ -341,28 +325,19 @@ class RealT2DPrimeKGReplayOracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Fit PCA-16 across all 68 GTEx tissues using ONLY train_genes (ZERO cal/cand leakage!)
-        # X_tissues: [68, len(train_genes)]
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_mu = X_t_train.mean(axis=0, keepdims=True)
-        X_t_c = X_t_train - X_t_mu
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        pca_t = PCA(n_components=n_comp, random_state=self.seed)
-        tissue_pca_all = pca_t.fit_transform(X_t_c).astype(np.float32)  # [68, 16]
-        # Standardize PCA-16 tissue coords for balanced bilinear scale
-        tissue_pca_all = _zscore_cols(tissue_pca_all)
-
-        # Also compute 8-dim gene expression PCA fit on train_genes ONLY (for SignedHGTScorer biological signal!)
-        pca_g = PCA(n_components=8, random_state=self.seed)
-        pca_g.fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_cols(pca_g.transform(gtex_mat).astype(np.float32))  # [G, 8]
-
-        # Build expression-weighted GTEx tissue PCA-16 coordinate for each gene (zero eQTL/GWAS leak!)
-        # Lets bilinear compatibility (z_v^T M z_u) know which genes are highly expressed in which tissues!
-        expr_probs = np.maximum(gtex_mat, 0.0)
-        expr_denom = expr_probs.sum(axis=1, keepdims=True)
-        expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_cols((expr_w @ tissue_pca_all).astype(np.float32))  # [G, 16]
+        # Fit GTEx PCA-16 & gene PCA-8 strictly on observed tissues & train_genes (ZERO leakage!)
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+            gtex_mat=gtex_mat,
+            gtex_tissues=gtex_tissues,
+            t_to_col=t_to_col,
+            train_genes=self.train_genes,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            eqtl_to_gtex=EQTL_TO_GTEX_V10,
+            seed=self.seed,
+            tissue_pca_dim=16,
+            gene_pca_dim=8,
+        )
 
         # Node layout: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel | PrimeKG non-T2D ctx nodes]
         self.num_tissues = len(self.all_tissues)
@@ -380,10 +355,11 @@ class RealT2DPrimeKGReplayOracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        # Observable ancestry tag (median split on clipped csa_missing_frac for MVCP group audit)
+        # Observable ancestry tag (train-only median split on clipped csa_missing_frac for MVCP group audit)
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        self.node_ancestry[:self.num_genes] = (csa_miss <= csa_med).astype(np.int64)
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         for t in self.heldout_tissues:
             if "islet" in t or "pancreas" in t:
@@ -398,10 +374,8 @@ class RealT2DPrimeKGReplayOracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
 
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, _thr_2612 = train_only_quantile_labels(score_2612, self.train_genes, 0.65)
+        self.label_2609, _thr_2609 = train_only_quantile_labels(score_2609, self.train_genes, 0.65)
 
         # Assemble strictly ZERO-LEAKAGE node features:
         # [gnomAD (9) | Pan-UKBB EUR + clipped csa_missing_frac (8) | PrimeKG T2D-stripped degs (6) |
@@ -409,8 +383,8 @@ class RealT2DPrimeKGReplayOracle:
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
         feat_base = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)])
-        feat_base_z = _zscore_cols(feat_base)                      # 17
-        pkg_deg_z = _zscore_cols(pkg["pkg_deg_feats"])             # 6
+        feat_base_z = zscore_train_only(feat_base, self.train_genes)            # 17
+        pkg_deg_z = zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)   # 6
 
         core_dim = 17 + 6 + 8 + 16  # 47
         self.feature_dim = core_dim + 5  # 52
@@ -446,7 +420,7 @@ class RealT2DPrimeKGReplayOracle:
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
             pl.len().alias("n_cs"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -529,23 +503,21 @@ class RealT2DPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        # Populate non-T2D context nodes & EUR panel features as mean of connected observed genes (zero leak!)
-        for cid, glist in ctx_genes.items():
-            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
-        m_eur = (self.obs_edges_0.src == self.eur_panel_id) & (self.obs_edges_0.dst < self.num_genes)
-        if m_eur.sum() > 0:
-            self.node_features[self.eur_panel_id, :31] = self.node_features[self.obs_edges_0.dst[m_eur], :31].mean(axis=0)
-        # Observed tissues keep their EXACT GTEx v10 PCA-16 coords in [31:47], plus fill [:31] from connected obs genes
-        for t_name in self.obs_tissues:
-            nid = tissue_to_nid[t_name]
-            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
-            if m_t.sum() > 0:
-                self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
-        # Held-out tissues also have clean mean gene baseline in [:23] (zero held-out info!) + EXACT GTEx v10 PCA-16 in [31:47]!
-        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
-        for t_name in self.heldout_tissues:
-            nid = tissue_to_nid[t_name]
-            self.node_features[nid, :23] = train_mean_23
+        # Populate non-T2D context nodes, EUR panel, and tissues from connected train_genes ONLY
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.train_genes,
+            num_genes=self.num_genes,
+            core_dim=core_dim,
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=23,
+            ctx_genes=ctx_genes,
+            eur_panel_id=self.eur_panel_id,
+            eur_core_end=31,
+        )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
