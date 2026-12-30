@@ -21,6 +21,7 @@ from scipy.special import erf
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.synthetic_oracle import QueryPoolMetadata
+from cefw_act.models.amp_utils import amp_autocast
 from cefw_act.models.baselines_wm import EMAGraphJEPA, VariationalEIGProxy
 from cefw_act.models.edit_world_model import CEFWWorldModel
 
@@ -109,6 +110,7 @@ def score_cefw_act_queries(
     delta_res_std: float,
     device: torch.device,
     batch_size: int = 1024,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Batched 3-outcome world-model rollout computing Expected Conformal Ambiguity Reduction."""
     wm.eval()
@@ -128,7 +130,9 @@ def score_cefw_act_queries(
     for start in range(0, len(unique_nodes), batch_size):
         end = min(start + batch_size, len(unique_nodes))
         xt = torch.from_numpy(ego_x[start:end]).to(device)
-        z_all[start:end] = wm.encode(xt).cpu().numpy()
+        with amp_autocast(device, use_amp=use_amp):
+            z_enc = wm.encode(xt)
+        z_all[start:end] = z_enc.float().cpu().numpy()
     z_all_t = torch.from_numpy(z_all).to(device)
 
     u_idx_all = np.array([node_to_u[int(n)] for n in queries.src], dtype=np.int64)
@@ -152,14 +156,17 @@ def score_cefw_act_queries(
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
-        o_probs = F.softmax(wm.predict_outcome_logits(zv, zu, rt, at), dim=-1).cpu().numpy()
+        with amp_autocast(device, use_amp=use_amp):
+            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+        o_probs = F.softmax(o_logits.float(), dim=-1).cpu().numpy()
         pred_probs[start:end] = o_probs
 
         d_mat = np.zeros((end - start, 3), dtype=np.float32)
         for k_idx in range(3):
             ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-            _, dh = wm.rollout(zv, zu, rt, at, ok)
-            d_mat[:, k_idx] = dh.cpu().numpy()
+            with amp_autocast(device, use_amp=use_amp):
+                _, dh = wm.rollout(zv, zu, rt, at, ok)
+            d_mat[:, k_idx] = dh.float().cpu().numpy()
         pred_deltas[start:end] = d_mat
 
         dp = dst_pos[start:end]
@@ -241,6 +248,7 @@ def score_jepa_queries(
     queries: QueryPoolMetadata,
     device: torch.device,
     batch_size: int = 1024,
+    use_amp: bool = True,
 ) -> np.ndarray:
     """EMA Graph-JEPA acquisition score: predicted latent shift norm (uses probe_delta magnitude)."""
     jepa.eval()
@@ -254,7 +262,8 @@ def score_jepa_queries(
     z_enc = []
     for start in range(0, len(unique_nodes), batch_size):
         end = min(start + batch_size, len(unique_nodes))
-        z_enc.append(jepa.encode(z_all[start:end]))
+        with amp_autocast(device, use_amp=use_amp):
+            z_enc.append(jepa.encode(z_all[start:end]).float())
     z_enc_t = torch.cat(z_enc, dim=0)
     u_idx = np.array([node_to_u[int(n)] for n in queries.src], dtype=np.int64)
     v_idx = np.array([node_to_u[int(n)] for n in queries.dst], dtype=np.int64)
@@ -266,10 +275,11 @@ def score_jepa_queries(
         zu = z_enc_t[torch.from_numpy(u_idx[start:end]).to(device)]
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
-        zp = jepa.predict_latent(zv, zu, rt, at)
-        dz = zp - zv
-        dh = jepa.probe_delta(dz).squeeze(-1).abs()
-        scores[start:end] = (dz.norm(dim=-1) + dh).cpu().numpy()
+        with amp_autocast(device, use_amp=use_amp):
+            zp = jepa.predict_latent(zv, zu, rt, at)
+            dz = zp - zv
+            dh = jepa.probe_delta(dz).squeeze(-1).abs()
+        scores[start:end] = (dz.float().norm(dim=-1) + dh.float()).cpu().numpy()
     return scores
 
 
@@ -280,6 +290,7 @@ def score_go_cbed_queries(
     queries: QueryPoolMetadata,
     device: torch.device,
     batch_size: int = 1024,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """GO-CBED variational EIG scores (returns eig_scores, pred_probs)."""
     model.eval()
@@ -300,7 +311,7 @@ def score_go_cbed_queries(
         xu = torch.from_numpy(ego_x[u_idx[start:end]]).to(device)
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
-        eig, po = model.compute_eig_scores(xv, xu, rt, at)
+        eig, po = model.compute_eig_scores(xv, xu, rt, at, use_amp=use_amp)
         scores[start:end] = eig
         probs[start:end] = po
     return scores, probs
@@ -400,6 +411,7 @@ def score_ecsc_queries(
     outcome_temp: float = 1.0,
     uniform_nonnull: bool = False,
     use_rem_var_only: bool = False,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -441,7 +453,8 @@ def score_ecsc_queries(
         zs = []
         for s in range(0, len(unique_nodes), batch_size):
             e = min(s + batch_size, len(unique_nodes))
-            zs.append(wm.encode(ego_x_t[s:e]))
+            with amp_autocast(device, use_amp=use_amp):
+                zs.append(wm.encode(ego_x_t[s:e]).float())
         z_all_single = torch.cat(zs, dim=0)
 
     t_out = max(float(outcome_temp), 1e-4)
@@ -459,24 +472,27 @@ def score_ecsc_queries(
 
         if is_ensemble:
             p_b, mu_b, sig_b, _, _ = wm.predict_batch(
-                ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out
+                ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out, use_amp=use_amp
             )
         else:
             zv = z_all_single[vi]
             zu = z_all_single[ui]
-            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
-            p_b = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
+            with amp_autocast(device, use_amp=use_amp):
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+            o_logits_f = o_logits.float()
+            p_b = F.softmax(o_logits_f / t_out if t_out != 1.0 else o_logits_f, dim=-1)
             mu_b = torch.zeros((end - start, 3), device=device, dtype=torch.float32)
             for k_idx in range(3):
                 ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-                _, dh = wm.rollout(zv, zu, rt, at, ok)
-                mu_b[:, k_idx] = dh
+                with amp_autocast(device, use_amp=use_amp):
+                    _, dh = wm.rollout(zv, zu, rt, at, ok)
+                mu_b[:, k_idx] = dh.float()
             sig_b = torch.full((end - start, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
             sig_b[:, 1] = 0.0
 
-        pred_probs_t[start:end] = p_b
-        pred_mu_t[start:end] = mu_b
-        pred_sigma_t[start:end] = sig_b
+        pred_probs_t[start:end] = p_b.float()
+        pred_mu_t[start:end] = mu_b.float()
+        pred_sigma_t[start:end] = sig_b.float()
 
     if uniform_nonnull:
         p_nn = (pred_probs_t[:, 0] + pred_probs_t[:, 2]).clamp(min=1e-6)

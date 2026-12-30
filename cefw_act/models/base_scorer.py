@@ -17,6 +17,13 @@ import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.models.amp_utils import (
+    PaddedSequential,
+    align_dim_8,
+    amp_autocast,
+    create_grad_scaler,
+    fp32_autocast,
+)
 
 
 class SignedHGTLayer(nn.Module):
@@ -103,11 +110,12 @@ class SignedHGTLayer(nn.Module):
         msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
         msg = self.dropout(msg)
 
-        agg = torch.zeros_like(h)
-        agg.index_add_(0, edge_dst, msg)
-        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
-        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
-        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+        with fp32_autocast(h.device):
+            agg = torch.zeros(N, self.hidden_dim, device=h.device, dtype=torch.float32)
+            agg.index_add_(0, edge_dst, msg.float())
+            deg = torch.zeros(N, 1, device=h.device, dtype=torch.float32)
+            deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=torch.float32))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
         h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
@@ -128,8 +136,9 @@ class SignedHGTScorer(nn.Module):
         dropout: float = 0.15,
     ):
         super().__init__()
-        self.in_proj = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
+        self.in_proj = PaddedSequential(
+            in_dim,
+            nn.Linear(align_dim_8(in_dim), hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
         )
@@ -170,12 +179,13 @@ class SignedHGTScorer(nn.Module):
         # Direct signed balance per (rel, ancestry) aggregated into dst
         N = x.shape[0]
         ek_dim = self.num_rel_types * self.num_ancestries
-        direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
-        if edge_src.numel() > 0:
-            ek = edge_rel * self.num_ancestries + edge_anc
-            contrib = torch.zeros(edge_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-            contrib.scatter_(1, ek.unsqueeze(-1), (edge_sign * edge_beta).unsqueeze(-1))
-            direct_bal.index_add_(0, edge_dst, contrib)
+        with fp32_autocast(x.device):
+            direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=torch.float32)
+            if edge_src.numel() > 0:
+                ek = edge_rel * self.num_ancestries + edge_anc
+                contrib = torch.zeros(edge_src.shape[0], ek_dim, device=x.device, dtype=torch.float32)
+                contrib.scatter_(1, ek.unsqueeze(-1), (edge_sign.float() * edge_beta.float()).unsqueeze(-1))
+                direct_bal.index_add_(0, edge_dst, contrib)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
@@ -225,8 +235,9 @@ class ChannelDecoupledSignedHGT(nn.Module):
         self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
         self.causal_stat_dim = 8  # [pos, neg, disagree, net, log1p(deg), max_pos, max_neg, sas_net]
 
-        self.in_proj = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim),
+        self.in_proj = PaddedSequential(
+            in_dim,
+            nn.Linear(align_dim_8(in_dim), hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
         )
@@ -286,41 +297,44 @@ class ChannelDecoupledSignedHGT(nn.Module):
         dtype: torch.dtype,
         device: torch.device,
     ) -> torch.Tensor:
-        stats = torch.zeros(num_nodes, self.causal_stat_dim, dtype=dtype, device=device)
-        if c_dst.numel() == 0:
+        with fp32_autocast(device):
+            stats = torch.zeros(num_nodes, self.causal_stat_dim, dtype=torch.float32, device=device)
+            if c_dst.numel() == 0:
+                return stats
+            c_sign_f = c_sign.float()
+            c_beta_f = c_beta.float()
+            pos_m = torch.where(c_sign_f >= 0, c_beta_f, torch.zeros_like(c_beta_f))
+            neg_m = torch.where(c_sign_f < 0, c_beta_f, torch.zeros_like(c_beta_f))
+            signed_b = c_sign_f * c_beta_f
+            sas_b = torch.where(c_anc == 1, signed_b, torch.zeros_like(signed_b))
+
+            pos_sum = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            neg_sum = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            deg_c = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            sas_sum = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            pos_sum.index_add_(0, c_dst, pos_m)
+            neg_sum.index_add_(0, c_dst, neg_m)
+            deg_c.index_add_(0, c_dst, torch.ones_like(c_beta_f))
+            sas_sum.index_add_(0, c_dst, sas_b)
+
+            # Smooth max via scatter_reduce (PyTorch >= 1.12)
+            max_pos = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            max_neg = torch.zeros(num_nodes, dtype=torch.float32, device=device)
+            max_pos.scatter_reduce_(0, c_dst, pos_m, reduce="amax", include_self=True)
+            max_neg.scatter_reduce_(0, c_dst, neg_m, reduce="amax", include_self=True)
+
+            disagree = (2.0 * torch.minimum(pos_sum, neg_sum)) / (pos_sum + neg_sum + 1e-6)
+            # Normalize mass sums by sqrt(causal_deg) only (never total PrimeKG degree!)
+            denom = torch.sqrt(deg_c.clamp(min=1.0))
+            stats[:, 0] = pos_sum / denom
+            stats[:, 1] = neg_sum / denom
+            stats[:, 2] = disagree
+            stats[:, 3] = (pos_sum - neg_sum) / denom
+            stats[:, 4] = torch.log1p(deg_c)
+            stats[:, 5] = max_pos
+            stats[:, 6] = max_neg
+            stats[:, 7] = sas_sum / denom
             return stats
-        pos_m = torch.where(c_sign >= 0, c_beta, torch.zeros_like(c_beta))
-        neg_m = torch.where(c_sign < 0, c_beta, torch.zeros_like(c_beta))
-        signed_b = c_sign * c_beta
-        sas_b = torch.where(c_anc == 1, signed_b, torch.zeros_like(signed_b))
-
-        pos_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        neg_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        deg_c = torch.zeros(num_nodes, dtype=dtype, device=device)
-        sas_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        pos_sum.index_add_(0, c_dst, pos_m)
-        neg_sum.index_add_(0, c_dst, neg_m)
-        deg_c.index_add_(0, c_dst, torch.ones_like(c_beta))
-        sas_sum.index_add_(0, c_dst, sas_b)
-
-        # Smooth max via scatter_reduce (PyTorch >= 1.12)
-        max_pos = torch.zeros(num_nodes, dtype=dtype, device=device)
-        max_neg = torch.zeros(num_nodes, dtype=dtype, device=device)
-        max_pos.scatter_reduce_(0, c_dst, pos_m, reduce="amax", include_self=True)
-        max_neg.scatter_reduce_(0, c_dst, neg_m, reduce="amax", include_self=True)
-
-        disagree = (2.0 * torch.minimum(pos_sum, neg_sum)) / (pos_sum + neg_sum + 1e-6)
-        # Normalize mass sums by sqrt(causal_deg) only (never total PrimeKG degree!)
-        denom = torch.sqrt(deg_c.clamp(min=1.0))
-        stats[:, 0] = pos_sum / denom
-        stats[:, 1] = neg_sum / denom
-        stats[:, 2] = disagree
-        stats[:, 3] = (pos_sum - neg_sum) / denom
-        stats[:, 4] = torch.log1p(deg_c)
-        stats[:, 5] = max_pos
-        stats[:, 6] = max_neg
-        stats[:, 7] = sas_sum / denom
-        return stats
 
     def forward_subgraph(
         self,
@@ -371,12 +385,13 @@ class ChannelDecoupledSignedHGT(nn.Module):
 
         # Direct causal signed balance per (rel, ancestry) — zero PrimeKG contamination
         ek_dim = self.num_rel_types * self.num_ancestries
-        direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
-        if c_src.numel() > 0:
-            ek = c_rel * self.num_ancestries + c_anc
-            contrib = torch.zeros(c_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-            contrib.scatter_(1, ek.unsqueeze(-1), (c_sign * c_beta).unsqueeze(-1))
-            direct_bal.index_add_(0, c_dst, contrib)
+        with fp32_autocast(x.device):
+            direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=torch.float32)
+            if c_src.numel() > 0:
+                ek = c_rel * self.num_ancestries + c_anc
+                contrib = torch.zeros(c_src.shape[0], ek_dim, device=x.device, dtype=torch.float32)
+                contrib.scatter_(1, ek.unsqueeze(-1), (c_sign.float() * c_beta.float()).unsqueeze(-1))
+                direct_bal.index_add_(0, c_dst, contrib)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
@@ -442,6 +457,8 @@ def train_base_scorer(
         weight_decay=float(cfg.get("weight_decay", 0.0005)),
     )
     epochs = int(cfg.get("epochs", 40))
+    use_amp = bool(cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
 
     best_loss = float("inf")
     best_state = None
@@ -449,24 +466,34 @@ def train_base_scorer(
     for ep in range(epochs):
         model.train()
         opt.zero_grad()
-        logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-        )
-        loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        opt.step()
+        with amp_autocast(device, use_amp=use_amp):
+            logits, _ = model.forward_subgraph(
+                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            )
+            loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            scaler.step(opt)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            opt.step()
 
         if (ep + 1) % 5 == 0 or ep == epochs - 1:
             model.eval()
             with torch.no_grad():
-                val_logits, _ = model.forward_subgraph(
-                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                )
-                v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
-                v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
+                with amp_autocast(device, use_amp=use_amp):
+                    val_logits, _ = model.forward_subgraph(
+                        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                    )
+                val_logits_f = val_logits.float()
+                v_loss = float(F.binary_cross_entropy_with_logits(val_logits_f[va_idx], y_all[va_idx]).item())
+                v_probs = torch.sigmoid(val_logits_f[va_idx]).cpu().numpy()
                 v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
             history.append({"epoch": ep + 1, "train_bce": float(loss.item()), "val_bce": v_loss, "val_acc": v_acc})
             if v_loss < best_loss:
@@ -479,11 +506,12 @@ def train_base_scorer(
 
     from sklearn.metrics import average_precision_score, roc_auc_score
     with torch.no_grad():
-        logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-        )
-        probs = torch.sigmoid(logits).cpu().numpy()
+        with amp_autocast(device, use_amp=use_amp):
+            logits, _ = model.forward_subgraph(
+                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            )
+        probs = torch.sigmoid(logits.float()).cpu().numpy()
     metrics = {
         "val_bce": round(best_loss, 4),
         "val_auprc": round(float(average_precision_score(labels[val_genes], probs[val_genes])), 4),
@@ -502,16 +530,18 @@ def predict_logits(
     edges: EdgeArray,
     node_indices: np.ndarray,
     device: torch.device,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run frozen base scorer on a graph snapshot and return (logits, hidden_emb) for node_indices."""
     model.eval()
     g = build_full_graph_tensors(node_features, node_type, edges, device)
-    logits, h = model.forward_subgraph(
-        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-    )
+    with amp_autocast(device, use_amp=use_amp):
+        logits, h = model.forward_subgraph(
+            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
     idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
-    return logits[idx_t].cpu().numpy(), h[idx_t].cpu().numpy()
+    return logits[idx_t].float().cpu().numpy(), h[idx_t].float().cpu().numpy()
 
 
 @torch.no_grad()
@@ -523,6 +553,7 @@ def predict_mc_dropout_probs(
     node_indices: np.ndarray,
     device: torch.device,
     mc_samples: int = 8,
+    use_amp: bool = True,
 ) -> np.ndarray:
     """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
     model.train()  # activates dropout only; requires_grad remains False
@@ -530,11 +561,12 @@ def predict_mc_dropout_probs(
     idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
     outs = []
     for _ in range(mc_samples):
-        logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-        )
-        outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
+        with amp_autocast(device, use_amp=use_amp):
+            logits, _ = model.forward_subgraph(
+                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            )
+        outs.append(torch.sigmoid(logits[idx_t].float()).cpu().numpy())
     model.eval()
     return np.stack(outs, axis=0)
 
@@ -548,6 +580,7 @@ def exact_counterfactual_logit_shifts(
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
     batch_size: int = 128,
+    use_amp: bool = True,
 ) -> np.ndarray:
     """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
     model.eval()
@@ -563,7 +596,8 @@ def exact_counterfactual_logit_shifts(
         pert_batch = ego_cache.extract_local_2hop_tensors(
             chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
         )
-        base_logits, _ = model.forward_subgraph(**base_batch)
-        pert_logits, _ = model.forward_subgraph(**pert_batch)
-        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
+        with amp_autocast(device, use_amp=use_amp):
+            base_logits, _ = model.forward_subgraph(**base_batch)
+            pert_logits, _ = model.forward_subgraph(**pert_batch)
+        deltas[start:end] = (pert_logits.float() - base_logits.float()).cpu().numpy()
     return deltas

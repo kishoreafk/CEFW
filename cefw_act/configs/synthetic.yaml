@@ -1,6 +1,7 @@
 # CEFW-Act Stage 1 & Stage 2: Synthetic Signed-Conflict Graph Oracle Config
 seed: 42
 seeds: [42, 123, 2026]
+use_amp: true
 
 oracle:
   num_genes: 2000
@@ -32,6 +33,7 @@ base_scorer:
   weight_decay: 0.0005
   epochs: 40
   batch_size: 256
+  use_amp: true
 
 world_model:
   embed_dim: 96
@@ -47,6 +49,7 @@ world_model:
   vicreg_cov_coeff: 0.08
   mask_samples_per_node: 6
   neg_null_ratio: 0.35
+  use_amp: true
 
 jepa_baseline:
   embed_dim: 96
@@ -55,6 +58,7 @@ jepa_baseline:
   ema_momentum: 0.996
   epochs: 35
   batch_size: 256
+  use_amp: true
 
 go_cbed_baseline:
   latent_dim: 32
@@ -63,6 +67,7 @@ go_cbed_baseline:
   epochs: 30
   beta_kl: 0.05
   online_updates_per_round: 10
+  use_amp: true
 
 conformal:
   alpha: 0.10
