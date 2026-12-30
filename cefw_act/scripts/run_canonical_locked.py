@@ -527,10 +527,11 @@ def run_locked_episode(
             if w and int(d) in top50_full_set
         )
         if policy_name == "go_cbed":
+            post_xv = ego_wm.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
-                steps=8, device=device,
+                steps=8, device=device, xv_post=post_xv,
             )
 
         cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
