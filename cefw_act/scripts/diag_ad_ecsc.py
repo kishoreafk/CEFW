@@ -31,6 +31,7 @@ from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle, strata_names_for
 
@@ -97,21 +98,21 @@ def main() -> int:
 
             for pol in policies:
                 oracle.reset_closed_loop()
-                rng = np.random.default_rng(derive_seed(seed, pol))
+                rng = make_policy_rng(seed, pol)
                 ego_c = make_ego_cache(oracle, cfg)
                 cp = ConformalShortlistTracker(alpha=0.10, eps_min=0.05, tv_gamma=0.95, use_mvcp=False, use_mondrian_tv=True)
                 cp.reset(len(oracle.cal_genes))
                 obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
                 deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
                 cal_g, _ = make_group_ids(
-                    oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+                    oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], deg_threshold=deg_thr
                 )
                 cand_g, _ = make_group_ids(
-                    oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+                    oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], deg_threshold=deg_thr
                 )
                 cal_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
                 cand_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-                cp.update_density_ratio_weights(cal_l, cal_g, cand_l, cand_g, 0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes])
+                cp.update_density_ratio_weights(cal_l, cal_g, cand_l, cand_g, 0, cal_degrees=obs_deg_0[oracle.cal_genes], cand_degrees=obs_deg_0[oracle.cand_genes])
                 snap = cp.calibrate_and_evaluate(cal_l, oracle.label_2609[oracle.cal_genes], cal_g, cand_l, oracle.true_label[oracle.cand_genes], cand_g, 0, strata_names_for(disease))
                 j_curve = [jaccard_topk(cand_l, c_full, 50)]
                 cum_q, cum_tw = 0, 0

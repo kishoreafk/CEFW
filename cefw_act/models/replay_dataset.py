@@ -353,6 +353,10 @@ def build_masked_edge_replay_data(
         while isinstance(getattr(base_cache, "_base", None), EgoSubgraphCache):
             base_cache = base_cache._base
 
+        merged_mask_cols = sorted(
+            set(base_cache.summary_mask_feat_cols or ())
+            | (set(int(c) for c in zero_cols) if zero_cols is not None else set())
+        )
         train_cache = EgoSubgraphCache(
             num_nodes=base_cache.num_nodes,
             node_features=base_cache.node_features,
@@ -369,11 +373,8 @@ def build_masked_edge_replay_data(
             ),
             device=base_cache.device,
             allow_anc_delta=base_cache.has_observed_anc1,
-            summary_mask_feat_cols=base_cache.summary_mask_feat_cols or None,
+            summary_mask_feat_cols=merged_mask_cols or None,
         )
-        if zero_cols is not None:
-            from cefw_act.models.loto_calibration import MaskedEgoCacheProxy
-            train_cache = MaskedEgoCacheProxy(train_cache, zero_cols)  # type: ignore[assignment]
         return train_only_edges, train_cache
 
     if use_three_way:

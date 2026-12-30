@@ -764,6 +764,7 @@ def fit_loto_ensemble_outcome_temp(
         return 1.0, {
             "T_out_loto": 1.0,
             "status": "insufficient_folds",
+            "num_members": n_members,
             "loto_num_members": n_members,
             "loto_epochs": epochs,
             "beta_nll": beta_nll,
@@ -800,6 +801,7 @@ def fit_loto_ensemble_outcome_temp(
 
     audit: dict = {
         "T_out_loto": round(t_opt, 4),
+        "num_members": n_members,
         "loto_num_members": n_members,
         "loto_epochs": epochs,
         "beta_nll": beta_nll,

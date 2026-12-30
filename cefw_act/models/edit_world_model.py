@@ -443,6 +443,9 @@ def train_cefw_world_model(
         forbidden_genes=forbidden_genes,
         context="train_cefw_world_model",
     )
+    if cal_data is not None:
+        from cefw_act.data.splits import assert_disjoint_replay_splits
+        assert_disjoint_replay_splits(train=train_data, val_select=val_data, val_cal=cal_data)
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
@@ -870,13 +873,17 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         outcome_temp: float = 1.0,
+        logit_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute (probs [B,3], mu [B,3], var_al [B,3]) with 1x compat_features and batched {0,2} rollout."""
         B = z_v.shape[0]
         t_out = max(float(outcome_temp), 1e-4)
         b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
         o_logits = self.predict_outcome_logits(z_v, z_u, rel_type, ancestry, compat_feats=(b_prod, s_feats))
-        probs = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
+        scaled = o_logits / t_out if t_out != 1.0 else o_logits
+        if logit_bias is not None:
+            scaled = scaled + logit_bias
+        probs = F.softmax(scaled, dim=-1)
 
         zv_2 = torch.cat([z_v, z_v], dim=0)
         zu_2 = torch.cat([z_u, z_u], dim=0)
@@ -1158,29 +1165,21 @@ class CEFWProbabilisticEnsemble:
         if B == 0:
             z = torch.zeros((0, 3), device=device, dtype=torch.float32)
             return z, z.clone(), z.clone(), z.clone(), z.clone()
-        M = self.num_members
         t_out = max(float(outcome_temp), 1e-4)
         bias_t = logit_bias.to(device=device, dtype=torch.float32) if logit_bias is not None else None
-        p_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        mu_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        va_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        for mi, m in enumerate(self.members):
-            m.eval()
-            zv = zv_all[mi]
-            zu = zu_all[mi]
-            r_e = m.rel_emb(rel)
-            a_e = m.anc_emb(anc)
-            b_prod, s_feats = m._compat_features(zv, zu, rel, anc)
-            o_logits = m.predict_outcome_logits(zv, zu, rel, anc, compat_feats=(b_prod, s_feats))
-            scaled = o_logits / t_out if t_out != 1.0 else o_logits
-            if bias_t is not None:
-                scaled = scaled + bias_t
-            p_all[mi] = F.softmax(scaled, dim=-1)
-            for k_idx in (0, 2):
-                ok = torch.full((B,), k_idx, dtype=torch.long, device=device)
-                _, mu_k, lv_k = m.rollout_dist(zv, zu, rel, anc, ok, s_feats=s_feats)
-                mu_all[mi, :, k_idx] = mu_k
-                va_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
+        params, buffers = self._get_stacked_state(device)
+        template = self.members[0]
+        template.eval()
+
+        def _pred_one(p, b, zv_m, zu_m):
+            return functional_call(
+                template,
+                (p, b),
+                (zv_m, zu_m, rel, anc),
+                {"_mode": "predict_from_latents", "outcome_temp": t_out, "logit_bias": bias_t},
+            )
+
+        p_all, mu_all, va_all = vmap(_pred_one, in_dims=(0, 0, 0, 0))(params, buffers, zv_all, zu_all)
         p_bar = p_all.mean(dim=0)
         mu_bar = mu_all.mean(dim=0)
         var_al = va_all.mean(dim=0)
@@ -1418,6 +1417,7 @@ def train_cefw_ensemble(
     beta_nll: float = 0.5,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    cal_data: Optional[Dict[str, np.ndarray]] = None,
     *,
     train_genes: Optional[np.ndarray] = None,
     val_genes: Optional[np.ndarray] = None,
@@ -1432,6 +1432,9 @@ def train_cefw_ensemble(
         forbidden_genes=forbidden_genes,
         context="train_cefw_ensemble",
     )
+    if cal_data is not None:
+        from cefw_act.data.splits import assert_disjoint_replay_splits
+        assert_disjoint_replay_splits(train=train_data, val_select=val_data, val_cal=cal_data)
     obs_rels, obs_ancs = compute_train_data_support(
         train_data,
         num_rel_types=ensemble.members[0].num_rel_types,
@@ -1638,15 +1641,29 @@ def train_cefw_ensemble(
         m.eval()
     ensemble.sync_stacked_params()
 
-    audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+    if cal_data is not None:
+        audit = evaluate_cefw_ensemble(ensemble, cal_data, device)
+        audit["eval_split"] = "cal_data"
+    else:
+        audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+        audit["eval_split"] = "val_data"
     audit["beta_nll"] = beta_nll
     audit["num_members"] = ensemble.num_members
     audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in best_logs]
     audit["member_selected_epochs"] = [ml["epoch"] for ml in best_logs]
-    member_val_nlls = []
-    for m in ensemble.members:
-        cal_m, _ = _evaluate_prob_member_calibration(m, val_data, device, val_tensors=val_tensors)
-        member_val_nlls.append(cal_m["val_nll"])
+    with torch.no_grad():
+        val_nn_t = torch.from_numpy(val_nn_mask).to(device)
+        if int(val_nn_t.sum().item()) > 0:
+            z_tr_both = ensemble.encode_members(torch.cat([val_txv, val_txu], dim=0))
+            ztv_m, ztu_m = z_tr_both.chunk(2, dim=1)
+            val_tdelta_t = torch.from_numpy(val_tdelta_true.astype(np.float32)).to(device)
+            member_val_nlls = []
+            for mi, m in enumerate(ensemble.members):
+                _, mu_m, lv_m = m.rollout_dist(ztv_m[mi], ztu_m[mi], val_trel, val_tanc, val_toid)
+                nll_m = float(beta_nll_loss(mu_m, lv_m, val_tdelta_t, beta=0.0, mask=val_nn_t, min_count=1).item())
+                member_val_nlls.append(round(nll_m, 4))
+        else:
+            member_val_nlls = [0.0] * ensemble.num_members
     audit["member_val_nll"] = member_val_nlls
     return ensemble, audit
 

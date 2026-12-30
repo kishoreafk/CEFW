@@ -355,7 +355,7 @@ class RealT2Dv4Oracle:
         self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
         # tr_fit-only GTEx PCA-16 across observed GTEx tissues + gene PCA-8 (zero held-out GTEx leak!)
-        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16, _gtex_params = fit_inductive_gtex_features(
             gtex_mat=gtex_mat,
             gtex_tissues=gtex_tissues,
             t_to_col=t_to_col,
@@ -366,7 +366,11 @@ class RealT2Dv4Oracle:
             seed=self.seed,
             tissue_pca_dim=16,
             gene_pca_dim=8,
+            return_params=True,
         )
+        self.tissue_pca_params = _gtex_params["tissue_pca_params"]
+        self.gene_pca8_params = _gtex_params["gene_pca8_params"]
+        self.gene_t_pca16_zscore_params = _gtex_params["gene_t_pca16_zscore_params"]
 
         # tr_fit-only ESM-2 650M PCA-32 (0 GB extra VRAM during GNN training!)
         aligned_esm2 = None
@@ -608,7 +612,7 @@ class RealT2Dv4Oracle:
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self, full_check: bool = False) -> None:
+    def assert_no_leakage(self, full_check: bool = True) -> None:
         unmeasured = {self._q_keys[i] for i in np.where(~self._queried_mask)[0]}
         if full_check or not self._base_leakage_checked:
             obs_keys = set(
@@ -667,7 +671,7 @@ class RealT2Dv4Oracle:
                 new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
             ))
         self.round_idx += 1
-        self.assert_no_leakage()
+        self.assert_no_leakage(full_check=False)
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),
@@ -837,7 +841,7 @@ class RealADv4Oracle:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
         self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
-        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16, _gtex_params = fit_inductive_gtex_features(
             gtex_mat=gtex_mat,
             gtex_tissues=gtex_tissues,
             t_to_col=t_to_col,
@@ -848,7 +852,11 @@ class RealADv4Oracle:
             seed=self.seed,
             tissue_pca_dim=16,
             gene_pca_dim=8,
+            return_params=True,
         )
+        self.tissue_pca_params = _gtex_params["tissue_pca_params"]
+        self.gene_pca8_params = _gtex_params["gene_pca8_params"]
+        self.gene_t_pca16_zscore_params = _gtex_params["gene_t_pca16_zscore_params"]
 
         aligned_esm2 = None
         if self.esm2_map is not None and self.esm2_pca_dim > 0:
@@ -1052,7 +1060,7 @@ class RealADv4Oracle:
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self, full_check: bool = False) -> None:
+    def assert_no_leakage(self, full_check: bool = True) -> None:
         unmeasured = {self._q_keys[i] for i in np.where(~self._queried_mask)[0]}
         if full_check or not self._base_leakage_checked:
             obs_keys = set(
@@ -1111,7 +1119,7 @@ class RealADv4Oracle:
                 new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
             ))
         self.round_idx += 1
-        self.assert_no_leakage()
+        self.assert_no_leakage(full_check=False)
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),

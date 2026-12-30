@@ -53,6 +53,7 @@ from cefw_act.multi_gpu import (
     seed_worker_rng,
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import (
     SignedHGTScorer,
@@ -132,7 +133,7 @@ def run_episode(
     record_flips: bool = False,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(derive_seed(seed, policy_name))
+    rng = make_policy_rng(seed, policy_name)
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,
@@ -160,10 +161,10 @@ def run_episode(
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
     deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
     cal_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], deg_threshold=deg_thr
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], deg_threshold=deg_thr
     )
 
     rounds = int(cfg["acquisition"]["rounds"])
@@ -229,7 +230,7 @@ def run_episode(
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     cp.update_density_ratio_weights(
         cal_logits, cal_groups, cand_logits, cand_groups,
-        round_idx=0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+        round_idx=0, cal_degrees=obs_deg_0[oracle.cal_genes], cand_degrees=obs_deg_0[oracle.cand_genes],
     )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
@@ -427,11 +428,13 @@ def _run_stage3_ad_seed(seed: int, device: torch.device, shared_data: dict, work
     cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
     j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    allowed = oracle.train_genes
+    forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
         tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
         node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+        forbidden_genes=forbidden_genes,
     )
     wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
     wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)

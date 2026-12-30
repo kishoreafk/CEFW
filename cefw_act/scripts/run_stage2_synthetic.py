@@ -242,10 +242,10 @@ def run_policy_episode(
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
     deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
     cal_groups, group_names = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], deg_threshold=deg_thr
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], deg_threshold=deg_thr
     )
 
     rounds = int(cfg["acquisition"]["rounds"])
@@ -298,7 +298,7 @@ def run_policy_episode(
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     cp_tracker.update_density_ratio_weights(
         cal_logits, cal_groups, cand_logits, cand_groups,
-        round_idx=0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+        round_idx=0, cal_degrees=obs_deg_0[oracle.cal_genes], cand_degrees=obs_deg_0[oracle.cand_genes],
     )
     snap = cp_tracker.calibrate_and_evaluate(
         cal_logits, oracle.true_label[oracle.cal_genes], cal_groups,

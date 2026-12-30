@@ -18,7 +18,7 @@ from cefw_act.models.base_scorer import (
     predict_logits,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_canonical_locked import MaskedEgoCacheProxy
+from cefw_act.models.loto_calibration import MaskedEgoCacheProxy
 
 
 def _make_edge_array(tuples: List[Tuple[int, int, int, int, float, float]]) -> EdgeArray:

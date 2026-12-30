@@ -20,7 +20,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_canonical_locked import MaskedEgoCacheProxy
+from cefw_act.models.loto_calibration import MaskedEgoCacheProxy
 
 
 def _make_synthetic_replay_data(

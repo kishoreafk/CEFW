@@ -512,10 +512,7 @@ class RealT2DPrimeKGReplayOracle:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
         # Fit PCA-16 across observed GTEx tissues using ONLY tr_fit (ZERO tr_val/cal/cand/heldout-GTEx leakage!)
-        _, self.tissue_pca_params = fit_tissue_pca_zscore(
-            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
-        )
-        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16, _gtex_params = fit_inductive_gtex_features(
             gtex_mat=gtex_mat,
             gtex_tissues=gtex_tissues,
             t_to_col=t_to_col,
@@ -526,7 +523,11 @@ class RealT2DPrimeKGReplayOracle:
             seed=self.seed,
             tissue_pca_dim=16,
             gene_pca_dim=8,
+            return_params=True,
         )
+        self.tissue_pca_params = _gtex_params["tissue_pca_params"]
+        self.gene_pca8_params = _gtex_params["gene_pca8_params"]
+        self.gene_t_pca16_zscore_params = _gtex_params["gene_t_pca16_zscore_params"]
 
         # Node layout: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel | PrimeKG non-T2D ctx nodes]
         self.num_tissues = len(self.all_tissues)

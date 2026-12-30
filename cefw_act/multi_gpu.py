@@ -107,6 +107,7 @@ def seed_worker_rng(seed: int, device: torch.device) -> None:
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.set_device(device)
         torch.cuda.manual_seed(seed)
@@ -222,6 +223,7 @@ def _worker_main(
     worker_cfg: Any,
     task_queue: Any,
     result_queue: Any,
+    ready_barrier: Any = None,
 ) -> None:
     """Entry point for each persistent spawned worker process."""
     cur_idx: Optional[int] = None
@@ -237,6 +239,12 @@ def _worker_main(
         if shared_cache_path is not None:
             with open(shared_cache_path, "rb") as f:
                 shared_data = pickle.load(f)
+
+        if ready_barrier is not None:
+            try:
+                ready_barrier.wait(timeout=30.0)
+            except Exception:
+                pass
 
         while True:
             task = task_queue.get()
@@ -334,6 +342,7 @@ def run_multi_gpu_pool(
     ctx = mp.get_context("spawn")
     task_queue = ctx.Queue()
     result_queue = ctx.Queue()
+    ready_barrier = ctx.Barrier(num_workers)
 
     for idx, item in enumerate(items_list):
         task_queue.put((idx, item))
@@ -364,6 +373,7 @@ def run_multi_gpu_pool(
                     worker_cfg,
                     task_queue,
                     result_queue,
+                    ready_barrier,
                 ),
             )
             p.start()

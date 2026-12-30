@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.ego_cache import EgoSubgraphCache, compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT
@@ -27,7 +27,7 @@ from cefw_act.models.loto_calibration import (
     fit_loto_ensemble_outcome_temp,
     partition_loto_fold_replay,
 )
-from cefw_act.scripts.run_canonical_locked import AD_LEAK_COLS
+AD_LEAK_COLS = list(compute_leak_mask_cols("ad", core_dim=40, feat_dim=45, rel_stat_dim=40))
 
 
 def _make_synthetic_oracle_and_scorer(

@@ -237,10 +237,19 @@ def test_skip_edge_filters_both_1hop_and_2hop() -> None:
     ref_sum = cache_ref.get_ego_summaries([0])[0]
     np.testing.assert_allclose(masked_sum, ref_sum, atol=1e-6)
 
-    # Check extract_local_2hop_tensors excludes both 1-hop (2->0) and 2-hop (2->1)
+    # Check extract_local_2hop_tensors excludes 1-hop (2->0) while preserving distinct edge (2->1)
+    edges_without_1hop = EdgeArray(
+        src=np.array([1, 2, 3], dtype=np.int64),
+        dst=np.array([0, 1, 1], dtype=np.int64),
+        rel_type=np.array([REL_GENE_TISSUE, REL_GENE_TISSUE, REL_GENE_TISSUE], dtype=np.int64),
+        ancestry=np.array([ANC_EUR, ANC_EUR, ANC_EUR], dtype=np.int64),
+        sign=np.array([1.0, 1.0, -1.0], dtype=np.float32),
+        beta=np.array([0.8, 1.5, 0.5], dtype=np.float32),
+    )
+    cache_ref_1hop = EgoSubgraphCache(4, node_features, node_type, node_ancestry, edges_without_1hop, num_rel_types=4)
     t_masked = cache_full.extract_local_2hop_tensors([0], skip_edges=[(2, REL_GENE_TISSUE, ANC_EUR)])
-    t_ref = cache_ref.extract_local_2hop_tensors([0])
-    assert t_masked["edge_src"].numel() == t_ref["edge_src"].numel() == 2
+    t_ref = cache_ref_1hop.extract_local_2hop_tensors([0])
+    assert t_masked["edge_src"].numel() == t_ref["edge_src"].numel() == 3
     assert torch.equal(t_masked["edge_beta"], t_ref["edge_beta"])
     assert torch.equal(t_masked["edge_sign"], t_ref["edge_sign"])
 

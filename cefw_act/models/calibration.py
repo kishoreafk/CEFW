@@ -388,7 +388,7 @@ def fit_loto_outcome_temp_matched(
     if not fold_specs:
         return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
 
-    eff_loto_epochs = int(wm_cfg.get("loto_epochs", 90)) if loto_epochs is None else int(loto_epochs)
+    eff_loto_epochs = epochs
     oof_logits, _ = train_loto_outcome_folds(
         all_xv=all_xv,
         all_xu=all_xu,
@@ -421,7 +421,8 @@ def fit_loto_outcome_temp_matched(
     t_opt = float(np.exp(res.x))
     return t_opt, {
         "T_out_loto": round(t_opt, 4),
-        "loto_epochs": loto_epochs,
+        "num_members": int(num_members),
+        "loto_epochs": int(eff_loto_epochs),
         "tissue_matched_neg": tissue_matched_neg,
         "pos_t_dist": {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)},
         "neg_t_dist": {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)},

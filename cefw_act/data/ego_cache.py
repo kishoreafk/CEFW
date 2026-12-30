@@ -1367,6 +1367,26 @@ class EgoSubgraphCache:
                     u1_node, max_h1=eff_max_h2
                 )
 
+            if skip_edges is not None:
+                skip_mask2 = torch.zeros_like(valid2)
+                u1_q_np = u1_q.cpu().numpy()
+                u1_node_np = u1_node.cpu().numpy()
+                centers_np = centers_t.cpu().numpy()
+                for row_idx in range(len(u1_q_np)):
+                    q_idx = int(u1_q_np[row_idx])
+                    if int(u1_node_np[row_idx]) != int(centers_np[q_idx]):
+                        continue
+                    sk = skip_edges[q_idx]
+                    if sk is None:
+                        continue
+                    sk_s, sk_r, sk_a = int(sk[0]), int(sk[1]), int(sk[2])
+                    skip_mask2[row_idx] = (
+                        (src2[row_idx] == sk_s)
+                        & (rel2[row_idx] == sk_r)
+                        & (anc2[row_idx] == sk_a)
+                    )
+                valid2 = valid2 & (~skip_mask2)
+
             h2_q = u1_q.unsqueeze(1).expand_as(valid2)[valid2]
             h2_dst = u1_node.unsqueeze(1).expand_as(valid2)[valid2]
             h2_src = src2[valid2]
