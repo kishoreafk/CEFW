@@ -48,6 +48,7 @@ from cefw_act.acquisition.conformal_shortlist import (
     compute_density_ratio_weights,
     make_group_ids,
 )
+from cefw_act.reproducibility import make_policy_rng, split_train_val_genes
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -205,7 +206,7 @@ def run_policy_episode(
 ) -> dict:
     """Execute one T-round closed-loop episode from identical G_0 for a single policy."""
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
@@ -482,22 +483,39 @@ def _run_stage2_seed(seed: int, device: torch.device, _shared_data: dict, worker
         neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
     )
 
-    # 1) CEFW-Act World Model
-    wm = CEFWWorldModel(
-        ego_dim=ego_cache_0.ego_dim,
-        embed_dim=cfg["world_model"]["embed_dim"],
-        hidden_dim=cfg["world_model"]["hidden_dim"],
-    )
-    wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+        # Train & freeze Signed-HGT base scorer on G_0 (leave cal_genes 100% untouched for CP!)
+        scorer = SignedHGTScorer(
+            in_dim=oracle.feature_dim,
+            hidden_dim=cfg["base_scorer"]["hidden_dim"],
+            num_heads=cfg["base_scorer"]["num_heads"],
+            dropout=cfg["base_scorer"]["dropout"],
+        )
+        tr_fit, tr_val = split_train_val_genes(oracle.train_genes, seed)
+        scorer, scorer_metrics = train_base_scorer(
+            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+            tr_fit, tr_val, oracle.true_label, cfg["base_scorer"], device,
+        )
+        ref_edges = oracle.get_full_reference_edges()
+        cand_logits_full, _ = predict_logits(
+            scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device
+        )
+        cand_logits_0, _ = predict_logits(
+            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device
+        )
+        print(f"  Scorer G_0 val: {scorer_metrics} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}")
 
-    # 2) EMA Graph-JEPA Baseline (explicit collapse check)
-    jepa = EMAGraphJEPA(
-        ego_dim=ego_cache_0.ego_dim,
-        embed_dim=cfg["jepa_baseline"]["embed_dim"],
-        hidden_dim=cfg["jepa_baseline"]["hidden_dim"],
-        ema_momentum=cfg["jepa_baseline"]["ema_momentum"],
-    )
-    jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_data, va_data, cfg["jepa_baseline"], device)
+        # Build offline masked-edge replay dataset from G_0 ONLY (train genes strictly)
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+        tr_data, va_data = build_masked_edge_replay_data(
+            oracle.obs_edges_0, ego_cache_0, scorer, allowed,
+            tissue_range=(oracle.tissue_offset, oracle.disease_offset),
+            node_ancestry=oracle.node_ancestry,
+            device=device, seed=seed, max_pos_edges=4500,
+            neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+            forbidden_genes=forbidden_genes,
+        )
 
     # 3) GO-CBED Variational EIG Proxy
     go_model = VariationalEIGProxy(

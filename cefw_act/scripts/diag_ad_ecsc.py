@@ -28,6 +28,7 @@ from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logit
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle, strata_names_for
 
 
@@ -95,7 +96,7 @@ def main() -> int:
 
             for pol in policies:
                 oracle.reset_closed_loop()
-                rng = np.random.default_rng(seed + abs(hash(pol)) % 10000)
+                rng = make_policy_rng(seed, pol)
                 ego_c = make_ego_cache(oracle, cfg)
                 cp = ConformalShortlistTracker(alpha=0.10, eps_min=0.05, tv_gamma=0.95, use_mvcp=False, use_mondrian_tv=True)
                 cp.reset(len(oracle.cal_genes))

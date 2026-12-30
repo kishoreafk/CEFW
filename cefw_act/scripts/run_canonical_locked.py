@@ -50,6 +50,7 @@ from cefw_act.multi_gpu import (
     seed_worker_rng,
 )
 from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.reproducibility import make_policy_rng
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -348,8 +349,8 @@ def run_locked_episode(
     ego_raw_0=None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(derive_policy_seed(seed, policy_name))
-    ego_raw = ego_raw_0.clone() if ego_raw_0 is not None else make_ego_cache(oracle, cfg, device=device)
+    rng = make_policy_rng(seed, policy_name)
+    ego_raw = make_ego_cache(oracle, cfg)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 
     go_model = VariationalEIGProxy(ego_dim=ego_wm.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
