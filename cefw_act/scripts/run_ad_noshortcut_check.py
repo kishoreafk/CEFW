@@ -31,10 +31,11 @@ from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
+from cefw_act.models.calibration import fit_loto_outcome_temp
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.scripts.run_g2_g3_surgical import (
     audit_u0_per_study,
-    fit_loto_outcome_temp,
     fit_scorer_temperature,
     run_surgical_episode,
 )
@@ -60,6 +61,21 @@ class MaskedEgoCacheProxy:
 
     def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
         return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
+
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
+
+    def compute_node_summaries_batch(self, node_ids, extra_edges=None, skip_edges=None):
+        return self._mask(self._base.compute_node_summaries_batch(node_ids, extra_edges=extra_edges, skip_edges=skip_edges))
+
+    def clone(self):
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
 
     def add_edges(self, new_edges):
         return self._base.add_edges(new_edges)
@@ -96,13 +112,14 @@ def main() -> int:
     zero_cols = compute_leak_mask_cols("ad", base_o.core_dim, base_ego.feat_dim, base_ego.rel_stat_dim)
     print(f"\n=== [AD NO-SHORTCUT CHECK] mask_cols={zero_cols} seeds={seeds} device={device} ===", flush=True)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
         ego_0_m = MaskedEgoCacheProxy(ego_0, zero_cols)
 
@@ -125,18 +142,22 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         # Build exact true delta_eta targets using UNMASKED scorer + ego_0, then mask shortcut cols for WM
         tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_genes=forbidden_genes,
         )
         tr_m = _mask_replay_dict(tr_raw, zero_cols)
         va_m = _mask_replay_dict(va_raw, zero_cols)
 
         t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
+            oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs,
+            forbidden_genes=forbidden_genes,
         )
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
         ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_m, va_m, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)

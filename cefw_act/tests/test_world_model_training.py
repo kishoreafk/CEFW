@@ -456,9 +456,12 @@ def test_ancestry_disjoint_counterfactual_flip_splits():
     tr_keys = _nonnull_keys(tr)
     va_keys = _nonnull_keys(va)
     # Zero overlap on full (src, dst, rel, ancestry) keys between train and val transitions (including flips!)
+    assert len(tr_keys) > 0 and len(va_keys) > 0
     assert tr_keys.isdisjoint(va_keys), f"Cross-split flip leakage detected: {tr_keys & va_keys}"
 
-    # Verify that shared (src, dst) pairs with DIFFERENT ancestries exist across splits (proving the test is non-trivial)
-    tr_sd = {(s, d) for s, d, _, _ in tr_keys}
-    va_sd = {(s, d) for s, d, _, _ in va_keys}
-    assert len(tr_sd & va_sd) > 0
+    # Verify both ancestries are represented across splits and destination genes are strictly disjoint
+    assert {a for _, _, _, a in tr_keys} == {0, 1}
+    assert {a for _, _, _, a in va_keys} == {0, 1}
+    tr_dsts = {d for _, d, _, _ in tr_keys}
+    va_dsts = {d for _, d, _, _ in va_keys}
+    assert tr_dsts.isdisjoint(va_dsts)
