@@ -17,7 +17,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
 
 
 class SignedHGTLayer(nn.Module):
@@ -78,37 +78,35 @@ class SignedHGTLayer(nn.Module):
         edge_beta: torch.Tensor,
     ) -> torch.Tensor:
         N = h.shape[0]
-        if edge_src.numel() == 0:
-            return self.norm2(h + self.dropout(self.ffn(h)))
-
-        h_typed = h + self.node_type_bias(node_type)
-        Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        V = self.v_proj(h_typed)
-
-        edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
-
-        # Attention score using magnitude of beta (sign modulates message direction)
-        q_e = Q[edge_dst]
-        k_e = K[edge_src]
-        att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
-        att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
-        # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
-        # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
-        att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
-
-        # Signed message preserves both source features and direct edge polarity
-        signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
-        src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
-        msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
-        msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
-        msg = self.dropout(msg)
-
         agg = torch.zeros_like(h)
-        agg.index_add_(0, edge_dst, msg)
-        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
-        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
-        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+        if edge_src.numel() > 0:
+            h_typed = h + self.node_type_bias(node_type)
+            Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            V = self.v_proj(h_typed)
+
+            edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
+
+            # Attention score using magnitude of beta (sign modulates message direction)
+            q_e = Q[edge_dst]
+            k_e = K[edge_src]
+            att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
+            att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+            # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
+            # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
+            att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
+
+            # Signed message preserves both source features and direct edge polarity
+            signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
+            src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
+            msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
+            msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
+            msg = self.dropout(msg)
+
+            agg.index_add_(0, edge_dst, msg)
+            deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+            deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
         h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
@@ -217,7 +215,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
         num_node_types: int = 3,
         num_rel_types: int = 4,
         num_ancestries: int = 2,
-        causal_rel_types: Sequence[int] = (1, 2),
+        causal_rel_types: Sequence[int] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         dropout: float = 0.15,
     ):
         super().__init__()
@@ -650,23 +648,65 @@ def exact_counterfactual_logit_shifts(
     extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
-    batch_size: int = 128,
+    batch_size: int = 512,
 ) -> np.ndarray:
     """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
     model.eval()
     n = len(dst_nodes)
-    deltas = np.zeros(n, dtype=np.float32)
-    for start in range(0, n, batch_size):
-        end = min(start + batch_size, n)
-        chunk_dst = dst_nodes[start:end]
-        sk_chunk = skip_edges[start:end] if skip_edges is not None else None
-        ex_chunk = extra_edges[start:end] if extra_edges is not None else None
+    if n == 0 or (extra_edges is None and skip_edges is None):
+        return np.zeros(n, dtype=np.float32)
 
-        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
+    target_device = torch.device(device)
+    dst_arr = np.asarray(dst_nodes, dtype=np.int64)
+
+    # Identify active queries that actually have an extra_edge or skip_edge perturbation
+    active_idx = [
+        i for i in range(n)
+        if (extra_edges is not None and extra_edges[i] is not None)
+        or (skip_edges is not None and skip_edges[i] is not None)
+    ]
+    if not active_idx:
+        return np.zeros(n, dtype=np.float32)
+
+    active_arr = np.asarray(active_idx, dtype=np.int64)
+    active_dst = dst_arr[active_arr]
+
+    # Cache unperturbed base_logits once per unique active dst_node on device
+    uniq_dst, inv_idx = np.unique(active_dst, return_inverse=True)
+    base_logits_uniq = torch.empty(len(uniq_dst), dtype=torch.float32, device=target_device)
+    for start in range(0, len(uniq_dst), batch_size):
+        end = min(start + batch_size, len(uniq_dst))
+        base_batch = ego_cache.extract_local_2hop_tensors(uniq_dst[start:end], device=target_device)
+        bl, _ = model.forward_subgraph(**base_batch)
+        base_logits_uniq[start:end] = bl
+
+    inv_t = torch.from_numpy(inv_idx)
+    if target_device.type == "cuda":
+        inv_t = inv_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        inv_t = inv_t.to(target_device)
+    base_logits_active = base_logits_uniq[inv_t]
+
+    # Accumulate deltas on device and perform a single final .cpu().numpy() readback
+    deltas_t = torch.zeros(n, dtype=torch.float32, device=target_device)
+    active_idx_t = torch.from_numpy(active_arr)
+    if target_device.type == "cuda":
+        active_idx_t = active_idx_t.pin_memory().to(target_device, non_blocking=True)
+    else:
+        active_idx_t = active_idx_t.to(target_device)
+
+    m = len(active_idx)
+    for start in range(0, m, batch_size):
+        end = min(start + batch_size, m)
+        chunk_pos = active_idx[start:end]
+        chunk_dst = active_dst[start:end]
+        sk_chunk = [skip_edges[i] for i in chunk_pos] if skip_edges is not None else None
+        ex_chunk = [extra_edges[i] for i in chunk_pos] if extra_edges is not None else None
+
         pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
+            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=target_device
         )
-        base_logits, _ = model.forward_subgraph(**base_batch)
         pert_logits, _ = model.forward_subgraph(**pert_batch)
-        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
-    return deltas
+        deltas_t[active_idx_t[start:end]] = pert_logits - base_logits_active[start:end]
+
+    return deltas_t.cpu().numpy()

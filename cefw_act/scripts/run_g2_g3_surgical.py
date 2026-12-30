@@ -62,7 +62,6 @@ from cefw_act.models.edit_world_model import (
     compute_vicreg_reg,
     outcome_val_to_idx,
     train_cefw_ensemble,
-    train_loto_outcome_folds,
 )
 from cefw_act.models.calibration import (
     _sigmoid_np,
@@ -116,181 +115,6 @@ def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.dev
         "ece_before": compute_ece(p_bef, y_va),
         "ece_after": compute_ece(p_aft, y_va),
         "auroc_check": round(float(roc_auc_score(y_va, p_bef)), 4),
-    }
-
-
-def fit_loto_outcome_temp(
-    oracle,
-    ego_0,
-    allowed_genes: np.ndarray,
-    wm_cfg: dict,
-    device: torch.device,
-    seed: int,
-    max_pos_edges: int = 3200,
-    neg_null_ratio: float = 0.30,
-    loto_epochs: int = 35,
-) -> Tuple[float, dict]:
-    """Leave-One-Observed-Tissue-Out (LOTO) temperature calibration of h_psi strictly inside G_0.
-
-    Never touches U_0, held-out tissues, or cand_genes. Also measures both plain observed-tissue
-    holdout and masked-feature (x_u[:16] = train_mean_16) holdout to mirror unseen-study shifts.
-    """
-    rng = np.random.default_rng(seed + 777)
-    allowed_set = set(int(g) for g in allowed_genes)
-    obs = oracle.obs_edges_0
-    t_lo = oracle.tissue_offset
-    n_obs_t = len(oracle.obs_tissues)
-    t_hi = t_lo + n_obs_t
-    tid_to_name = {t_lo + i: t_name for i, t_name in enumerate(oracle.obs_tissues)}
-
-    cand_idx = [
-        i for i in range(len(obs))
-        if int(obs.rel_type[i]) == REL_GENE_TISSUE
-        and int(obs.dst[i]) in allowed_set
-        and t_lo <= int(obs.src[i]) < t_hi
-    ]
-    rng.shuffle(cand_idx)
-    if len(cand_idx) > max_pos_edges:
-        cand_idx = cand_idx[:max_pos_edges]
-    cand_idx = np.array(cand_idx, dtype=np.int64)
-
-    srcs = obs.src[cand_idx]
-    dsts = obs.dst[cand_idx]
-    rels = obs.rel_type[cand_idx]
-    ancs = obs.ancestry[cand_idx]
-    o_pos = np.where(obs.sign[cand_idx] >= 0, 1, -1).astype(np.int64)
-
-    xv_pos = np.stack(
-        [ego_0.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
-    xv_unmasked_pos = ego_0.get_ego_summaries(dsts.tolist())
-    xu_pos = ego_0.get_ego_summaries(srcs.tolist())
-
-    obs_key_set = set(zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist()))
-    n_neg = int(round(len(cand_idx) * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
-    ns, nd, na = [], [], []
-    attempts = 0
-    while len(ns) < n_neg and attempts < n_neg * 20:
-        attempts += 1
-        t_id = int(rng.integers(t_lo, t_hi))
-        g_id = int(rng.choice(allowed_genes))
-        a_id = int(oracle.node_ancestry[t_id])
-        if (t_id, g_id, REL_GENE_TISSUE, a_id) in obs_key_set:
-            continue
-        obs_key_set.add((t_id, g_id, REL_GENE_TISSUE, a_id))
-        ns.append(t_id); nd.append(g_id); na.append(a_id)
-    ns = np.array(ns, dtype=np.int64)
-    nd = np.array(nd, dtype=np.int64)
-    nr = np.full(len(ns), REL_GENE_TISSUE, dtype=np.int64)
-    na = np.array(na, dtype=np.int64)
-    no = np.zeros(len(ns), dtype=np.int64)
-    xv_neg = ego_0.get_ego_summaries(nd.tolist())
-    xu_neg = ego_0.get_ego_summaries(ns.tolist())
-
-    # Shortcut diagnostic: how strongly does x_v_masked differ from neg_xv? (checks AD 0.9999 nonnull_auc)
-    xv_diff_l2 = float(np.linalg.norm(xv_pos.mean(axis=0) - xv_neg.mean(axis=0)))
-    mask_effect_l2 = float(np.linalg.norm(xv_pos - xv_unmasked_pos, axis=1).mean())
-    pos_t_dist = {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)}
-    neg_t_dist = {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)}
-
-    all_src = np.concatenate([srcs, ns])
-    all_xv = np.concatenate([xv_pos, xv_neg], axis=0)
-    all_xu = np.concatenate([xu_pos, xu_neg], axis=0)
-    all_rel = np.concatenate([rels, nr])
-    all_anc = np.concatenate([ancs, na])
-    all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
-
-    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from train_genes
-    train_mean_16 = oracle.node_features[oracle.train_genes, :16].mean(axis=0)
-    all_xu_masked16 = all_xu.copy()
-    if all_xu_masked16.shape[1] >= 16:
-        all_xu_masked16[:, :16] = train_mean_16[None, :]
-
-    # Quick pos vs neg separation check inside ego summaries (top-3 max abs corr dims)
-    y_nn_all = (all_y != 1).astype(np.float64)
-    corrs_xv = []
-    for j in range(all_xv.shape[1]):
-        sd = float(all_xv[:, j].std())
-        if sd > 1e-6:
-            corrs_xv.append((abs(float(np.corrcoef(all_xv[:, j], y_nn_all)[0, 1])), j,
-                             float(np.corrcoef(all_xv[:, j], y_nn_all)[0, 1])))
-    corrs_xv.sort(reverse=True)
-    top_xv_corrs = [{"dim": int(j), "r": round(r, 4)} for _, j, r in corrs_xv[:5]]
-
-    # 4-fold Leave-One-Observed-Tissue-Out (vectorized across valid folds via vmap)
-    fold_specs = []
-    fold_meta = []
-    for fi in range(n_obs_t):
-        t_hold = t_lo + fi
-        tr_m = all_src != t_hold
-        va_m = all_src == t_hold
-        if tr_m.sum() < 32 or va_m.sum() < 8:
-            continue
-        tr_idx = np.where(tr_m)[0]
-        va_idx = np.where(va_m)[0]
-        fold_specs.append((fi, tr_idx, va_idx))
-        fold_meta.append((t_hold, va_idx))
-
-    if not fold_specs:
-        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
-
-    oof_logits_plain, oof_logits_m16 = train_loto_outcome_folds(
-        all_xv=all_xv,
-        all_xu=all_xu,
-        all_rel=all_rel,
-        all_anc=all_anc,
-        all_y=all_y,
-        fold_specs=fold_specs,
-        ego_dim=ego_0.ego_dim,
-        wm_cfg=wm_cfg,
-        device=device,
-        seed=seed,
-        loto_epochs=loto_epochs,
-        all_xu_masked16=all_xu_masked16,
-    )
-    assert oof_logits_m16 is not None
-
-    oof_y, oof_src = [], []
-    per_tissue = {}
-    for l_plain, l_m16, (t_hold, va_idx) in zip(oof_logits_plain, oof_logits_m16, fold_meta):
-        y_va = all_y[va_idx]
-        oof_y.append(y_va)
-        oof_src.append(all_src[va_idx])
-        per_tissue[tid_to_name[t_hold]] = {
-            "plain_raw": compute_3class_cal_metrics(_softmax_np(l_plain, 1.0), y_va),
-            "masked16_raw": compute_3class_cal_metrics(_softmax_np(l_m16, 1.0), y_va),
-        }
-
-    L_plain = np.concatenate(oof_logits_plain, axis=0)
-    L_m16 = np.concatenate(oof_logits_m16, axis=0)
-    Y_oof = np.concatenate(oof_y, axis=0)
-
-    def fit_temp_logits(L: np.ndarray) -> float:
-        def nll(log_t: float) -> float:
-            p = np.clip(_softmax_np(L, float(np.exp(log_t))), 1e-7, 1.0)
-            return float(-np.mean(np.log(p[np.arange(len(Y_oof)), Y_oof])))
-        res = minimize_scalar(nll, bounds=(np.log(0.5), np.log(15.0)), method="bounded")
-        return float(np.exp(res.x))
-
-    t_plain = fit_temp_logits(L_plain)
-    t_m16 = fit_temp_logits(L_m16)
-    return t_plain, {
-        "T_out_loto": round(t_plain, 4),
-        "T_out_loto_masked16": round(t_m16, 4),
-        "plain_before": compute_3class_cal_metrics(_softmax_np(L_plain, 1.0), Y_oof),
-        "plain_after": compute_3class_cal_metrics(_softmax_np(L_plain, t_plain), Y_oof),
-        "masked16_before": compute_3class_cal_metrics(_softmax_np(L_m16, 1.0), Y_oof),
-        "masked16_after": compute_3class_cal_metrics(_softmax_np(L_m16, t_m16), Y_oof),
-        "per_obs_tissue": per_tissue,
-        "shortcut_diag": {
-            "pos_t_dist": pos_t_dist,
-            "neg_t_dist": neg_t_dist,
-            "xv_pos_neg_mean_l2": round(xv_diff_l2, 4),
-            "xv_mask_effect_l2": round(mask_effect_l2, 4),
-            "top_xv_nn_corrs": top_xv_corrs,
-        },
     }
 
 
@@ -348,7 +172,7 @@ def audit_u0_per_study(
         for i in range(m)
     ]
     d_true = exact_counterfactual_logit_shifts(
-        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=128
+        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=512
     )
     e_mu_raw = (p_raw_np * mu_np).sum(axis=1)
     e_mu_cal = (p_cal_np * mu_np).sum(axis=1)

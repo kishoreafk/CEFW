@@ -1109,18 +1109,19 @@ def train_cefw_ensemble(
     tr_oidx = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
     tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
 
-    val_xv = torch.from_numpy(val_data["cls_xv"]).to(device)
-    val_xu = torch.from_numpy(val_data["cls_xu"]).to(device)
-    val_rel = torch.from_numpy(val_data["cls_rel"]).to(device)
-    val_anc = torch.from_numpy(val_data["cls_anc"]).to(device)
+    val_tensors = prepare_val_tensors(val_data, device)
+    val_xv = val_tensors["cls_xv"]
+    val_xu = val_tensors["cls_xu"]
+    val_rel = val_tensors["cls_rel"]
+    val_anc = val_tensors["cls_anc"]
     val_y_cls = val_data["cls_outcome"]
 
-    val_txv = torch.from_numpy(val_data["tr_xv"]).to(device)
-    val_txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)
-    val_txu = torch.from_numpy(val_data["tr_xu"]).to(device)
-    val_trel = torch.from_numpy(val_data["tr_rel"]).to(device)
-    val_tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
-    val_toid = torch.from_numpy(outcome_val_to_idx(val_data["tr_outcome"])).to(device)
+    val_txv = val_tensors["tr_xv"]
+    val_txv_full = val_tensors["tr_xv_full"]
+    val_txu = val_tensors["tr_xu"]
+    val_trel = val_tensors["tr_rel"]
+    val_tanc = val_tensors["tr_anc"]
+    val_toid = val_tensors["tr_oidx"]
     val_tdelta_true = val_data["tr_delta_eta"]
     val_nn_mask = val_data["tr_outcome"] != 0
 
