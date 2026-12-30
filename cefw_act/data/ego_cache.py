@@ -250,6 +250,7 @@ class EgoSubgraphCache:
         causal_rel_types: Optional[Sequence[int]] = None,
         device: Optional[torch.device] = None,
         _shared_base: Optional[_BaseCSRGraph] = None,
+        allow_anc_delta: Optional[bool] = None,
     ):
         target_device = torch.device(device) if device is not None else torch.device("cpu")
         if _shared_base is not None:
@@ -277,6 +278,10 @@ class EgoSubgraphCache:
         self.max_h1 = self._base.max_h1
         self.max_h2 = self._base.max_h2
         self.causal_rel_types = self._base.causal_rel_types
+        # Strictly determined from initial G_0 edges so anc=1 delta slots stay zero when anc=1 is absent from G_0
+        self.has_observed_anc1 = (
+            bool(np.any(self._base.edges.ancestry == 1)) if allow_anc_delta is None else bool(allow_anc_delta)
+        )
 
         # Raw ego feature dimension:
         # node_feat + per-rel-anc signed stats (num_rel_types*2*5) + weighted 1-hop neighbor feat mean + conflict/deg stats
@@ -749,7 +754,6 @@ class EgoSubgraphCache:
 
         if valid.shape[1] > 0:
             num_slots = self.num_rel_types * 2
-            slot = (rel * 2 + anc).clamp(0, num_slots - 1)
             zero_f = torch.zeros_like(beta)
             valid_f = valid.to(torch.float32)
             pos_b = torch.where(valid & (sign >= 0), beta, zero_f)
@@ -760,10 +764,23 @@ class EgoSubgraphCache:
             pb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
             nb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
             sb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
-            cnt.scatter_add_(1, slot, valid_f)
-            pb.scatter_add_(1, slot, pos_b)
-            nb.scatter_add_(1, slot, neg_b)
-            sb.scatter_add_(1, slot, signed_b)
+
+            # Block 1 [0 .. num_rel_types-1]: ancestry-pooled per-relation stats
+            pooled_slot = rel.clamp(0, self.num_rel_types - 1)
+            cnt.scatter_add_(1, pooled_slot, valid_f)
+            pb.scatter_add_(1, pooled_slot, pos_b)
+            nb.scatter_add_(1, pooled_slot, neg_b)
+            sb.scatter_add_(1, pooled_slot, signed_b)
+
+            # Block 2 [num_rel_types .. 2*num_rel_types-1]: optional anc=1 delta stats
+            if self.has_observed_anc1:
+                anc1_m = valid & (anc == 1)
+                anc1_f = anc1_m.to(torch.float32)
+                delta_slot = (self.num_rel_types + rel).clamp(self.num_rel_types, num_slots - 1)
+                cnt.scatter_add_(1, delta_slot, anc1_f)
+                pb.scatter_add_(1, delta_slot, torch.where(anc1_m & (sign >= 0), beta, zero_f))
+                nb.scatter_add_(1, delta_slot, torch.where(anc1_m & (sign < 0), beta, zero_f))
+                sb.scatter_add_(1, delta_slot, torch.where(anc1_m, sign * beta, zero_f))
 
             conflict = (2.0 * torch.minimum(pb, nb)) / (pb + nb + 1e-6)
             log_cnt = torch.log1p(cnt)
@@ -778,8 +795,12 @@ class EgoSubgraphCache:
 
             pos_total = c_pos_b.sum(dim=1)
             neg_total = c_neg_b.sum(dim=1)
-            sas_net = torch.where(c_valid & (anc == 1), c_signed_b, zero_f).sum(dim=1)
-            eur_net = torch.where(c_valid & (anc != 1), c_signed_b, zero_f).sum(dim=1)
+            if self.has_observed_anc1:
+                sas_net = torch.where(c_valid & (anc == 1), c_signed_b, zero_f).sum(dim=1)
+                eur_net = torch.where(c_valid & (anc != 1), c_signed_b, zero_f).sum(dim=1)
+            else:
+                sas_net = torch.zeros(B, dtype=torch.float32, device=device)
+                eur_net = c_signed_b.sum(dim=1)
             nbr_w_sum = torch.where(c_valid, beta.abs(), zero_f).sum(dim=1)
 
             nbr_feats = b.x_t[src]  # [B, M, feat_dim]

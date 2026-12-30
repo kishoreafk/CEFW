@@ -190,7 +190,10 @@ def test_acquisition_guards_reject_overlap_and_non_candidate_queries(small_synth
     tk_mask = np.ones(cand_n, dtype=bool)
 
     with pytest.raises(AssertionError, match="outside cand_genes"):
-        score_cefw_act_queries(wm, ego, q_bad, oracle.cand_genes, cand_logits, q_per_node, tk_mask, 0.2, device)
+        score_cefw_act_queries(
+            wm, ego, q_bad, oracle.cand_genes, cand_logits, q_per_node, tk_mask, 0.2, device,
+            forbidden_genes=oracle.train_genes,
+        )
 
     with pytest.raises(AssertionError, match="outside cand_genes"):
         score_ecsc_queries(wm, ego, q_bad, oracle.cand_genes, cand_logits, q_per_node, 10, device)

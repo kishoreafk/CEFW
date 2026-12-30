@@ -156,7 +156,7 @@ def main() -> int:
         node_ancestry=oracle.node_ancestry,
         device=device, seed=seed, max_pos_edges=2200,
         neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
-        forbidden_dst_genes=oracle.cand_genes,
+        forbidden_genes=forbidden_genes,
     )
     replay_sec = time.perf_counter() - t_replay
     print(f"[Stage 1] Replay dataset built in {replay_sec:.2f}s (train_tr={len(tr_data['tr_delta_eta'])}, val_tr={len(va_data['tr_delta_eta'])})")

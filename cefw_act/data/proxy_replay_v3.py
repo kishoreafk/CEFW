@@ -33,11 +33,89 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+DEFAULT_CACHE_DIR = Path("cache/proxy_replay")
+
+
+def resolve_cache_dir(
+    cache_dir: Optional[str | Path] = None,
+    cfg: Optional[dict] = None,
+) -> Path:
+    """Resolve portable cache directory: explicit arg > CEFW_CACHE_DIR env > cfg > default."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if cfg is not None:
+        cfg_dir = cfg.get("data", {}).get("cache_dir") if isinstance(cfg, dict) else None
+        if cfg_dir is not None and str(cfg_dir).strip():
+            return Path(cfg_dir)
+    return DEFAULT_CACHE_DIR
+
+
+def _active_disk_cache_dir(cache_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return disk cache dir when explicitly passed or when CEFW_CACHE_DIR is set."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return None
+
+
+def _hash_cache_key(parts: Sequence[object]) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        if isinstance(p, (list, tuple)):
+            h.update(f"len={len(p)}:".encode("utf-8"))
+            for item in p:
+                h.update(str(item).encode("utf-8"))
+                h.update(b"\x00")
+        else:
+            h.update(str(p).encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+def _atomic_write_pickle(cache_path: Path, payload: object) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_npz(cache_path: Path, **arrays: np.ndarray) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
 from cefw_act.data.split_verifier import (
     assert_unique_keys,
     deduplicate_by_key,
     verify_oracle_integrity,
 )
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -352,8 +430,8 @@ class RealT2DPrimeKGReplayOracle:
         ot = deduplicate_by_key(
             pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
             "targetId",
-            sort_by=["targetId", "score_2612", "score_2609"],
-            descending=[False, True, True],
+            sort_by=["targetId", "score_2609"],
+            descending=[False, True],
             name="ot_t2d_v3",
         )
         eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
@@ -369,45 +447,23 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        # Intersect OT ∩ eQTL r8 ∩ Pan-UKBB (prefer genes with gnomAD v4.1)
-        common_ids = sorted(
-            set(ot["targetId"].to_list())
-            & set(eq["gene_id"].to_list())
-            & set(pan["gene_id"].to_list())
+        universe = select_temporal_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            pan=pan,
+            min_gnomad_genes=2500,
         )
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
-
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        assert_unique_keys(ot_sub, "targetId", name="ot_sub_t2d_v3")
-        assert_unique_keys(eq_counts, "gene_id", name="eq_counts_t2d_v3")
-        assert_unique_keys(pan, "gene_id", name="pan_t2d_v3")
-        assert_unique_keys(gn_ens, "gene_id", name="gn_ens_t2d_v3")
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
+        joined = universe.joined
         assert_unique_keys(joined, "targetId", name="joined_t2d_v3")
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
@@ -727,9 +783,9 @@ class RealT2DPrimeKGReplayOracle:
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
         if len(np.unique(query_ids)) != len(query_ids):
-            raise AssertionError("Duplicate query_ids in batch!")
+            raise AssertionError("Duplicate query_ids in batch.")
         if np.any(self._queried_mask[query_ids]):
-            raise AssertionError("Attempted to re-query already revealed edge!")
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs = self._oracle_outcome[query_ids]
         betas = self._oracle_beta[query_ids]

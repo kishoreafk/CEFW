@@ -28,4 +28,10 @@ jobs:
 
       - name: Run split-integrity and leakage pytest suite
         run: |
-          pytest -v --strict-markers tests/
+          pytest -v --strict-markers \
+            tests/test_split_verifier.py \
+            tests/test_oracles_integrity.py \
+            tests/test_models_and_acquisition_guards.py \
+            tests/test_split_guards_and_replay_isolation.py \
+            tests/test_temporal_universe_and_version_guard.py \
+            tests/test_gpu_sync_parity.py

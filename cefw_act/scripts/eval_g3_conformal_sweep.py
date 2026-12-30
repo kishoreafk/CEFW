@@ -36,9 +36,8 @@ def replay_trace_config(
     t_sc = float(trace["T_scorer"]) if use_t_scorer else 1.0
     cal_y = np.array(trace["cal_y"], dtype=np.int64)
     cand_y = np.array(trace["cand_y"], dtype=np.int64)
-    cal_g = np.array(trace["cal_groups"], dtype=np.int64)
-    cand_g = np.array(trace["cand_groups"], dtype=np.int64)
-    cal_ids = np.array(trace["cal_gene_ids"], dtype=np.int64)
+    default_cal_g = np.array(trace["cal_groups"], dtype=np.int64)
+    default_cand_g = np.array(trace["cand_groups"], dtype=np.int64)
 
     cp = ConformalShortlistTracker(
         alpha=alpha_eff, eps_min=0.05, tv_gamma=gamma,
@@ -51,19 +50,21 @@ def replay_trace_config(
     max_cal_age_is_t = True
     for r_obj in trace["rounds"]:
         t = int(r_obj["round"])
-        if t > 0 and r_obj["queried_dst_genes"]:
-            cp.update_propensity_weights(
-                cal_ids,
-                np.array(r_obj["queried_dst_genes"], dtype=np.int64),
-                np.array(r_obj["pi_sel"], dtype=np.float64),
-                round_idx=t,
-            )
-        # Check exact uniform-age property (cal_genes cap cand_genes = empty)
-        if not np.all(cp._cal_last_updated_round == 0):
-            max_cal_age_is_t = False
+        cal_g = np.array(r_obj.get("cal_groups", default_cal_g), dtype=np.int64)
+        cand_g = np.array(r_obj.get("cand_groups", default_cand_g), dtype=np.int64)
+        cal_deg = np.array(r_obj["cal_degrees"], dtype=np.float64) if "cal_degrees" in r_obj else None
+        cand_deg = np.array(r_obj["cand_degrees"], dtype=np.float64) if "cand_degrees" in r_obj else None
 
         cal_l = np.array(r_obj["cal_logits"], dtype=np.float64) / t_sc
         cand_l = np.array(r_obj["cand_logits"], dtype=np.float64) / t_sc
+
+        cp.update_density_ratio_weights(
+            cal_l, cal_g, cand_l, cand_g,
+            round_idx=t, cal_degrees=cal_deg, cand_degrees=cand_deg,
+        )
+        if t > 0 and not np.all(cp._cal_last_updated_round == 0):
+            max_cal_age_is_t = False
+
         snap = cp.calibrate_and_evaluate(
             cal_l, cal_y, cal_g, cand_l, cand_y, cand_g,
             round_idx=t, group_names=strata_names, cand_shift_weights=None,
@@ -78,6 +79,7 @@ def replay_trace_config(
             "ambiguous_count": snap.ambiguous_count,
             "avg_set_size": snap.avg_set_size,
             "q_global": snap.q_global,
+            "cal_weights": cp.cal_weights.tolist(),
             "under_cov_090": max(0.0, target_nominal - snap.empirical_coverage),
         })
     return {"rounds": round_rows, "all_cal_age_eq_t": max_cal_age_is_t}
@@ -121,7 +123,9 @@ def sweep_disease(disease: str, data: dict) -> dict:
         for gid, gn in strata_names.items():
             n_g_counts[gn].append(int((cg == gid).sum()))
         for p in traced_pols:
-            rep = replay_trace_config(data["per_seed"][s]["conformal_traces"][p], strata_names, False, 0.95, 0.10)
+            tr_p = data["per_seed"][s]["conformal_traces"][p]
+            base_gamma = float(tr_p.get("tv_gamma", 0.95))
+            rep = replay_trace_config(tr_p, strata_names, False, base_gamma, 0.10)
             all_age_eq_t = all_age_eq_t and rep["all_cal_age_eq_t"]
             online = data["per_seed"][s]["policies"][p]["rounds"]
             for rr, oo in zip(rep["rounds"], online):

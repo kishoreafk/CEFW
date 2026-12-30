@@ -40,6 +40,7 @@ from cefw_act.data.split_verifier import (
     deduplicate_by_key,
     verify_oracle_integrity,
 )
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -217,66 +218,114 @@ class RealT2Dv4Oracle:
         self.num_cal_genes = int(num_cal_genes)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
-        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
+        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache, overlay_cache=overlay_cache)
 
-    def _build(self, primekg_cache=None, gtex_cache=None) -> None:
-        ot = deduplicate_by_key(
-            pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
-            "targetId",
-            sort_by=["targetId", "score_2612", "score_2609"],
-            descending=[False, True, True],
-            name="ot_t2d_v4",
-        )
-        eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
-        pan = deduplicate_by_key(
-            pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
-            "gene_id",
-            name="pan_ukbb_t2d_v4",
-        )
-        gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
+    def _build(self, primekg_cache=None, gtex_cache=None, overlay_cache=None) -> None:
+        if overlay_cache is not None and overlay_cache.get("max_genes") == self.max_genes:
+            ov = overlay_cache
+        else:
+            ot = deduplicate_by_key(
+                pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
+                "targetId",
+                sort_by=["targetId", "score_2609"],
+                descending=[False, True],
+                name="ot_t2d_v4",
+            )
+            eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
+            pan = deduplicate_by_key(
+                pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
+                "gene_id",
+                name="pan_ukbb_t2d_v4",
+            )
+            gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
 
-        n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
-        n_gt1_csa = int((pan["csa_missing_frac"] > 1).sum())
-        pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
-        self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
+            n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
+            n_gt1_csa = int((pan["csa_missing_frac"] > 1).sum())
+            pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
+            clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-        common_ids = sorted(
-            set(ot["targetId"].to_list()) & set(eq["gene_id"].to_list()) & set(pan["gene_id"].to_list())
-        )
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
+            universe = select_temporal_gene_universe(
+                ot=ot,
+                eq=eq,
+                gn=gn,
+                obs_tissues=self.obs_tissues,
+                max_genes=self.max_genes,
+                ot_columns=[
+                    "targetId", "symbol", "score_2609", "score_2612",
+                    "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+                ],
+                pan=pan,
+                min_gnomad_genes=2500,
+            )
+            joined = universe.joined
+            assert_unique_keys(joined, "targetId", name="joined_t2d_v4")
 
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612"]
-        )
-        assert_unique_keys(ot_sub, "targetId", name="ot_sub_t2d_v4")
-        assert_unique_keys(eq_counts, "gene_id", name="eq_counts_t2d_v4")
-        assert_unique_keys(pan, "gene_id", name="pan_t2d_v4")
-        assert_unique_keys(gn_ens, "gene_id", name="gn_ens_t2d_v4")
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        assert_unique_keys(joined, "targetId", name="joined_t2d_v4")
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
+            gene_ids = universe.gene_ids
+            gene_symbols = universe.gene_symbols
+            gene_to_idx = universe.gene_to_idx
 
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+            csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+            score_2609 = np.nan_to_num(joined["score_2609"].to_numpy().astype(np.float32), nan=0.0)
+            score_2612 = np.nan_to_num(joined["score_2612"].to_numpy().astype(np.float32), nan=0.0)
+            is_new_2612 = (score_2609 == 0.0) & (score_2612 > 0.0)
+            has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+            has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+            has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+            thr_2612 = float(np.quantile(score_2612, 0.65))
+            thr_2609 = float(np.quantile(score_2609, 0.65))
+            true_label = (score_2612 >= thr_2612).astype(np.int64)
+            label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+
+            gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
+            eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
+            feat_base_raw = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)])
+
+            eq_f = eq.filter(pl.col("gene_id").is_in(gene_ids))
+            eq_agg = eq_f.group_by(["gene_id", "tissue"], maintain_order=True).agg([
+                pl.col("beta").mean().alias("mean_beta"),
+                pl.col("se").mean().alias("mean_se"),
+                pl.col("pip").max().alias("max_pip"),
+            ])
+
+            sh_eur_b = np.nan_to_num(joined["sh_eur_beta"].to_numpy().astype(np.float32), nan=0.0)
+            sh_eur_se = np.maximum(np.nan_to_num(joined["sh_eur_se"].to_numpy().astype(np.float32), nan=1.0), 0.05)
+            sh_csa_b = np.nan_to_num(joined["sh_csa_beta"].to_numpy().astype(np.float32), nan=0.0)
+            sh_csa_se = np.maximum(np.nan_to_num(joined["sh_csa_se"].to_numpy().astype(np.float32), nan=1.0), 0.05)
+            sh_conflict = np.nan_to_num(joined["sh_eur_csa_sign_conflict"].to_numpy().astype(np.int64), nan=0)
+
+            ov = {
+                "max_genes": self.max_genes,
+                "clipped_csa_outliers": clipped_csa_outliers,
+                "joined": joined,
+                "gene_ids": gene_ids,
+                "gene_symbols": gene_symbols,
+                "gene_to_idx": gene_to_idx,
+                "csa_miss": csa_miss,
+                "score_2609": score_2609,
+                "score_2612": score_2612,
+                "is_new_2612": is_new_2612,
+                "has_chembl_2612": has_chembl_2612,
+                "has_clinical_2612": has_clinical_2612,
+                "has_gwas_cs_2612": has_gwas_cs_2612,
+                "true_label": true_label,
+                "label_2609": label_2609,
+                "feat_base_raw": feat_base_raw,
+                "eq_agg": eq_agg,
+                "sh_eur_b": sh_eur_b,
+                "sh_eur_se": sh_eur_se,
+                "sh_csa_b": sh_csa_b,
+                "sh_csa_se": sh_csa_se,
+                "sh_conflict": sh_conflict,
+                "aligned_esm2_by_id": {},
+            }
+
+        self.overlay_cache = ov
+        self.clipped_csa_outliers = dict(ov["clipped_csa_outliers"])
+        self.gene_ids = list(ov["gene_ids"])
+        self.gene_symbols = list(ov["gene_symbols"])
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = ov["gene_to_idx"]
+        self.gene_to_idx = dict(ov["gene_to_idx"])
+        gene_to_idx = self.gene_to_idx
 
         g_perm = self.rng.permutation(self.num_genes)
         self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
@@ -541,8 +590,10 @@ class RealT2Dv4Oracle:
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self) -> None:
+    def assert_no_leakage(self, full_check: bool = False) -> None:
         verify_oracle_integrity(self, context="RealT2Dv4Oracle")
+        if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+            self._base_leakage_checked = True
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -559,9 +610,9 @@ class RealT2Dv4Oracle:
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
         if len(np.unique(query_ids)) != len(query_ids):
-            raise AssertionError("Duplicate query_ids in batch!")
+            raise AssertionError("Duplicate query_ids in batch.")
         if np.any(self._queried_mask[query_ids]):
-            raise AssertionError("Attempted to re-query already revealed edge!")
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs, betas, wits = self._oracle_outcome[query_ids], self._oracle_beta[query_ids], self._oracle_is_witness[query_ids]
         nn = outs != 0
@@ -632,54 +683,97 @@ class RealADv4Oracle:
         self.num_cal_genes = int(num_cal_genes)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
-        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
+        self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache, overlay_cache=overlay_cache)
 
-    def _build(self, primekg_cache=None, gtex_cache=None) -> None:
-        ot_v4 = self.ad_overlay_dir / "ot_ad_2609_2612_v4.parquet"
-        ot = deduplicate_by_key(
-            pl.read_parquet(ot_v4 if ot_v4.exists() else (self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")),
-            "targetId",
-            sort_by=["targetId", "score_2612", "score_2609"],
-            descending=[False, True, True],
-            name="ot_ad_v4",
-        )
-        self.ot_source_file = ot_v4.name if ot_v4.exists() else "ot_ad_2609_2612_merged.parquet"
-        eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
-        gn = pl.read_parquet(self.gnomad_path)
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
+    def _build(self, primekg_cache=None, gtex_cache=None, overlay_cache=None) -> None:
+        obs_t_set, hid_t_set = set(self.obs_tissues), set(self.heldout_tissues)
+        if overlay_cache is not None and overlay_cache.get("max_genes") == self.max_genes:
+            ov = overlay_cache
+        else:
+            ot_v4 = self.ad_overlay_dir / "ot_ad_2609_2612_v4.parquet"
+            ot = deduplicate_by_key(
+                pl.read_parquet(ot_v4 if ot_v4.exists() else (self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")),
+                "targetId",
+                sort_by=["targetId", "score_2609"],
+                descending=[False, True],
+                name="ot_ad_v4",
+            )
+            ot_source_file = ot_v4.name if ot_v4.exists() else "ot_ad_2609_2612_merged.parquet"
+            eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
+            gn = pl.read_parquet(self.gnomad_path)
+            universe = select_temporal_gene_universe(
+                ot=ot,
+                eq=eq,
+                gn=gn,
+                obs_tissues=self.obs_tissues,
+                max_genes=self.max_genes,
+                ot_columns=[
+                    "targetId", "symbol", "score_2609", "score_2612",
+                    "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+                ],
+                pan=None,
+                min_gnomad_genes=2500,
+            )
+            joined = universe.joined
+            assert_unique_keys(joined, "targetId", name="joined_ad_v4")
 
-        common_ids = sorted(set(ot["targetId"].to_list()) & set(eq["gene_id"].to_list()))
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
+            gene_ids = universe.gene_ids
+            gene_symbols = universe.gene_symbols
+            num_genes = len(gene_ids)
+            gene_to_idx = universe.gene_to_idx
 
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612"]
-        )
-        assert_unique_keys(ot_sub, "targetId", name="ot_sub_ad_v4")
-        assert_unique_keys(eq_counts, "gene_id", name="eq_counts_ad_v4")
-        assert_unique_keys(gn_ens, "gene_id", name="gn_ens_ad_v4")
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        assert_unique_keys(joined, "targetId", name="joined_ad_v4")
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
+            eq_f = eq.filter(pl.col("gene_id").is_in(gene_ids))
+            obs_t_counts = np.zeros(num_genes, dtype=np.int64)
+            for gid_s, _tn in eq_f.filter(pl.col("tissue").is_in(list(obs_t_set))).select(["gene_id", "tissue"]).unique().iter_rows():
+                obs_t_counts[gene_to_idx[gid_s]] += 1
 
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+            score_2609 = np.nan_to_num(joined["score_2609"].to_numpy().astype(np.float32), nan=0.0)
+            score_2612 = np.nan_to_num(joined["score_2612"].to_numpy().astype(np.float32), nan=0.0)
+            is_new_2612 = (score_2609 == 0.0) & (score_2612 > 0.0)
+            has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+            has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+            thr_2612 = float(np.quantile(score_2612, 0.65))
+            thr_2609 = float(np.quantile(score_2609, 0.65))
+            true_label = (score_2612 >= thr_2612).astype(np.int64)
+            label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+
+            gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
+            gn_mat = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in gn_cols])
+            feat_base_raw = np.column_stack([gn_mat, obs_t_counts.astype(np.float32)])
+
+            eq_agg = eq_f.group_by(["gene_id", "tissue"], maintain_order=True).agg([
+                pl.col("beta").mean().alias("mean_beta"),
+                pl.col("se").mean().alias("mean_se"),
+                pl.col("pip").max().alias("max_pip"),
+            ])
+
+            ov = {
+                "max_genes": self.max_genes,
+                "ot_source_file": ot_source_file,
+                "joined": joined,
+                "gene_ids": gene_ids,
+                "gene_symbols": gene_symbols,
+                "gene_to_idx": gene_to_idx,
+                "obs_t_counts": obs_t_counts,
+                "score_2609": score_2609,
+                "score_2612": score_2612,
+                "is_new_2612": is_new_2612,
+                "has_clinical_2612": has_clinical_2612,
+                "has_gwas_cs_2612": has_gwas_cs_2612,
+                "true_label": true_label,
+                "label_2609": label_2609,
+                "feat_base_raw": feat_base_raw,
+                "eq_agg": eq_agg,
+                "aligned_esm2_by_id": {},
+            }
+
+        self.overlay_cache = ov
+        self.ot_source_file = ov["ot_source_file"]
+        self.gene_ids = list(ov["gene_ids"])
+        self.gene_symbols = list(ov["gene_symbols"])
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = ov["gene_to_idx"]
+        self.gene_to_idx = dict(ov["gene_to_idx"])
+        gene_to_idx = self.gene_to_idx
 
         g_perm = self.rng.permutation(self.num_genes)
         self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
@@ -905,8 +999,10 @@ class RealADv4Oracle:
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self) -> None:
+    def assert_no_leakage(self, full_check: bool = False) -> None:
         verify_oracle_integrity(self, context="RealADv4Oracle")
+        if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+            self._base_leakage_checked = True
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -923,9 +1019,9 @@ class RealADv4Oracle:
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
         if len(np.unique(query_ids)) != len(query_ids):
-            raise AssertionError("Duplicate query_ids in batch!")
+            raise AssertionError("Duplicate query_ids in batch.")
         if np.any(self._queried_mask[query_ids]):
-            raise AssertionError("Attempted to re-query already revealed edge!")
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs, betas, wits = self._oracle_outcome[query_ids], self._oracle_beta[query_ids], self._oracle_is_witness[query_ids]
         nn = outs != 0

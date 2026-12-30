@@ -143,7 +143,7 @@ def main() -> int:
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-            forbidden_dst_genes=oracle.cand_genes,
+            forbidden_genes=forbidden_genes,
         )
         tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
         va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)

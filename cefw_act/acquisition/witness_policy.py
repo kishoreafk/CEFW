@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from scipy.special import erf
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.split_verifier import verify_query_targets_in_candidates
+from cefw_act.data.split_verifier import verify_disjoint_splits, verify_query_targets_in_candidates
 from cefw_act.data.synthetic_oracle import QueryPoolMetadata
 from cefw_act.models.baselines_wm import EMAGraphJEPA, VariationalEIGProxy
 from cefw_act.models.edit_world_model import CEFWWorldModel
@@ -49,52 +49,53 @@ def select_batch_with_eps_floor(
     temperature: float,
     rng: np.random.Generator,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Select B distinct query positions with exact policy probabilities pi_t(e) >= eps/|U_t|.
+    """Select B distinct query positions sequentially without replacement from pi_t.
 
-    Constructs the mixed distribution:
-        pi_t(e) = (1 - eps) * softmax(z_score / temp) + eps / |U_t|
-    and samples B items without replacement (with top-biased exploration floor).
-    Returns (selected_local_indices [B], exact_pi_t [B]).
+    At each step k over the remaining m_k available queries, constructs:
+        pi_step(e) = (1 - eps) * p_pol_rem(e) + eps / m_k
+    samples one query from pi_step, and records its exact draw probability
+    (guaranteed >= eps / m_k >= eps / |U_t|).
+    Returns (selected_local_indices [B], exact_draw_pi [B]).
     """
     m = len(scores)
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
 
+    eps = float(np.clip(eps_greedy, 0.0, 1.0))
     s = np.asarray(scores, dtype=np.float64)
-    s_std = np.std(s)
+    s_std = float(np.std(s))
     if s_std > 1e-10:
         s_norm = (s - s.max()) / max(s_std * temperature, 1e-6)
         s_norm = np.clip(s_norm, -30.0, 0.0)
-        p_pol = np.exp(s_norm)
-        p_pol /= p_pol.sum()
+        p_pol_base = np.exp(s_norm)
+        p_pol_base /= p_pol_base.sum()
     else:
-        p_pol = np.full(m, 1.0 / m, dtype=np.float64)
+        p_pol_base = np.full(m, 1.0 / m, dtype=np.float64)
 
-    pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
-    pi_t /= pi_t.sum()
+    available = np.ones(m, dtype=bool)
+    chosen = np.empty(b, dtype=np.int64)
+    chosen_pi = np.empty(b, dtype=np.float64)
 
-    # Exact greedy-plus-epsilon-floor selection: reserve floor slots uniformly at random,
-    # pick remaining slots deterministically by highest utility (exact inclusion probabilities recorded).
-    n_explore = int(round(b * eps_greedy))
-    if eps_greedy > 0 and n_explore == 0 and rng.random() < (b * eps_greedy):
-        n_explore = 1
-    n_exploit = b - n_explore
-
-    order = np.argsort(-s, kind="mergesort")
-    exploit_idx = order[:n_exploit]
-    if n_explore > 0:
-        rem = order[n_exploit:]
-        if len(rem) <= n_explore:
-            explore_idx = rem
+    for k in range(b):
+        avail_idx = np.where(available)[0]
+        m_k = len(avail_idx)
+        p_rem = p_pol_base[avail_idx]
+        p_rem_sum = float(p_rem.sum())
+        if p_rem_sum > 1e-15:
+            p_rem = p_rem / p_rem_sum
         else:
-            explore_idx = rng.choice(rem, size=n_explore, replace=False)
-        chosen = np.concatenate([exploit_idx, explore_idx]).astype(np.int64)
-    else:
-        chosen = exploit_idx.astype(np.int64)
+            p_rem = np.full(m_k, 1.0 / m_k, dtype=np.float64)
 
-    # Recorded single-draw policy probability (bounded below by eps_greedy / |U_t|)
-    chosen_pi = np.maximum(pi_t[chosen], eps_greedy / float(m))
+        pi_step = (1.0 - eps) * p_rem + eps / float(m_k)
+        pi_step /= pi_step.sum()
+
+        local_pos = int(rng.choice(m_k, p=pi_step))
+        pick = int(avail_idx[local_pos])
+        chosen[k] = pick
+        chosen_pi[k] = float(pi_step[local_pos])
+        available[pick] = False
+
     return chosen, chosen_pi
 
 
@@ -114,12 +115,19 @@ def score_cefw_act_queries(
     forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Batched 3-outcome world-model rollout computing Expected Conformal Ambiguity Reduction."""
-    verify_query_targets_in_candidates(
-        queries,
-        cand_genes,
-        forbidden_genes=forbidden_genes,
-        context="score_cefw_act_queries",
-    )
+    if forbidden_genes is not None:
+        verify_query_targets_in_candidates(
+            queries,
+            cand_genes,
+            forbidden_genes=forbidden_genes,
+            context="score_cefw_act_queries",
+        )
+    else:
+        verify_disjoint_splits(
+            {"cand_genes": cand_genes},
+            require_non_empty=False,
+            context="score_cefw_act_queries",
+        )
     wm.eval()
     m = len(queries)
     if m == 0:
@@ -354,88 +362,78 @@ def select_batch_greedy_diverse(
     rng: np.random.Generator,
     diversity_rho: float = 0.5,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Greedy submodular batch selection with per-gene diminishing returns rho^{c(v)} and eps floor.
+    """Stochastic submodular batch selection with per-gene diminishing returns rho^{c(v)} and eps floor.
 
-    Reserves n_explore uniform random floor slots (preserving exact pi_t(e) >= eps/|U_t|),
-    and greedily picks remaining slots multiplying utility by diversity_rho^{c(v)} where c(v)
-    is how many edges incident to gene v have already been selected in the current batch.
+    Samples B queries sequentially without replacement from the mixed distribution:
+        pi_step(e) = (1 - eps) * p_pol_step(e) + eps / m_k
+    where p_pol_step recomputes the softmax over remaining available queries after multiplying
+    scores of edges incident to already-selected gene v by diversity_rho^{c(v)}.
+    Returns (selected_local_indices [B], exact_draw_pi [B]) with exact_draw_pi >= eps / |U_t|.
     """
     m = len(scores)
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
 
-    s = np.nan_to_num(
-        np.asarray(scores, dtype=np.float64),
-        nan=-np.inf,
-        posinf=1e12,
-        neginf=-np.inf,
-    )
-    finite_mask = np.isfinite(s)
-    if np.any(finite_mask):
-        s_fin = s[finite_mask]
-        s_std = float(np.std(s_fin))
-        s_max = float(np.max(s_fin))
-        if np.isfinite(s_std) and s_std > 1e-10:
-            p_pol = np.zeros(m, dtype=np.float64)
-            s_norm = np.clip((s_fin - s_max) / max(s_std * temperature, 1e-6), -30.0, 0.0)
-            p_fin = np.exp(s_norm)
-            p_fin_sum = float(p_fin.sum())
-            if p_fin_sum > 0.0 and np.isfinite(p_fin_sum):
-                p_pol[finite_mask] = p_fin / p_fin_sum
-            else:
-                p_pol = np.full(m, 1.0 / m, dtype=np.float64)
-        else:
-            p_pol = np.zeros(m, dtype=np.float64)
-            p_pol[finite_mask] = 1.0 / float(np.sum(finite_mask))
-    else:
-        p_pol = np.full(m, 1.0 / m, dtype=np.float64)
-    pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
-    pi_t /= pi_t.sum()
-
-    n_explore = int(round(b * eps_greedy))
-    if eps_greedy > 0 and n_explore == 0 and rng.random() < (b * eps_greedy):
-        n_explore = 1
-    n_exploit = b - n_explore
+    eps = float(np.clip(eps_greedy, 0.0, 1.0))
+    s = np.asarray(scores, dtype=np.float64)
+    dst = np.asarray(dst_nodes, dtype=np.int64)
+    s_std = float(np.std(s))
 
     available = np.ones(m, dtype=bool)
+    eff_scores = s.copy()
     gene_counts: Dict[int, int] = {}
-    chosen: list = []
+    chosen = np.empty(b, dtype=np.int64)
+    chosen_pi = np.empty(b, dtype=np.float64)
 
-    if diversity_rho >= 1.0:
-        order = np.argsort(-s, kind="mergesort")
-        for idx in order[:n_exploit]:
-            ii = int(idx)
-            chosen.append(ii)
-            available[ii] = False
-    else:
-        eff_scores = s.copy()
-        for _ in range(n_exploit):
-            # Tie-break deterministically by index among available candidates
-            avail_idx = np.where(available)[0]
-            pick = int(avail_idx[int(np.argmax(eff_scores[avail_idx]))])
-            chosen.append(pick)
-            available[pick] = False
-            g = int(dst_nodes[pick])
+    for k in range(b):
+        avail_idx = np.where(available)[0]
+        m_k = len(avail_idx)
+        es = eff_scores[avail_idx]
+
+        if diversity_rho <= 0.0 and gene_counts:
+            suppressed = np.array([int(dst[i]) in gene_counts for i in avail_idx], dtype=bool)
+            active = ~suppressed
+            if np.any(active):
+                es_act = es[active]
+                scale_std = s_std if s_std > 1e-10 else float(np.std(es_act))
+                p_pol = np.zeros(m_k, dtype=np.float64)
+                if scale_std > 1e-10:
+                    s_norm = np.clip((es_act - es_act.max()) / max(scale_std * temperature, 1e-6), -30.0, 0.0)
+                    p_act = np.exp(s_norm)
+                    p_act /= p_act.sum()
+                else:
+                    p_act = np.full(int(active.sum()), 1.0 / float(active.sum()), dtype=np.float64)
+                p_pol[active] = p_act
+            else:
+                p_pol = np.full(m_k, 1.0 / m_k, dtype=np.float64)
+        else:
+            scale_std = s_std if s_std > 1e-10 else float(np.std(es))
+            if scale_std > 1e-10:
+                s_norm = np.clip((es - es.max()) / max(scale_std * temperature, 1e-6), -30.0, 0.0)
+                p_pol = np.exp(s_norm)
+                p_pol /= p_pol.sum()
+            else:
+                p_pol = np.full(m_k, 1.0 / m_k, dtype=np.float64)
+
+        pi_step = (1.0 - eps) * p_pol + eps / float(m_k)
+        pi_step /= pi_step.sum()
+
+        local_pos = int(rng.choice(m_k, p=pi_step))
+        pick = int(avail_idx[local_pos])
+        chosen[k] = pick
+        chosen_pi[k] = float(pi_step[local_pos])
+        available[pick] = False
+
+        if diversity_rho < 1.0:
+            g = int(dst[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
-            # Sign-safe decay for remaining edges touching gene g
             if diversity_rho > 0.0:
-                same_g = (dst_nodes == g) & available
-                eff_scores[same_g] = s[same_g] - (1.0 - (diversity_rho ** c_new)) * np.abs(s[same_g])
-            else:
-                eff_scores[(dst_nodes == g) & available] = -np.inf
+                same_g = (dst == g) & available
+                eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
 
-    if n_explore > 0:
-        rem = np.where(available)[0]
-        if len(rem) <= n_explore:
-            chosen.extend(rem.tolist())
-        else:
-            chosen.extend(rng.choice(rem, size=n_explore, replace=False).tolist())
-
-    chosen_arr = np.array(chosen, dtype=np.int64)
-    chosen_pi = np.maximum(pi_t[chosen_arr], eps_greedy / float(m))
-    return chosen_arr, chosen_pi
+    return chosen, chosen_pi
 
 
 @torch.no_grad()
@@ -457,8 +455,6 @@ def score_ecsc_queries(
     outcome_temp: float = 1.0,
     uniform_nonnull: bool = False,
     use_rem_var_only: bool = False,
-    *,
-    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -471,7 +467,6 @@ def score_ecsc_queries(
     verify_query_targets_in_candidates(
         queries,
         cand_genes,
-        forbidden_genes=forbidden_genes,
         context="score_ecsc_queries",
     )
     m = len(queries)
