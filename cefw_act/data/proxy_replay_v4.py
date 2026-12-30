@@ -1,8 +1,8 @@
 """Stage 3 v4 Zero-Leakage Replay Oracles (T2D + AD) with:
   1. Explicit relation separation:
-       - REL_GENE_GENE    = 0  (PrimeKG PPI — structural unsigned)
-       - REL_GENE_TISSUE  = 1  (eQTL Catalogue SuSiE — causal signed)
-       - REL_GENE_DISEASE = 2  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_TISSUE  = 0  (eQTL Catalogue SuSiE — causal signed)
+       - REL_GENE_DISEASE = 1  (Pan-UKBB EUR/CSA GWAS — causal signed)
+       - REL_GENE_GENE    = 2  (PrimeKG PPI — structural unsigned)
        - REL_GENE_CTX     = 3  (PrimeKG non-target disease/pathway/drug — structural unsigned)
      so ChannelDecoupledSignedHGT normalizes causal signed edges strictly by causal degree
      (never total PrimeKG degree), eliminating degree dilution.
@@ -21,6 +21,7 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_ad import (
     AD_EQTL_TO_GTEX_V10,
     AD_HELDOUT_TISSUES,
@@ -31,7 +32,6 @@ from cefw_act.data.proxy_replay_v3 import (
     EQTL_TO_GTEX_V10,
     HELDOUT_TISSUES_DEFAULT,
     OBS_TISSUES_DEFAULT,
-    _zscore_cols,
     load_gtex_v10_matrix,
     load_primekg_stripped_context,
 )
@@ -62,18 +62,14 @@ def load_esm2_lookup(esm2_dir: str | Path) -> Dict[str, np.ndarray]:
     return {g: emb[i] for i, g in enumerate(gids)}
 
 
-def fit_train_only_esm2_pca(
+def align_esm2_matrix(
     gene_ids: List[str],
-    train_genes: np.ndarray,
     esm2_map: Optional[Dict[str, np.ndarray]],
-    n_components: int = 32,
-    seed: int = 42,
-) -> Tuple[np.ndarray, float]:
-    """Compress ESM-2 650M embeddings via PCA-32 fit strictly on train_genes (zero leakage!)."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Align precomputed ESM-2 embeddings to gene_ids once as a float32 matrix + matched mask."""
     G = len(gene_ids)
-    if esm2_map is None or n_components <= 0:
-        return np.zeros((G, 0), dtype=np.float32), 0.0
-
+    if esm2_map is None or len(esm2_map) == 0:
+        return np.zeros((G, 0), dtype=np.float32), np.zeros(G, dtype=bool)
     sample_vec = next(iter(esm2_map.values()))
     D = int(sample_vec.shape[0])
     mat = np.zeros((G, D), dtype=np.float32)
@@ -83,6 +79,70 @@ def fit_train_only_esm2_pca(
         if v is not None:
             mat[i] = v.astype(np.float32)
             matched[i] = True
+    return mat, matched
+
+
+def _project_pca_gpu_lowrank(
+    Xc_tr: np.ndarray,
+    Xc_m: np.ndarray,
+    k: int,
+    seed: int,
+) -> Optional[np.ndarray]:
+    """Optional CUDA low-rank SVD projection matching train-only PCA; returns None to fall back to CPU."""
+    try:
+        import torch
+    except ImportError:
+        return None
+    if not torch.cuda.is_available():
+        return None
+    min_dim = min(int(Xc_tr.shape[0]), int(Xc_tr.shape[1]))
+    if k <= 0 or k >= min_dim:
+        return None
+    try:
+        device = torch.device("cuda")
+        torch.manual_seed(int(seed))
+        torch.cuda.manual_seed_all(int(seed))
+        A = torch.as_tensor(Xc_tr, dtype=torch.float32, device=device)
+        q = min(k + 8, min_dim)
+        U, _S, V = torch.svd_lowrank(A, q=q, niter=4)
+        U_k = U[:, :k]
+        V_k = V[:, :k]
+        # Deterministic sign convention (matches sklearn svd_flip on U)
+        max_abs_rows = torch.argmax(torch.abs(U_k), dim=0)
+        signs = torch.sign(U_k[max_abs_rows, torch.arange(k, device=device)])
+        signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+        V_k = V_k * signs.unsqueeze(0)
+        M = torch.as_tensor(Xc_m, dtype=torch.float32, device=device)
+        proj = (M @ V_k).detach().cpu().numpy().astype(np.float32)
+        if not np.all(np.isfinite(proj)):
+            return None
+        return proj
+    except Exception:
+        return None
+
+
+def fit_train_only_esm2_pca(
+    gene_ids: List[str],
+    train_genes: np.ndarray,
+    esm2_map: Optional[Dict[str, np.ndarray]],
+    n_components: int = 32,
+    seed: int = 42,
+    aligned_esm2: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    use_gpu: bool = True,
+) -> Tuple[np.ndarray, float]:
+    """Compress ESM-2 650M embeddings via PCA-32 fit strictly on train_genes (zero leakage!)."""
+    G = len(gene_ids)
+    if (esm2_map is None and aligned_esm2 is None) or n_components <= 0:
+        return np.zeros((G, 0), dtype=np.float32), 0.0
+
+    if aligned_esm2 is not None:
+        mat, matched = aligned_esm2
+        if mat.shape[0] != G or mat.shape[1] == 0:
+            return np.zeros((G, 0), dtype=np.float32), 0.0
+    else:
+        mat, matched = align_esm2_matrix(gene_ids, esm2_map)
+        if mat.shape[1] == 0:
+            return np.zeros((G, 0), dtype=np.float32), 0.0
 
     tr_matched = train_genes[matched[train_genes]]
     if len(tr_matched) < n_components + 5:
@@ -91,12 +151,19 @@ def fit_train_only_esm2_pca(
     mu = mat[tr_matched].mean(axis=0, keepdims=True)
     Xc_tr = mat[tr_matched] - mu
     k = min(n_components, Xc_tr.shape[0] - 1, Xc_tr.shape[1])
-    pca = PCA(n_components=k, random_state=seed)
-    pca.fit(Xc_tr)
 
     out = np.zeros((G, n_components), dtype=np.float32)
     m_idx = np.where(matched)[0]
-    proj_m = pca.transform(mat[m_idx] - mu).astype(np.float32)
+    Xc_m = mat[m_idx] - mu
+
+    proj_m: Optional[np.ndarray] = None
+    if use_gpu:
+        proj_m = _project_pca_gpu_lowrank(Xc_tr, Xc_m, k, seed)
+    if proj_m is None:
+        pca = PCA(n_components=k, random_state=seed)
+        pca.fit(Xc_tr)
+        proj_m = pca.transform(Xc_m).astype(np.float32)
+
     # Standardize strictly using train_genes matched statistics (unmatched stay at 0 = train mean!)
     tr_pos_in_m = np.isin(m_idx, tr_matched)
     p_mu = proj_m[tr_pos_in_m].mean(axis=0, keepdims=True)
@@ -107,11 +174,7 @@ def fit_train_only_esm2_pca(
 
 
 def _zscore_train_only(x: np.ndarray, train_idx: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mu = x[train_idx].mean(axis=0, keepdims=True)
-    sd = x[train_idx].std(axis=0, keepdims=True)
-    sd = np.where(sd < 1e-6, 1.0, sd)
-    return np.clip((x - mu) / sd, -6.0, 6.0).astype(np.float32)
+    return zscore_train_only(x, train_idx)
 
 
 class RealT2Dv4Oracle:
@@ -130,6 +193,7 @@ class RealT2Dv4Oracle:
         num_cal_genes: int = 500,
         primekg_cache: Optional[dict] = None,
         gtex_cache: Optional[Tuple[np.ndarray, List[str], Dict[str, int]]] = None,
+        overlay_cache: Optional[dict] = None,
     ):
         self.overlay_dir = Path(overlay_dir)
         self.primekg_dir = Path(primekg_dir)
@@ -158,30 +222,28 @@ class RealT2Dv4Oracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        universe = select_temporal_gene_universe(
+        joined = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=pan,
             min_gnomad_genes=2500,
         )
-        joined = universe.joined
-        self.gene_ids = universe.gene_ids
-        self.gene_symbols = universe.gene_symbols
-        self.num_genes = len(self.gene_ids)
-        self.gene_to_idx = universe.gene_to_idx
-        gene_to_idx = self.gene_to_idx
 
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        self.gene_ids = joined["targetId"].to_list()
+        self.gene_symbols = joined["symbol"].to_list()
+        self.num_genes = len(self.gene_ids)
+        gene_to_idx = ov["gene_to_idx"]
+
+        self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(
+            self.num_genes, self.num_candidates, self.num_cal_genes, self.rng
+        )
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -190,23 +252,38 @@ class RealT2Dv4Oracle:
             gtex_mat, gtex_tissues, t_to_col = load_gtex_v10_matrix(self.gtex_path, self.gene_ids)
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
+        self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
-        # Train-only GTEx PCA-16 across 68 tissues + gene PCA-8
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        tissue_pca_all = _zscore_cols(PCA(n_components=n_comp, random_state=self.seed).fit_transform(X_t_c).astype(np.float32))
-        pca_g = PCA(n_components=8, random_state=self.seed).fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_train_only(pca_g.transform(gtex_mat).astype(np.float32), self.train_genes)
-
-        expr_probs = np.maximum(gtex_mat, 0.0)
-        expr_denom = expr_probs.sum(axis=1, keepdims=True)
-        expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_train_only((expr_w @ tissue_pca_all).astype(np.float32), self.train_genes)
+        # Train-only & observed-tissue-only GTEx PCA-16 + gene PCA-8
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+            gtex_mat=gtex_mat,
+            gtex_tissues=gtex_tissues,
+            t_to_col=t_to_col,
+            train_genes=self.train_genes,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            eqtl_to_gtex=EQTL_TO_GTEX_V10,
+            seed=self.seed,
+            tissue_pca_dim=16,
+            gene_pca_dim=8,
+        )
 
         # Train-only ESM-2 650M PCA-32 (0 GB extra VRAM during GNN training!)
+        aligned_esm2 = None
+        if self.esm2_map is not None and self.esm2_pca_dim > 0:
+            esm2_key = id(self.esm2_map)
+            aligned_cache = ov.setdefault("aligned_esm2_by_id", {})
+            aligned_esm2 = aligned_cache.get(esm2_key)
+            if aligned_esm2 is None:
+                aligned_esm2 = align_esm2_matrix(self.gene_ids, self.esm2_map)
+                aligned_cache[esm2_key] = aligned_esm2
         esm2_pca, esm2_cov = fit_train_only_esm2_pca(
-            self.gene_ids, self.train_genes, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
+            self.gene_ids,
+            self.train_genes,
+            self.esm2_map,
+            n_components=self.esm2_pca_dim,
+            seed=self.seed,
+            aligned_esm2=aligned_esm2,
         )
         self.esm2_coverage = round(esm2_cov, 4)
 
@@ -225,8 +302,9 @@ class RealT2Dv4Oracle:
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        self.node_ancestry[:self.num_genes] = (csa_miss <= csa_med).astype(np.int64)
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         for t in self.heldout_tissues:
             if "islet" in t or "pancreas" in t:
@@ -241,10 +319,8 @@ class RealT2Dv4Oracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, _thr_2612 = train_only_quantile_labels(score_2612, self.train_genes, 0.65)
+        self.label_2609, _thr_2609 = train_only_quantile_labels(score_2609, self.train_genes, 0.65)
 
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
@@ -255,6 +331,7 @@ class RealT2Dv4Oracle:
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
         core_dim = 17 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
         self.node_features[:self.num_genes, :17] = feat_base_z
@@ -282,7 +359,7 @@ class RealT2Dv4Oracle:
             pl.col("beta").mean().alias("mean_beta"),
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -308,11 +385,11 @@ class RealT2Dv4Oracle:
                 hid_anc.append(anc); hid_sign.append(sgn); hid_beta.append(bt)
                 hid_edge_keys.add((tid, gid, REL_GENE_TISSUE, anc))
 
-        sh_eur_b = np.nan_to_num(joined["sh_eur_beta"].to_numpy().astype(np.float32), nan=0.0)
-        sh_eur_se = np.maximum(np.nan_to_num(joined["sh_eur_se"].to_numpy().astype(np.float32), nan=1.0), 0.05)
-        sh_csa_b = np.nan_to_num(joined["sh_csa_beta"].to_numpy().astype(np.float32), nan=0.0)
-        sh_csa_se = np.maximum(np.nan_to_num(joined["sh_csa_se"].to_numpy().astype(np.float32), nan=1.0), 0.05)
-        sh_conflict = np.nan_to_num(joined["sh_eur_csa_sign_conflict"].to_numpy().astype(np.int64), nan=0)
+        sh_eur_b = ov["sh_eur_b"]
+        sh_eur_se = ov["sh_eur_se"]
+        sh_csa_b = ov["sh_csa_b"]
+        sh_csa_se = ov["sh_csa_se"]
+        sh_conflict = ov["sh_conflict"]
 
         for gid in range(self.num_genes):
             eb = float(sh_eur_b[gid])
@@ -352,26 +429,25 @@ class RealT2Dv4Oracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        for cid, glist in ctx_genes.items():
-            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
-        m_eur = (self.obs_edges_0.src == self.eur_panel_id) & (self.obs_edges_0.dst < self.num_genes)
-        if m_eur.sum() > 0:
-            self.node_features[self.eur_panel_id, :31] = self.node_features[self.obs_edges_0.dst[m_eur], :31].mean(axis=0)
-            if self.esm2_pca_dim > 0:
-                self.node_features[self.eur_panel_id, 47:core_dim] = self.node_features[self.obs_edges_0.dst[m_eur], 47:core_dim].mean(axis=0)
-        for t_name in self.obs_tissues:
-            nid = tissue_to_nid[t_name]
-            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
-            if m_t.sum() > 0:
-                self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
-                if self.esm2_pca_dim > 0:
-                    self.node_features[nid, 47:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 47:core_dim].mean(axis=0)
-        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
-        for t_name in self.heldout_tissues:
-            self.node_features[tissue_to_nid[t_name], :23] = train_mean_23
-
-        obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.train_genes,
+            num_genes=self.num_genes,
+            core_dim=core_dim,
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=23,
+            ctx_genes=ctx_genes,
+            eur_panel_id=self.eur_panel_id,
+            eur_core_end=31,
+            esm2_start=47,
+            esm2_pca_dim=self.esm2_pca_dim,
+            gtex_mat=gtex_mat,
+            t_to_col=t_to_col,
+            eqtl_to_gtex=EQTL_TO_GTEX_V10,
+        )
 
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
         self.full_cand_hidden_edges = EdgeArray(
@@ -394,7 +470,8 @@ class RealT2Dv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:
@@ -422,22 +499,51 @@ class RealT2Dv4Oracle:
         self._oracle_is_witness = np.array(q_wit, dtype=bool)[perm]
         self._queried_mask = np.zeros(len(q_src), dtype=bool)
         self.round_idx = 0
-        self.assert_no_leakage()
+        self._obs_keys_0 = set(zip(
+            self.obs_edges_0.src.tolist(), self.obs_edges_0.dst.tolist(),
+            self.obs_edges_0.rel_type.tolist(), self.obs_edges_0.ancestry.tolist(),
+        ))
+        self._q_keys = list(zip(
+            self._q_src.tolist(), self._q_dst.tolist(),
+            self._q_rel.tolist(), self._q_anc.tolist(),
+        ))
+        self._obs_keys_added: set = set()
+        self._base_leakage_checked = False
+        self.assert_no_leakage(full_check=True)
 
     def reset_closed_loop(self) -> None:
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
         self._queried_mask = np.zeros(len(self._q_src), dtype=bool)
+        self._obs_keys_added.clear()
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self) -> None:
-        obs_keys = set(zip(
-            self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
-            self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
-        ))
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in T2D v4: {key}"
+    def assert_no_leakage(self, full_check: bool = False) -> None:
+        if full_check:
+            obs_keys = set(zip(
+                self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
+                self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
+            ))
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in obs_keys, f"LEAKAGE DETECTED in T2D v4: {key}"
+            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+                self._base_leakage_checked = True
+            return
+
+        if not self._base_leakage_checked:
+            obs_keys = self._obs_keys_0 if not self._obs_keys_added else (self._obs_keys_0 | self._obs_keys_added)
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in obs_keys, f"LEAKAGE DETECTED in T2D v4: {key}"
+            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+                self._base_leakage_checked = True
+            return
+
+        if self._obs_keys_added:
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in self._obs_keys_added, f"LEAKAGE DETECTED in T2D v4: {key}"
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -464,6 +570,11 @@ class RealT2Dv4Oracle:
             sign=outs[nn].astype(np.float32), beta=betas[nn].astype(np.float32),
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
+        if len(new_edges) > 0:
+            self._obs_keys_added.update(zip(
+                new_edges.src.tolist(), new_edges.dst.tolist(),
+                new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
+            ))
         self.round_idx += 1
         return new_edges, {
             "num_queried": int(len(query_ids)),
@@ -502,6 +613,7 @@ class RealADv4Oracle:
         num_cal_genes: int = 500,
         primekg_cache: Optional[dict] = None,
         gtex_cache: Optional[Tuple[np.ndarray, List[str], Dict[str, int]]] = None,
+        overlay_cache: Optional[dict] = None,
     ):
         self.ad_overlay_dir = Path(ad_overlay_dir)
         self.gnomad_path = Path(gnomad_path)
@@ -526,30 +638,28 @@ class RealADv4Oracle:
         self.ot_source_file = ot_v4.name if ot_v4.exists() else "ot_ad_2609_2612_merged.parquet"
         eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
         gn = pl.read_parquet(self.gnomad_path)
-        universe = select_temporal_gene_universe(
+        joined = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=None,
             min_gnomad_genes=2500,
         )
-        joined = universe.joined
-        self.gene_ids = universe.gene_ids
-        self.gene_symbols = universe.gene_symbols
-        self.num_genes = len(self.gene_ids)
-        self.gene_to_idx = universe.gene_to_idx
-        gene_to_idx = self.gene_to_idx
 
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        self.gene_ids = joined["targetId"].to_list()
+        self.gene_symbols = joined["symbol"].to_list()
+        self.num_genes = len(self.gene_ids)
+        gene_to_idx = ov["gene_to_idx"]
+
+        self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(
+            self.num_genes, self.num_candidates, self.num_cal_genes, self.rng
+        )
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_ad_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -558,21 +668,36 @@ class RealADv4Oracle:
             gtex_mat, gtex_tissues, t_to_col = load_gtex_v10_matrix(self.gtex_path, self.gene_ids)
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
+        self.gtex_cache = (gtex_mat, gtex_tissues, t_to_col)
 
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        tissue_pca_all = _zscore_cols(PCA(n_components=n_comp, random_state=self.seed).fit_transform(X_t_c).astype(np.float32))
-        pca_g = PCA(n_components=8, random_state=self.seed).fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_train_only(pca_g.transform(gtex_mat).astype(np.float32), self.train_genes)
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16 = fit_inductive_gtex_features(
+            gtex_mat=gtex_mat,
+            gtex_tissues=gtex_tissues,
+            t_to_col=t_to_col,
+            train_genes=self.train_genes,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            eqtl_to_gtex=AD_EQTL_TO_GTEX_V10,
+            seed=self.seed,
+            tissue_pca_dim=16,
+            gene_pca_dim=8,
+        )
 
-        expr_probs = np.maximum(gtex_mat, 0.0)
-        expr_denom = expr_probs.sum(axis=1, keepdims=True)
-        expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_train_only((expr_w @ tissue_pca_all).astype(np.float32), self.train_genes)
-
+        aligned_esm2 = None
+        if self.esm2_map is not None and self.esm2_pca_dim > 0:
+            esm2_key = id(self.esm2_map)
+            aligned_cache = ov.setdefault("aligned_esm2_by_id", {})
+            aligned_esm2 = aligned_cache.get(esm2_key)
+            if aligned_esm2 is None:
+                aligned_esm2 = align_esm2_matrix(self.gene_ids, self.esm2_map)
+                aligned_cache[esm2_key] = aligned_esm2
         esm2_pca, esm2_cov = fit_train_only_esm2_pca(
-            self.gene_ids, self.train_genes, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
+            self.gene_ids,
+            self.train_genes,
+            self.esm2_map,
+            n_components=self.esm2_pca_dim,
+            seed=self.seed,
+            aligned_esm2=aligned_esm2,
         )
         self.esm2_coverage = round(esm2_cov, 4)
 
@@ -590,50 +715,43 @@ class RealADv4Oracle:
 
         obs_t_set, hid_t_set = set(self.obs_tissues), set(self.heldout_tissues)
         eq_f = eq.filter(pl.col("gene_id").is_in(self.gene_ids))
-        obs_t_counts = np.zeros(self.num_genes, dtype=np.int64)
-        for gid_s, _tn in eq_f.filter(pl.col("tissue").is_in(list(obs_t_set))).select(["gene_id", "tissue"]).unique().iter_rows():
-            obs_t_counts[gene_to_idx[gid_s]] += 1
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (obs_t_counts <= 1).astype(np.int64)
         for t in self.heldout_tissues:
             self.node_ancestry[tissue_to_nid[t]] = ANC_SAS
 
-        score_2609 = np.nan_to_num(joined["score_2609"].to_numpy().astype(np.float32), nan=0.0)
-        score_2612 = np.nan_to_num(joined["score_2612"].to_numpy().astype(np.float32), nan=0.0)
-        self.score_2609 = score_2609
-        self.score_2612 = score_2612
-        self.is_new_2612 = (score_2609 == 0.0) & (score_2612 > 0.0)
+        self.score_2609 = ov["score_2609"].copy()
+        self.score_2612 = ov["score_2612"].copy()
+        self.is_new_2612 = ov["is_new_2612"].copy()
         # Fixed clinical_2612 (captures clinical_precedence curated + electronic mechanisms!)
-        self.has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
+        self.has_clinical_2612 = ov["has_clinical_2612"].copy()
         self.has_chembl_2612 = self.has_clinical_2612
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, _thr_2612 = train_only_quantile_labels(score_2612, self.train_genes, 0.65)
+        self.label_2609, _thr_2609 = train_only_quantile_labels(score_2609, self.train_genes, 0.65)
 
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         gn_mat = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in gn_cols])
-        feat_base_z = _zscore_train_only(np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]), self.train_genes)
+        feat_base_z = _zscore_train_only(gn_mat, self.train_genes)
         pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
 
         core_dim = 10 + 6 + 8 + 16 + self.esm2_pca_dim
+        self.core_dim = core_dim
         self.feature_dim = core_dim + 5
         self.node_features = np.zeros((self.num_nodes, self.feature_dim), dtype=np.float32)
-        self.node_features[:self.num_genes, :10] = feat_base_z
-        self.node_features[:self.num_genes, 10:16] = pkg_deg_z
-        self.node_features[:self.num_genes, 16:24] = gene_expr_pca8
-        self.node_features[:self.num_genes, 24:40] = gene_t_pca16
+        self.node_features[:self.num_genes, :9] = feat_base_z
+        self.node_features[:self.num_genes, 9:15] = pkg_deg_z
+        self.node_features[:self.num_genes, 15:23] = gene_expr_pca8
+        self.node_features[:self.num_genes, 23:39] = gene_t_pca16
         if self.esm2_pca_dim > 0:
-            self.node_features[:self.num_genes, 40:core_dim] = esm2_pca
+            self.node_features[:self.num_genes, 39:core_dim] = esm2_pca
 
         for t_name in self.all_tissues:
             nid = tissue_to_nid[t_name]
-            self.node_features[nid, 24:40] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
+            self.node_features[nid, 23:39] = tissue_pca_all[t_to_col[AD_EQTL_TO_GTEX_V10[t_name]]]
             if "ROSMAP" in t_name:
-                self.node_features[nid, 16] = 0.25
+                self.node_features[nid, 15] = 0.25
             elif "OneK1K" in t_name:
-                self.node_features[nid, 16] = -0.25
+                self.node_features[nid, 15] = -0.25
 
         for i in range(self.num_nodes):
             self.node_features[i, core_dim + self.node_type[i]] = 1.0
@@ -643,7 +761,7 @@ class RealADv4Oracle:
             pl.col("beta").mean().alias("mean_beta"),
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -689,18 +807,23 @@ class RealADv4Oracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        for cid, glist in ctx_genes.items():
-            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
-        for t_name in self.obs_tissues:
-            nid = tissue_to_nid[t_name]
-            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
-            if m_t.sum() > 0:
-                self.node_features[nid, :16] = self.node_features[self.obs_edges_0.dst[m_t], :16].mean(axis=0)
-                if self.esm2_pca_dim > 0:
-                    self.node_features[nid, 40:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 40:core_dim].mean(axis=0)
-        train_mean_16 = self.node_features[self.train_genes, :16].mean(axis=0)
-        for t_name in self.heldout_tissues:
-            self.node_features[tissue_to_nid[t_name], :16] = train_mean_16
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.train_genes,
+            num_genes=self.num_genes,
+            core_dim=core_dim,
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=16,
+            ctx_genes=ctx_genes,
+            esm2_start=40,
+            esm2_pca_dim=self.esm2_pca_dim,
+            gtex_mat=gtex_mat,
+            t_to_col=t_to_col,
+            eqtl_to_gtex=AD_EQTL_TO_GTEX_V10,
+        )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
@@ -723,7 +846,8 @@ class RealADv4Oracle:
             q_src.append(int(s)); q_dst.append(int(d)); q_rel.append(int(r)); q_anc.append(int(a))
             q_out.append(1 if sg >= 0 else -1); q_beta.append(float(bt)); q_wit.append(is_w)
 
-        n_null = int(round(len(q_src) * 0.30))
+        null_ratio = 0.30
+        n_null = int(round(len(q_src) * null_ratio / (1.0 - null_ratio)))
         null_added, attempts = 0, 0
         used_q = set(zip(q_src, q_dst, q_rel, q_anc))
         while null_added < n_null and attempts < n_null * 20:
@@ -751,22 +875,51 @@ class RealADv4Oracle:
         self._oracle_is_witness = np.array(q_wit, dtype=bool)[perm]
         self._queried_mask = np.zeros(len(q_src), dtype=bool)
         self.round_idx = 0
-        self.assert_no_leakage()
+        self._obs_keys_0 = set(zip(
+            self.obs_edges_0.src.tolist(), self.obs_edges_0.dst.tolist(),
+            self.obs_edges_0.rel_type.tolist(), self.obs_edges_0.ancestry.tolist(),
+        ))
+        self._q_keys = list(zip(
+            self._q_src.tolist(), self._q_dst.tolist(),
+            self._q_rel.tolist(), self._q_anc.tolist(),
+        ))
+        self._obs_keys_added: set = set()
+        self._base_leakage_checked = False
+        self.assert_no_leakage(full_check=True)
 
     def reset_closed_loop(self) -> None:
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
         self._queried_mask = np.zeros(len(self._q_src), dtype=bool)
+        self._obs_keys_added.clear()
         self.round_idx = 0
         self.assert_no_leakage()
 
-    def assert_no_leakage(self) -> None:
-        obs_keys = set(zip(
-            self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
-            self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
-        ))
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in AD v4: {key}"
+    def assert_no_leakage(self, full_check: bool = False) -> None:
+        if full_check:
+            obs_keys = set(zip(
+                self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
+                self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
+            ))
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in obs_keys, f"LEAKAGE DETECTED in AD v4: {key}"
+            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+                self._base_leakage_checked = True
+            return
+
+        if not self._base_leakage_checked:
+            obs_keys = self._obs_keys_0 if not self._obs_keys_added else (self._obs_keys_0 | self._obs_keys_added)
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in obs_keys, f"LEAKAGE DETECTED in AD v4: {key}"
+            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+                self._base_leakage_checked = True
+            return
+
+        if self._obs_keys_added:
+            for i in np.where(~self._queried_mask)[0]:
+                key = self._q_keys[int(i)]
+                assert key not in self._obs_keys_added, f"LEAKAGE DETECTED in AD v4: {key}"
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -793,6 +946,11 @@ class RealADv4Oracle:
             sign=outs[nn].astype(np.float32), beta=betas[nn].astype(np.float32),
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
+        if len(new_edges) > 0:
+            self._obs_keys_added.update(zip(
+                new_edges.src.tolist(), new_edges.dst.tolist(),
+                new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
+            ))
         self.round_idx += 1
         return new_edges, {
             "num_queried": int(len(query_ids)),
