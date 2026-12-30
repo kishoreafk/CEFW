@@ -77,12 +77,18 @@ from cefw_act.models.edit_world_model import (
     train_cefw_ensemble,
     train_cefw_world_model,
 )
+from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
     _sigmoid_np,
     _softmax_np,
-    audit_u0_per_study,
     compute_3class_cal_metrics,
+    fit_loto_outcome_temp_matched,
+)
+from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
+from cefw_act.scripts.run_g2_g3_surgical import (
+    audit_u0_per_study,
     fit_scorer_temperature,
 )
 from cefw_act.scripts.run_v4_gates import (
@@ -126,6 +132,18 @@ class MaskedEgoCacheProxy:
 
     def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
         return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
+
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
+
+    def clone(self):
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
 
     def add_edges(self, new_edges):
         return self._base.add_edges(new_edges)
@@ -185,11 +203,7 @@ def fit_loto_outcome_temp_matched(
     ancs = obs.ancestry[cand_idx]
     o_pos = np.where(obs.sign[cand_idx] >= 0, 1, -1).astype(np.int64)
 
-    xv_pos = np.stack(
-        [ego_wm.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
+    xv_pos = ego_wm.get_masked_summaries(dsts, srcs, rels, ancs)
     xu_pos = ego_wm.get_ego_summaries(srcs.tolist())
 
     obs_key_set = set(zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist()))
@@ -246,6 +260,8 @@ def fit_loto_outcome_temp_matched(
         m = CEFWProbabilisticMember(
             ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
         ).to(device)
+        loto_obs_r, loto_obs_a = compute_observed_support(all_rel[tr_m], all_anc[tr_m], num_rel_types=4, num_ancestries=2)
+        m.set_observed_support(loto_obs_r, loto_obs_a)
         opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
         xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
         xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
@@ -268,6 +284,7 @@ def fit_loto_outcome_temp_matched(
                 (loss_ce + 0.5 * loss_vic).backward()
                 torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
                 opt.step()
+                m.zero_unobserved_residuals()
         m.eval()
         with torch.no_grad():
             l_va = m.predict_outcome_logits(
@@ -324,10 +341,11 @@ def run_locked_episode(
     diversity_rho: float = 0.5,
     primary_gamma: float = 0.80,
     save_trace: bool = False,
+    ego_raw_0=None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
-    ego_raw = make_ego_cache(oracle, cfg)
+    ego_raw = ego_raw_0.clone() if ego_raw_0 is not None else make_ego_cache(oracle, cfg, device=device)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 
     go_model = VariationalEIGProxy(ego_dim=ego_raw.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
@@ -341,9 +359,10 @@ def run_locked_episode(
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -360,6 +379,12 @@ def run_locked_episode(
 
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, y_2612, cand_groups,
@@ -370,6 +395,7 @@ def run_locked_episode(
     if save_trace:
         trace = {
             "T_scorer": round(float(t_scorer), 5),
+            "tv_gamma": round(float(primary_gamma), 5),
             "cal_gene_ids": oracle.cal_genes.astype(int).tolist(),
             "cal_y": oracle.label_2609[oracle.cal_genes].astype(int).tolist(),
             "cand_y": y_2612.astype(int).tolist(),
@@ -379,6 +405,11 @@ def run_locked_episode(
                 "round": 0,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [],
                 "pi_sel": [],
             }],
@@ -534,9 +565,18 @@ def run_locked_episode(
                 steps=8, device=device, xv_post=post_xv,
             )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, y_2612, cand_groups,
@@ -549,6 +589,11 @@ def run_locked_episode(
                 "round": t,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [int(x) for x in info["dst_genes"]],
                 "pi_sel": [round(float(x), 6) for x in pi_sel],
             })
@@ -620,7 +665,8 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
@@ -630,7 +676,7 @@ def main() -> int:
             torch.cuda.manual_seed_all(seed)
 
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
-        ego_raw_0 = make_ego_cache(oracle, cfg)
+        ego_raw_0 = make_ego_cache(oracle, cfg, device=device)
         ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
 
         scorer = ChannelDecoupledSignedHGT(
@@ -654,12 +700,14 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
-        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
+        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with multi-relation + TISSUE-MATCHED neg_null!
         tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_raw_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+            max_pos_edges=4000, neg_null_ratio=0.30, target_rel_types=CAUSAL_REL_TYPES,
+            tissue_matched_neg=True,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
@@ -669,22 +717,33 @@ def main() -> int:
         t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
             oracle, ego_wm_0, allowed, cfg["world_model"], device,
             seed=seed, loto_epochs=args.loto_epochs, tissue_matched_neg=True,
+            forbidden_genes=forbidden_genes,
         )
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
         det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        det_wm, det_val = train_cefw_world_model(det_wm, tr_wm, va_wm, cfg["world_model"], device)
+        det_wm, det_val = train_cefw_world_model(
+            det_wm, tr_wm, va_wm, cfg["world_model"], device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_wm, cfg["jepa_baseline"], device)
+        jepa, jepa_val = train_ema_jepa_baseline(
+            jepa, tr_wm, va_wm, cfg["jepa_baseline"], device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
+        )
 
         go_model = VariationalEIGProxy(ego_dim=ego_raw_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
         go_model = train_go_cbed_proxy(
             go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
             oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+            observed_rels=obs_rels, observed_ancestries=obs_ancs,
         )
         go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
@@ -701,6 +760,7 @@ def main() -> int:
                 device=device, seed=seed, zero_cols=zero_cols,
                 diversity_rho=args.diversity_rho, primary_gamma=args.primary_gamma,
                 save_trace=(pol in trace_pols),
+                ego_raw_0=ego_raw_0,
             )
             pol_res[pol] = ep
             if tr is not None:

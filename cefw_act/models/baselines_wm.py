@@ -21,7 +21,9 @@ from cefw_act.models.edit_world_model import (
     compute_effective_rank,
     compute_retrieval_recall_at_k,
     outcome_val_to_idx,
+    prepare_val_tensors,
 )
+from cefw_act.models.factorized import FactorizedEmbedding, compute_train_data_support
 
 
 class EMAGraphJEPA(nn.Module):
@@ -39,6 +41,8 @@ class EMAGraphJEPA(nn.Module):
         super().__init__()
         self.ema_momentum = ema_momentum
         self.embed_dim = embed_dim
+        self.num_rel_types = num_rel_types
+        self.num_ancestries = num_ancestries
         self.encoder = nn.Sequential(
             nn.Linear(ego_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -64,6 +68,21 @@ class EMAGraphJEPA(nn.Module):
         # Frozen linear readout probes (fit post-hoc on frozen JEPA embeddings)
         self.probe_delta = nn.Linear(embed_dim, 1)
         self.probe_outcome = nn.Linear(embed_dim * 2 + 16 + 8, 3)
+
+    def set_observed_support(
+        self,
+        observed_rels: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+        observed_ancestries: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+    ) -> None:
+        if observed_rels is not None:
+            self.rel_emb.set_observed_mask(observed_rels)
+        if observed_ancestries is not None:
+            self.anc_emb.set_observed_mask(observed_ancestries)
+
+    @torch.no_grad()
+    def zero_unobserved_residuals(self) -> None:
+        self.rel_emb.zero_unobserved_residuals()
+        self.anc_emb.zero_unobserved_residuals()
 
     @torch.no_grad()
     def update_ema(self) -> None:
@@ -98,6 +117,8 @@ def train_ema_jepa_baseline(
     val_data: Dict[str, np.ndarray],
     cfg: dict,
     device: torch.device,
+    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
+    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
 ) -> Tuple[EMAGraphJEPA, dict]:
     """Train EMA Graph-JEPA strictly via latent MSE (no VICReg, no logit-shift anchor)."""
     model = model.to(device)
@@ -136,6 +157,7 @@ def train_ema_jepa_baseline(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(enc_params, 2.0)
             opt.step()
+            model.zero_unobserved_residuals()
             model.update_ema()
 
     # Fit linear readout probes post-hoc on FROZEN JEPA representation
@@ -167,8 +189,9 @@ def train_ema_jepa_baseline(
         (l1 + l2).backward()
         probe_opt.step()
 
+    val_tensors = prepare_val_tensors(val_data, device)
     model.eval()
-    metrics = evaluate_ema_jepa(model, val_data, device)
+    metrics = evaluate_ema_jepa(model, val_data, device, val_tensors=val_tensors)
     return model, metrics
 
 
@@ -177,12 +200,14 @@ def evaluate_ema_jepa(
     model: EMAGraphJEPA,
     val_data: Dict[str, np.ndarray],
     device: torch.device,
+    val_tensors: Optional[Dict[str, torch.Tensor]] = None,
 ) -> dict:
     model.eval()
-    vxv = torch.from_numpy(val_data["cls_xv"]).to(device)
-    vxu = torch.from_numpy(val_data["cls_xu"]).to(device)
-    vrel = torch.from_numpy(val_data["cls_rel"]).to(device)
-    vanc = torch.from_numpy(val_data["cls_anc"]).to(device)
+    vt = val_tensors if val_tensors is not None else prepare_val_tensors(val_data, device)
+    vxv = vt["cls_xv"]
+    vxu = vt["cls_xu"]
+    vrel = vt["cls_rel"]
+    vanc = vt["cls_anc"]
     y_cls = val_data["cls_outcome"]
 
     zv = model.encode(vxv)
@@ -245,6 +270,8 @@ class VariationalEIGProxy(nn.Module):
     ):
         super().__init__()
         self.latent_dim = latent_dim
+        self.num_rel_types = num_rel_types
+        self.num_ancestries = num_ancestries
         self.enc_mu = nn.Sequential(
             nn.Linear(ego_dim, hidden_dim),
             nn.GELU(),
@@ -255,8 +282,8 @@ class VariationalEIGProxy(nn.Module):
             nn.GELU(),
             nn.Linear(hidden_dim, latent_dim),
         )
-        self.rel_emb = nn.Embedding(num_rel_types, 8)
-        self.anc_emb = nn.Embedding(num_ancestries, 4)
+        self.rel_emb = FactorizedEmbedding(num_rel_types, 8)
+        self.anc_emb = FactorizedEmbedding(num_ancestries, 4)
         self.out_emb = nn.Embedding(3, 8)
 
         # Variational posterior update conditioned on edge + outcome
@@ -271,6 +298,21 @@ class VariationalEIGProxy(nn.Module):
             nn.Linear(hidden_dim, 3),
         )
         self.y_head = nn.Linear(latent_dim, 1)
+
+    def set_observed_support(
+        self,
+        observed_rels: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+        observed_ancestries: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+    ) -> None:
+        if observed_rels is not None:
+            self.rel_emb.set_observed_mask(observed_rels)
+        if observed_ancestries is not None:
+            self.anc_emb.set_observed_mask(observed_ancestries)
+
+    @torch.no_grad()
+    def zero_unobserved_residuals(self) -> None:
+        self.rel_emb.zero_unobserved_residuals()
+        self.anc_emb.zero_unobserved_residuals()
 
     def encode_params(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         mu = self.enc_mu(x)
@@ -365,9 +407,15 @@ def train_go_cbed_proxy(
     train_gene_y: np.ndarray,
     cfg: dict,
     device: torch.device,
+    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
+    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
 ) -> VariationalEIGProxy:
     """Train variational EIG proxy (GO-CBED) jointly on viability, outcome, and variational posterior matching."""
     model = model.to(device)
+    obs_r, obs_a = compute_train_data_support(
+        train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
+    )
+    model.set_observed_support(obs_r, obs_a)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 0.003)), weight_decay=1e-4)
     beta_kl = float(cfg.get("beta_kl", 0.05))
     lambda_post = float(cfg.get("lambda_post", 0.25))
