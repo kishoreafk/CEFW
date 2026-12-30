@@ -1,8 +1,7 @@
-"""Targeted 15-seed AD Follow-up: Zero out the exact dim 9 (obs_t_counts) & dim 43 (node_ancestry)
-self-count shortcut slots strictly inside the world-model ego_x input (leaving ChannelDecoupledSignedHGT
-scorer, true delta_eta targets, and candidate/calibration sets 100% identical to v4).
+"""Targeted 15-seed AD Follow-up: Verify clean intrinsic oracle features (without static
+obs_deg, obs_t_counts, or graph-derived gene node_ancestry) and dynamic EgoSubgraphCache counts.
 
-Tests whether removing the AD replay self-count shortcut resolves:
+Tests whether removing graph-derived counts from static node_features resolves:
   1. obs_val nonnull_auc = 1.000 -> realistic (~0.70-0.85)
   2. ROSMAP_DLPFC U_0 p_nn collapse (0.140 vs 0.942, ECE_nn = 0.803)
   3. E-CSC* vs Entropy AUSSC_J50 / KT@50 / Final J@50 / t50W on AD (n=15)
@@ -38,57 +37,15 @@ from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
+from cefw_act.models.calibration import fit_loto_outcome_temp
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.scripts.run_g2_g3_surgical import (
     audit_u0_per_study,
-    fit_loto_outcome_temp,
     fit_scorer_temperature,
     run_surgical_episode,
 )
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle
-
-# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
-# Leaking self-count columns identified by surgical Step 1a:
-#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
-#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
-AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Read-only proxy masking self-count shortcut columns strictly for world-model inputs."""
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
 
 
 def _run_ad_ns_seed(
@@ -216,7 +173,8 @@ def main() -> int:
 
     base_o = make_oracle("ad", seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     completed = [0]
 
@@ -245,7 +203,7 @@ def main() -> int:
     telemetry = gpu_telemetry_dict(pool_res)
     out = {
         "experiment": "ad_noshortcut_check",
-        "masked_cols": AD_LEAK_COLS,
+        "masked_cols": None,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_rss_gb": round(rss_gb, 4),

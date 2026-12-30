@@ -85,6 +85,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 
 SEEDS_15 = [42, 123, 2026, 7, 99, 1, 2, 3, 5, 11, 13, 17, 19, 23, 29]
 
@@ -130,7 +131,15 @@ def strata_names_for(disease: str) -> dict:
     }
 
 
-def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache, gtex_cache):
+def make_oracle(
+    disease: str,
+    seed: int,
+    esm2_map,
+    esm2_pca_dim: int,
+    pkg_cache,
+    gtex_cache,
+    overlay_cache=None,
+):
     if disease == "t2d":
         return RealT2Dv4Oracle(
             overlay_dir=os.environ["CEFW_OVERLAY_DIR"],
@@ -144,6 +153,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
             num_cal_genes=500,
             primekg_cache=pkg_cache,
             gtex_cache=gtex_cache,
+            overlay_cache=overlay_cache,
         )
     return RealADv4Oracle(
         ad_overlay_dir=os.environ["CEFW_AD_OVERLAY_DIR"],
@@ -158,6 +168,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
         num_cal_genes=500,
         primekg_cache=pkg_cache,
         gtex_cache=gtex_cache,
+        overlay_cache=overlay_cache,
     )
 
 
@@ -186,7 +197,7 @@ def run_tabular_probe(oracle, tr_fit, tr_val) -> dict:
     }
 
 
-def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
+def make_ego_cache(oracle, cfg: dict, device: Optional[torch.device] = None) -> EgoSubgraphCache:
     return EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,
@@ -197,6 +208,7 @@ def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
         causal_rel_types=CAUSAL_REL_TYPES,
+        device=device,
     )
 
 
@@ -290,7 +302,8 @@ def run_g0(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
         print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} | {format_device_banner(devices)} ===", flush=True)
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         pool_res = run_multi_gpu_pool(
             seeds,
@@ -408,7 +421,8 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
         print(f"\n=== [G1] Disease={disease.upper()} | seeds={seeds} | betas={betas} | {format_device_banner(devices)} ===", flush=True)
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         pool_res = run_multi_gpu_pool(
             seeds,
@@ -486,9 +500,10 @@ def run_g2_episode(
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -549,6 +564,12 @@ def run_g2_episode(
 
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
@@ -661,9 +682,18 @@ def run_g2_episode(
                 steps=8, device=device,
             )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
@@ -805,7 +835,8 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
 
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     completed = [0]
 
