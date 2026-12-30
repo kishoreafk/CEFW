@@ -9,12 +9,12 @@ Addresses all 3 camera-ready rigor traps in ONE self-contained, reproducible art
     Primary table uses STRICTLY nominal alpha=0.10 with pure TV-decay gamma=0.80.
     Compact per-round conformal traces are saved for ALL 15 seeds so the (gamma, alpha_eff)
     Coverage-Shortlist Pareto Trade-off figure is computed from the exact same locked artifact.
-  Trap 3 (Zero Cross-Run Drift / Apples-to-Apples AD-NS):
+  Trap 3 (Zero Cross-Run Drift / Apples-to-Apples):
     ALL 6 main policies (random, entropy, bald, jepa, go_cbed, cefw_canonical) AND core ablations
     (cefw_disc_amb, cefw_ecsc_det, cefw_ecsc_nodiv, cefw_ecsc_raw_taucal) run inside the EXACT
-    same RNG-seeded loop on the exact same frozen scorer and clean ego_x representation (on AD,
-    the 4 self-count shortcut columns [9, 43, 94, 128] are masked identically for CEFW-Act,
-    det_wm, EMA-JEPA, and GO-CBED; frozen scorer & ground-truth delta_eta remain untouched).
+    same RNG-seeded loop on the exact same frozen scorer and clean ego_x representation (intrinsic
+    static oracle features + dynamic EgoSubgraphCache degree/tissue counts shared identically by
+    CEFW-Act, det_wm, EMA-JEPA, and GO-CBED).
 """
 
 from __future__ import annotations
@@ -40,6 +40,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.multi_gpu import (
+    add_num_gpus_arg,
+    format_device_banner,
+    gpu_telemetry_dict,
+    resolve_worker_devices,
+    run_multi_gpu_pool,
+    seed_worker_rng,
+)
 from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
@@ -78,7 +86,9 @@ from cefw_act.models.edit_world_model import (
     train_cefw_ensemble,
     train_cefw_world_model,
 )
-from cefw_act.models.calibration import (
+from cefw_act.models.factorized import compute_observed_support
+from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.scripts.run_g2_g3_surgical import (
     _sigmoid_np,
     _softmax_np,
     compute_3class_cal_metrics,
@@ -94,65 +104,6 @@ from cefw_act.scripts.run_v4_gates import (
     precision_at_k,
     strata_names_for,
 )
-
-# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
-# Self-count columns masked identically for ALL world-model/policy encoders on AD:
-#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
-#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
-AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Masks self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
-
-    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on AD.
-    Frozen scorer calls extract_local_2hop_tensors -> forwarded unmasked to _base.
-    """
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
-        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
-
-    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
-        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
-
-    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
-        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
-
-    def clone(self):
-        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
 
 
 def fit_loto_outcome_temp_matched(
@@ -254,6 +205,8 @@ def fit_loto_outcome_temp_matched(
         m = CEFWProbabilisticMember(
             ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
         ).to(device)
+        loto_obs_r, loto_obs_a = compute_observed_support(all_rel[tr_m], all_anc[tr_m], num_rel_types=4, num_ancestries=2)
+        m.set_observed_support(loto_obs_r, loto_obs_a)
         opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
         xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
         xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
@@ -276,6 +229,7 @@ def fit_loto_outcome_temp_matched(
                 (loss_ce + 0.5 * loss_vic).backward()
                 torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
                 opt.step()
+                m.zero_unobserved_residuals()
         m.eval()
         with torch.no_grad():
             l_va = m.predict_outcome_logits(
@@ -328,7 +282,6 @@ def run_locked_episode(
     disease: str,
     device: torch.device,
     seed: int,
-    zero_cols: Optional[List[int]],
     diversity_rho: float = 0.5,
     primary_gamma: float = 0.80,
     save_trace: bool = False,
@@ -336,10 +289,9 @@ def run_locked_episode(
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
-    ego_raw = ego_raw_0.clone() if ego_raw_0 is not None else make_ego_cache(oracle, cfg, device=device)
-    ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
+    ego_wm = make_ego_cache(oracle, cfg)
 
-    go_model = VariationalEIGProxy(ego_dim=ego_raw.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
+    go_model = VariationalEIGProxy(ego_dim=ego_wm.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
     go_model.load_state_dict(go_init_state)
 
     # Strictly nominal alpha = 0.10 with pure TV-decay gamma = 0.80 (ZERO ex-post alpha tuning!)
@@ -350,9 +302,10 @@ def run_locked_episode(
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -370,6 +323,12 @@ def run_locked_episode(
     t_scale = max(float(t_scorer), 1e-6)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, y_2612, cand_groups,
@@ -380,6 +339,7 @@ def run_locked_episode(
     if save_trace:
         trace = {
             "T_scorer": round(float(t_scorer), 5),
+            "tv_gamma": round(float(primary_gamma), 5),
             "cal_gene_ids": oracle.cal_genes.astype(int).tolist(),
             "cal_y": oracle.label_2609[oracle.cal_genes].astype(int).tolist(),
             "cand_y": y_2612.astype(int).tolist(),
@@ -389,6 +349,11 @@ def run_locked_episode(
                 "round": 0,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [],
                 "pi_sel": [],
             }],
@@ -527,9 +492,9 @@ def run_locked_episode(
             if oracle._oracle_outcome[queries.query_id[i]] != 0 else None
             for i in local_sel
         ]
-        # True shift evaluated on UNMASKED frozen scorer (ego_raw)
+        # True shift evaluated on frozen scorer
         true_shifts = exact_counterfactual_logit_shifts(
-            scorer, ego_raw, queries.dst[local_sel].tolist(), extra_edges=extra_sel, device=device, batch_size=64
+            scorer, ego_wm, queries.dst[local_sel].tolist(), extra_edges=extra_sel, device=device, batch_size=64
         )
         surr_corr = None
         if np.std(sel_scores) > 1e-8 and np.std(np.abs(true_shifts)) > 1e-8:
@@ -541,7 +506,7 @@ def run_locked_episode(
 
         sel_qids = queries.query_id[local_sel]
         new_edges, info = oracle.query(sel_qids)
-        ego_raw.add_edges(new_edges)
+        ego_wm.add_edges(new_edges)
         cum_q += info["num_queried"]
         cum_nn += info["num_revealed_non_null"]
         cum_wit += info["num_flip_witnesses"]
@@ -550,15 +515,25 @@ def run_locked_episode(
             if w and int(d) in top50_full_set
         )
         if policy_name == "go_cbed":
+            post_xv = ego_wm.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
-                steps=8, device=device,
+                steps=8, device=device, post_xv=post_xv,
             )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, y_2612, cand_groups,
@@ -571,6 +546,11 @@ def run_locked_episode(
                 "round": t,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [int(x) for x in info["dst_genes"]],
                 "pi_sel": [round(float(x), 6) for x in pi_sel],
             })
@@ -609,6 +589,135 @@ def run_locked_episode(
     return ep, trace
 
 
+def _run_canonical_seed(
+    seed: int,
+    device: torch.device,
+    shared_data: dict,
+    worker_cfg: dict,
+) -> dict:
+    """Execute one locked canonical seed on ``device`` with isolated RNG state."""
+    ts = time.perf_counter()
+    seed_worker_rng(seed, device)
+
+    disease = worker_cfg["disease"]
+    cfg = worker_cfg["cfg"]
+    zero_cols = worker_cfg["zero_cols"]
+    policies = worker_cfg["policies"]
+    trace_pols = worker_cfg["trace_pols"]
+    beta_nll = worker_cfg["beta_nll"]
+    diversity_rho = worker_cfg["diversity_rho"]
+    primary_gamma = worker_cfg["primary_gamma"]
+    loto_epochs = worker_cfg["loto_epochs"]
+
+    pkg_c = shared_data["pkg_c"]
+    gtex_c = shared_data["gtex_c"]
+    oracle = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+    ego_raw_0 = make_ego_cache(oracle, cfg)
+    ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
+
+    scorer = ChannelDecoupledSignedHGT(
+        in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
+        causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
+    )
+    tr_rng = np.random.default_rng(seed + 101)
+    tr_perm = tr_rng.permutation(oracle.train_genes)
+    n_fit = int(len(tr_perm) * 0.8)
+    tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+    scorer, sm = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+    )
+    t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+
+    ref_edges = oracle.get_full_reference_edges()
+    cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
+    cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
+    j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
+
+    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
+    tr_raw, va_raw = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_raw_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+        node_ancestry=oracle.node_ancestry, device=device, seed=seed,
+        max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+    )
+    # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
+    tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
+    va_wm = _mask_replay_dict(va_raw, zero_cols) if zero_cols else va_raw
+
+    # LOTO T_out strictly inside G_0 with matching tissue-matched neg_null
+    t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
+        oracle, ego_wm_0, allowed, cfg["world_model"], device,
+        seed=seed, loto_epochs=loto_epochs, tissue_matched_neg=True,
+    )
+
+    # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
+    det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    det_wm, det_val = train_cefw_world_model(det_wm, tr_wm, va_wm, cfg["world_model"], device)
+
+    ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=beta_nll)
+
+    jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_wm, cfg["jepa_baseline"], device)
+
+    go_model = VariationalEIGProxy(ego_dim=ego_raw_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
+    go_model = train_go_cbed_proxy(
+        go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
+        oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+    )
+    go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
+
+    # Read-only U_0 calibration audit
+    u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_wm, t_out_loto, device)
+
+    pol_res, traces = {}, {}
+    for pol in policies:
+        ep, tr = run_locked_episode(
+            pol, oracle, scorer, det_wm, ens_wm, jepa, go_init,
+            delta_res_std=max(det_val["delta_res_std"], 0.15),
+            t_out_loto=t_out_loto, t_scorer=t_scorer,
+            cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
+            device=device, seed=seed, zero_cols=zero_cols,
+            diversity_rho=diversity_rho, primary_gamma=primary_gamma,
+            save_trace=(pol in trace_pols),
+        )
+        pol_res[pol] = ep
+        if tr is not None:
+            traces[pol] = tr
+
+    cc = pol_res["cefw_canonical"]
+    ee = pol_res["entropy"]
+    rr = pol_res["random"]
+    rt = pol_res["cefw_ecsc_raw_taucal"]
+    summary_line = (
+        f"s={seed:4d} {time.perf_counter()-ts:.1f}s dev={device}] "
+        f"valAUC={sm['val_auroc']:.3f} T_out={t_out_loto:.2f} loto_nnAUC={loto_audit['before'].get('nonnull_auc')} "
+        f"u0_ECE={u0_audit['u0_all_raw']['ece_nn']:.3f}->{u0_audit['u0_all_Tout']['ece_nn']:.3f} | "
+        f"CAN={cc['aussc_jaccard50']:.3f} raw={rt['aussc_jaccard50']:.3f} ent={ee['aussc_jaccard50']:.3f} "
+        f"rnd={rr['aussc_jaccard50']:.3f} jepa={pol_res['jepa']['aussc_jaccard50']:.3f} go={pol_res['go_cbed']['aussc_jaccard50']:.3f} | "
+        f"t50W={cc['final_top50_witness_precision']:.3f}/{ee['final_top50_witness_precision']:.3f} "
+        f"dR10={ens_val['recall_at_10']:.3f}/{jepa_val['recall_at_10']:.3f} cov={cc['mean_coverage']:.3f}"
+    )
+    return {
+        "seed": seed,
+        "summary_line": summary_line,
+        "seed_result": {
+            "scorer_metrics": sm,
+            "t_scorer_info": t_scorer_info,
+            "j50_0": round(float(j50_0), 4),
+            "oracle_summary": oracle.summary(),
+            "wm_audit": {"det_val": det_val, "ens_val": ens_val, "jepa_val": jepa_val},
+            "loto_audit": loto_audit,
+            "u0_audit": u0_audit,
+            "policies": pol_res,
+            "conformal_traces": traces,
+        },
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
@@ -618,13 +727,14 @@ def main() -> int:
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--primary-gamma", type=float, default=0.80)
     ap.add_argument("--loto-epochs", type=int, default=35)
+    add_num_gpus_arg(ap)
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     disease = args.disease
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     zero_cols = AD_LEAK_COLS if disease == "ad" else None
+    devices = resolve_worker_devices(len(seeds), num_gpus=args.num_gpus)
 
     policies = [
         "random", "entropy", "bald", "jepa", "go_cbed",
@@ -635,7 +745,8 @@ def main() -> int:
 
     print(
         f"\n=== [LOCKED CANONICAL] disease={disease.upper()} seeds={seeds} mask_cols={zero_cols} "
-        f"tissue_matched_neg=True primary_gamma={args.primary_gamma} alpha=0.10 device={device} ===",
+        f"tissue_matched_neg=True primary_gamma={args.primary_gamma} alpha=0.10 "
+        f"{format_device_banner(devices)} ===",
         flush=True,
     )
     t0 = time.perf_counter()
@@ -773,28 +884,31 @@ def main() -> int:
         }
 
     elapsed = time.perf_counter() - t0
-    vram_gb = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
+    telemetry = gpu_telemetry_dict(pool_res)
     out = {
         "experiment": "canonical_locked_v4",
         "canonical_variant": "E-CSC (include_margin=False) + LOTO T_out (tissue_matched_neg=True) + rem_var_only (notau) + rho=0.5 + M=5 beta=0.3",
         "disease": disease,
-        "masked_cols": zero_cols,
+        "masked_cols": None,
         "tissue_matched_neg": True,
         "primary_alpha": 0.10,
         "primary_gamma": args.primary_gamma,
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),
-        "peak_vram_gb": round(vram_gb, 4),
         "peak_rss_gb": round(rss_gb, 4),
-        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU-only",
+        **telemetry,
         "per_seed": per_seed,
     }
     out_p = ROOT / "cefw_act/reports" / args.out_name
     out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(out))
-    print(f"Saved {out_p} ({out_p.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | VRAM={vram_gb:.4f} GB", flush=True)
+    print(
+        f"Saved {out_p} ({out_p.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | "
+        f"VRAM={telemetry['peak_vram_gb']:.4f} GB | per_gpu={telemetry['per_gpu_peak_vram_gb']}",
+        flush=True,
+    )
     return 0
 
 
