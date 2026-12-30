@@ -132,6 +132,18 @@ class MaskedEgoCacheProxy:
     def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
         return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
 
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
+
+    def clone(self):
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
+
     def add_edges(self, new_edges):
         return self._base.add_edges(new_edges)
 
@@ -168,10 +180,11 @@ def run_locked_episode(
     diversity_rho: float = 0.5,
     primary_gamma: float = 0.80,
     save_trace: bool = False,
+    ego_raw_0=None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
-    ego_raw = make_ego_cache(oracle, cfg)
+    ego_raw = ego_raw_0.clone() if ego_raw_0 is not None else make_ego_cache(oracle, cfg, device=device)
     ego_wm = MaskedEgoCacheProxy(ego_raw, zero_cols) if zero_cols else ego_raw
 
     go_model = VariationalEIGProxy(ego_dim=ego_raw.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4).to(device)
@@ -463,7 +476,8 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
@@ -473,7 +487,7 @@ def main() -> int:
             torch.cuda.manual_seed_all(seed)
 
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
-        ego_raw_0 = make_ego_cache(oracle, cfg)
+        ego_raw_0 = make_ego_cache(oracle, cfg, device=device)
         ego_wm_0 = MaskedEgoCacheProxy(ego_raw_0, zero_cols) if zero_cols else ego_raw_0
 
         scorer = ChannelDecoupledSignedHGT(
@@ -507,7 +521,7 @@ def main() -> int:
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
             max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
-            tissue_matched_neg=True,
+            tissue_matched_neg=True, forbidden_genes=forbidden_genes,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
@@ -556,6 +570,7 @@ def main() -> int:
                 device=device, seed=seed, zero_cols=zero_cols,
                 diversity_rho=args.diversity_rho, primary_gamma=args.primary_gamma,
                 save_trace=(pol in trace_pols),
+                ego_raw_0=ego_raw_0,
             )
             pol_res[pol] = ep
             if tr is not None:

@@ -36,6 +36,7 @@ def build_masked_edge_replay_data(
     target_rel_type: int = REL_GENE_TISSUE,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Union[
     Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]],
     Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray]],
@@ -43,9 +44,9 @@ def build_masked_edge_replay_data(
     """Build exact masked-edge replay splits strictly from observed G_0.
 
     When cal_frac > 0 or return_cal_split=True, returns a deterministic three-way
-    split (train, val_select, val_cal) with counterfactual flips aligned to their
-    parent split and zero edge overlap. Otherwise returns a backward-compatible
-    two-way (train, val) split.
+    split (train, val_select, val_cal) grouped by destination gene with
+    counterfactual flips aligned to their parent split and zero edge/gene overlap.
+    Otherwise returns a backward-compatible two-way (train, val) split.
 
     Also returns exact delta_eta shifts evaluated via the frozen SignedHGTScorer on
     bounded 2-hop ego-subgraphs (zero full-graph re-encoding, zero oracle leakage).
@@ -63,6 +64,9 @@ def build_masked_edge_replay_data(
             f"Invalid replay split fractions: val_frac={val_frac}, cal_frac={cal_frac}; "
             "require 0 <= val_frac, cal_frac < 1 and val_frac + cal_frac < 1."
         )
+    allowed_dst_genes = validate_allowed_genes(
+        allowed_dst_genes, forbidden_genes, context="build_masked_edge_replay_data"
+    )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
 
@@ -88,16 +92,12 @@ def build_masked_edge_replay_data(
     # delta_eta_true = eta(v; G_0) - eta(v; G_0 \ {e})
     skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
     neg_deltas = exact_counterfactual_logit_shifts(
-        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=128
+        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512
     )
     delta_true = (-neg_deltas).astype(np.float32)  # eta(with e) - eta(without e)
 
-    # Build ego summaries for factual masked edges
-    x_v_masked = np.stack(
-        [ego_cache.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
+    # Build ego summaries for factual masked edges (batched & cached on G_0)
+    x_v_masked = ego_cache.get_masked_summaries(dsts, srcs, rels, ancs)
     x_v_full = ego_cache.get_ego_summaries(dsts.tolist())
     x_u = ego_cache.get_ego_summaries(srcs.tolist())
     o_pos = np.where(signs >= 0, 1, -1).astype(np.int64)
@@ -118,17 +118,14 @@ def build_masked_edge_replay_data(
         # eta(G_0 \ {e} + e_flip) - eta(G_0 \ {e}) = [eta(G_0 \ {e} + e_flip) - eta(G_0)] - [eta(G_0 \ {e}) - eta(G_0)]
         d_swap = exact_counterfactual_logit_shifts(
             scorer, ego_cache, f_dsts.tolist(),
-            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=128
+            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512
         )
         d_flip_true = (d_swap - neg_deltas[flip_sub]).astype(np.float32)
 
         f_xv_masked = x_v_masked[flip_sub]
         f_xu = x_u[flip_sub]
-        f_xv_full = np.stack(
-            [ego_cache._compute_node_summary(
-                int(d), extra_edge=ex, skip_edge=sk
-            ) for d, ex, sk in zip(f_dsts, f_extra, f_skip)],
-            axis=0,
+        f_xv_full = ego_cache.compute_node_summaries_batch(
+            f_dsts, extra_edges=f_extra, skip_edges=f_skip
         )
         f_o = np.where(f_signs >= 0, 1, -1).astype(np.int64)
     else:
@@ -183,7 +180,6 @@ def build_masked_edge_replay_data(
         cls_rel = np.concatenate([rels[p_i], neg_rels[n_i]], axis=0)
         cls_anc = np.concatenate([ancs[p_i], neg_ancs[n_i]], axis=0)
         cls_o = np.concatenate([o_pos[p_i], neg_o[n_i]], axis=0)
-        cls_dst = np.concatenate([dsts[p_i], neg_dsts[n_i]], axis=0)
 
         # Transition dataset: factual masked edges + counterfactual flips + subset of null edges
         n_null_tr = min(len(n_i), max(1, len(p_i) // 3))
@@ -197,40 +193,58 @@ def build_masked_edge_replay_data(
         tr_anc = np.concatenate([ancs[p_i], f_ancs[f_i], neg_ancs[ni_sub]], axis=0)
         tr_o = np.concatenate([o_pos[p_i], f_o[f_i], np.zeros(n_null_tr, dtype=np.int64)], axis=0)
         tr_delta = np.concatenate([delta_true[p_i], d_flip_true[f_i], np.zeros(n_null_tr, dtype=np.float32)], axis=0)
-        tr_dst = np.concatenate([dsts[p_i], f_dsts[f_i], neg_dsts[ni_sub]], axis=0)
 
         return {
             "cls_src": cls_src, "cls_dst": cls_dst,
             "cls_xv": cls_xv, "cls_xu": cls_xu, "cls_rel": cls_rel, "cls_anc": cls_anc, "cls_outcome": cls_o,
             "tr_src": tr_src, "tr_dst": tr_dst,
             "tr_xv": tr_xv, "tr_xv_full": tr_xv_full, "tr_xu": tr_xu, "tr_rel": tr_rel,
-            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta, "tr_dst": tr_dst,
+            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta,
         }
 
+    # Split pos, neg, and counterfactual flips deterministically by destination gene
+    # so all records (including counterfactual flips) for a given destination gene
+    # stay strictly in one split with zero gene or edge overlap.
+    pos_genes = np.unique(dsts)
+    neg_only_genes = np.setdiff1d(np.unique(neg_dsts), pos_genes, assume_unique=True)
+
     if use_three_way:
-        def split_idx_3(n_items: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-            perm = rng.permutation(n_items)
-            if n_items <= 4:
-                return perm, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-            nv = max(1, int(round(n_items * val_frac)))
-            nc = max(1, int(round(n_items * cal_frac)))
-            if nv + nc >= n_items:
-                nv = max(1, (n_items - 1) // 2)
-                nc = max(1, n_items - 1 - nv)
-            return perm[nv + nc :], perm[:nv], perm[nv : nv + nc]
+        val_sel_gene_set: set[int] = set()
+        val_cal_gene_set: set[int] = set()
 
-        pos_tr, pos_va_sel, pos_va_cal = split_idx_3(n_pos)
-        neg_tr, neg_va_sel, neg_va_cal = split_idx_3(len(neg_srcs))
+        def _assign_genes_3(genes_arr: np.ndarray) -> None:
+            n_g = len(genes_arr)
+            if n_g < 3:
+                return
+            perm = rng.permutation(genes_arr)
+            nv = max(1, int(round(n_g * val_frac))) if val_frac > 0.0 else 0
+            nc = max(1, int(round(n_g * cal_frac))) if cal_frac > 0.0 else 0
+            if nv + nc >= n_g:
+                nv = max(1, (n_g - 1) // 2) if val_frac > 0.0 else 0
+                nc = max(1, n_g - 1 - nv) if cal_frac > 0.0 else 0
+            val_sel_gene_set.update(int(g) for g in perm[:nv])
+            val_cal_gene_set.update(int(g) for g in perm[nv : nv + nc])
 
-        # Keep counterfactual flips strictly aligned with their parent positive edge's split
+        _assign_genes_3(pos_genes)
+        _assign_genes_3(neg_only_genes)
+
+        def _split_by_gene_3(dst_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            if len(dst_arr) == 0:
+                empty = np.zeros(0, dtype=np.int64)
+                return empty, empty, empty
+            is_sel = np.array([int(d) in val_sel_gene_set for d in dst_arr], dtype=bool)
+            is_cal = np.array([int(d) in val_cal_gene_set for d in dst_arr], dtype=bool)
+            is_tr = ~(is_sel | is_cal)
+            return (
+                rng.permutation(np.where(is_tr)[0]),
+                rng.permutation(np.where(is_sel)[0]),
+                rng.permutation(np.where(is_cal)[0]),
+            )
+
+        pos_tr, pos_va_sel, pos_va_cal = _split_by_gene_3(dsts)
+        neg_tr, neg_va_sel, neg_va_cal = _split_by_gene_3(neg_dsts)
         if include_counterfactual_flips and n_pos > 0:
-            pos_split = np.zeros(n_pos, dtype=np.int64)
-            pos_split[pos_va_sel] = 1
-            pos_split[pos_va_cal] = 2
-            flip_split = pos_split[flip_sub]
-            flip_tr = np.where(flip_split == 0)[0]
-            flip_va_sel = np.where(flip_split == 1)[0]
-            flip_va_cal = np.where(flip_split == 2)[0]
+            flip_tr, flip_va_sel, flip_va_cal = _split_by_gene_3(f_dsts)
         else:
             flip_tr = np.zeros(0, dtype=np.int64)
             flip_va_sel = np.zeros(0, dtype=np.int64)
@@ -242,20 +256,30 @@ def build_masked_edge_replay_data(
         assert_disjoint_replay_splits(train=tr_pack, val_select=va_sel_pack, val_cal=va_cal_pack)
         return tr_pack, va_sel_pack, va_cal_pack
 
-    # Backward-compatible two-way split (train, val)
-    def split_idx_2(n_items: int) -> Tuple[np.ndarray, np.ndarray]:
-        perm = rng.permutation(n_items)
-        nv = max(1, int(round(n_items * val_frac))) if n_items > 4 else 0
-        return perm[nv:], perm[:nv]
+    # Backward-compatible two-way split (train, val) grouped deterministically by destination gene
+    val_gene_set: set[int] = set()
+    if val_frac > 0.0:
+        if len(pos_genes) >= 2:
+            pos_perm = rng.permutation(pos_genes)
+            n_val_pos_genes = min(len(pos_genes) - 1, max(1, int(round(len(pos_genes) * val_frac))))
+            val_gene_set.update(int(g) for g in pos_perm[:n_val_pos_genes])
+        if len(neg_only_genes) >= 2:
+            neg_perm = rng.permutation(neg_only_genes)
+            n_val_neg_genes = min(len(neg_only_genes) - 1, max(1, int(round(len(neg_only_genes) * val_frac))))
+            val_gene_set.update(int(g) for g in neg_perm[:n_val_neg_genes])
 
-    pos_tr, pos_va = split_idx_2(n_pos)
-    neg_tr, neg_va = split_idx_2(len(neg_srcs))
+    pos_is_val = np.array([int(d) in val_gene_set for d in dsts], dtype=bool)
+    pos_tr = rng.permutation(np.where(~pos_is_val)[0])
+    pos_va = rng.permutation(np.where(pos_is_val)[0])
+
+    neg_is_val = np.array([int(d) in val_gene_set for d in neg_dsts], dtype=bool)
+    neg_tr = rng.permutation(np.where(~neg_is_val)[0])
+    neg_va = rng.permutation(np.where(neg_is_val)[0])
+
     if include_counterfactual_flips and n_pos > 0:
-        pos_is_val = np.zeros(n_pos, dtype=bool)
-        pos_is_val[pos_va] = True
-        flip_is_val = pos_is_val[flip_sub]
-        flip_tr = np.where(~flip_is_val)[0]
-        flip_va = np.where(flip_is_val)[0]
+        flip_is_val = np.array([int(d) in val_gene_set for d in f_dsts], dtype=bool)
+        flip_tr = rng.permutation(np.where(~flip_is_val)[0])
+        flip_va = rng.permutation(np.where(flip_is_val)[0])
     else:
         flip_tr = np.zeros(0, dtype=np.int64)
         flip_va = np.zeros(0, dtype=np.int64)

@@ -93,59 +93,6 @@ def _ens_probs_from_member_logits(logits_m: np.ndarray, temp: float = 1.0) -> np
     return _softmax_np(logits_m, temp=temp).mean(axis=0)
 
 
-def compute_ece(probs: np.ndarray, y_bin: np.ndarray, n_bins: int = 10) -> float:
-    probs = np.asarray(probs, dtype=np.float64)
-    y_bin = np.asarray(y_bin, dtype=np.float64)
-    if len(probs) == 0:
-        return 0.0
-    bins = np.linspace(0.0, 1.0, n_bins + 1)
-    ece = 0.0
-    for i in range(n_bins):
-        lo, hi = bins[i], bins[i + 1]
-        m = (probs >= lo) & (probs <= hi if i == n_bins - 1 else probs < hi)
-        if m.sum() > 0:
-            ece += (m.sum() / len(probs)) * abs(float(y_bin[m].mean()) - float(probs[m].mean()))
-    return round(float(ece), 4)
-
-
-def compute_3class_cal_metrics(probs3: np.ndarray, y_idx: np.ndarray) -> dict:
-    """y_idx in {0, 1, 2} where 1=null, 0=-1, 2=+1."""
-    if len(y_idx) == 0:
-        return {"n": 0}
-    p = np.clip(probs3.astype(np.float64), 1e-7, 1.0)
-    p = p / p.sum(axis=1, keepdims=True)
-    y_nn = (y_idx != 1).astype(np.int64)
-    p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7)
-    nll_3c = float(-np.mean(np.log(p[np.arange(len(y_idx)), y_idx])))
-    brier_nn = float(np.mean((p_nn - y_nn) ** 2))
-    conf = p.max(axis=1)
-    acc = (p.argmax(axis=1) == y_idx).astype(np.float64)
-    ece_3c = compute_ece(conf, acc, n_bins=10)
-    ece_nn = compute_ece(p_nn, y_nn, n_bins=10)
-    nn_auc = float(roc_auc_score(y_nn, p_nn)) if len(np.unique(y_nn)) == 2 else None
-    nn_mask = y_idx != 1
-    sign_auc = None
-    if nn_mask.sum() >= 4:
-        ys = (y_idx[nn_mask] == 2).astype(np.int64)
-        if len(np.unique(ys)) == 2:
-            ps = p[nn_mask, 2] / np.maximum(p[nn_mask, 0] + p[nn_mask, 2], 1e-7)
-            sign_auc = float(roc_auc_score(ys, ps))
-    return {
-        "n": int(len(y_idx)),
-        "n_nonnull": int(y_nn.sum()),
-        "emp_nonnull_rate": round(float(y_nn.mean()), 4),
-        "mean_pred_pnn": round(float(p_nn.mean()), 4),
-        "mean_pred_pmax": round(float(conf.mean()), 4),
-        "acc_3c": round(float(acc.mean()), 4),
-        "nll_3c": round(nll_3c, 4),
-        "brier_nn": round(brier_nn, 4),
-        "ece_nn": ece_nn,
-        "ece_3c": ece_3c,
-        "nonnull_auc": round(nn_auc, 4) if nn_auc is not None else None,
-        "sign_auc": round(sign_auc, 4) if sign_auc is not None else None,
-    }
-
-
 def fit_scorer_temperature(
     scorer,
     oracle,
@@ -242,7 +189,7 @@ def audit_u0_per_study(
         for i in range(m)
     ]
     d_true = exact_counterfactual_logit_shifts(
-        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=128
+        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=512
     )
     e_mu_raw = (p_raw_np * mu_np).sum(axis=1)
     e_mu_cal = (p_cal_np * mu_np).sum(axis=1)
@@ -621,13 +568,14 @@ def main() -> int:
 
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
 
         scorer = ChannelDecoupledSignedHGT(
@@ -653,12 +601,15 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
             max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
+            forbidden_genes=forbidden_genes,
         )
         # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
         t_out_loto, loto_audit = fit_loto_outcome_temp(

@@ -377,9 +377,9 @@ def train_cefw_world_model(
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_train_stats = {
                     "epoch": ep + 1,
-                    "train_mse": round(ep_mse / steps_per_ep, 4),
-                    "train_ce": round(ep_ce / steps_per_ep, 4),
-                    "train_vicreg": round(ep_vic / steps_per_ep, 4),
+                    "train_mse": round(float(ep_mse.item()) / steps_per_ep, 4),
+                    "train_ce": round(float(ep_ce.item()) / steps_per_ep, 4),
+                    "train_vicreg": round(float(ep_vic.item()) / steps_per_ep, 4),
                 }
                 best_val_metrics = dict(vm)
 
@@ -852,6 +852,7 @@ def train_cefw_ensemble(
     else:
         assert_disjoint_replay_splits(train_data=train_data, val_data=val_data)
 
+    val_tensors = prepare_val_tensors(val_data, device)
     member_logs = []
     for mi, m in enumerate(ensemble.members):
         trained_m, ml = _train_prob_member(
@@ -863,17 +864,20 @@ def train_cefw_ensemble(
         ensemble.members[mi] = trained_m
         member_logs.append(ml)
 
-    eval_data = cal_data if cal_data is not None else val_data
-    audit = evaluate_cefw_ensemble(ensemble, eval_data, device)
-    audit["beta_nll"] = beta_nll
-    audit["num_members"] = ensemble.num_members
     if cal_data is not None:
+        cal_tensors = prepare_val_tensors(cal_data, device)
+        audit = evaluate_cefw_ensemble(ensemble, cal_data, device, val_tensors=cal_tensors)
+        audit["beta_nll"] = beta_nll
+        audit["num_members"] = ensemble.num_members
         audit["member_recall_at_10"] = [
-            evaluate_cefw_world_model(m, cal_data, device)["recall_at_10"]
+            evaluate_cefw_world_model(m, cal_data, device, val_tensors=cal_tensors)["recall_at_10"]
             for m in ensemble.members
         ]
         audit["eval_split"] = "cal_data"
     else:
+        audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+        audit["beta_nll"] = beta_nll
+        audit["num_members"] = ensemble.num_members
         audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in member_logs]
         audit["eval_split"] = "val_data"
     return ensemble, audit
