@@ -34,6 +34,7 @@ def build_masked_edge_replay_data(
     target_rel_types: Optional[Sequence[int]] = None,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
+    use_amp: bool = True,
     forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Build exact masked-edge replay train/val splits strictly from observed G_0.
@@ -79,7 +80,7 @@ def build_masked_edge_replay_data(
     # delta_eta_true = eta(v; G_0) - eta(v; G_0 \ {e})
     skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
     neg_deltas = exact_counterfactual_logit_shifts(
-        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512
+        scorer, ego_cache, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=512, use_amp=use_amp
     )
     delta_true = (-neg_deltas).astype(np.float32)  # eta(with e) - eta(without e)
 
@@ -105,7 +106,7 @@ def build_masked_edge_replay_data(
         # eta(G_0 \ {e} + e_flip) - eta(G_0 \ {e}) = [eta(G_0 \ {e} + e_flip) - eta(G_0)] - [eta(G_0 \ {e}) - eta(G_0)]
         d_swap = exact_counterfactual_logit_shifts(
             scorer, ego_cache, f_dsts.tolist(),
-            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512
+            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=512, use_amp=use_amp
         )
         d_flip_true = (d_swap - neg_deltas[flip_sub]).astype(np.float32)
 
