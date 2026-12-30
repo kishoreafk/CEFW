@@ -15,7 +15,11 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.acquisition.conformal_shortlist import (
+    ConformalShortlistTracker,
+    fit_degree_threshold,
+    make_group_ids,
+)
 from cefw_act.acquisition.witness_policy import (
     score_ecsc_queries,
     score_entropy_queries,
@@ -63,12 +67,9 @@ def main() -> int:
                 num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
                 causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
             )
-            tr_rng = np.random.default_rng(seed + 101)
-            tr_perm = tr_rng.permutation(oracle.train_genes)
-            n_fit = int(len(tr_perm) * 0.8)
             scorer, sm = train_base_scorer(
                 scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-                tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+                oracle.tr_fit, oracle.tr_val, oracle.label_2609, cfg["base_scorer"], device,
             )
             ref_edges = oracle.get_full_reference_edges()
             c_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -95,8 +96,13 @@ def main() -> int:
                 cp = ConformalShortlistTracker(alpha=0.10, eps_min=0.05, tv_gamma=0.95, use_mvcp=False, use_mondrian_tv=True)
                 cp.reset(len(oracle.cal_genes))
                 obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-                cal_g, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-                cand_g, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+                deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
+                cal_g, _ = make_group_ids(
+                    oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+                )
+                cand_g, _ = make_group_ids(
+                    oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+                )
                 cal_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
                 cand_l, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
                 snap = cp.calibrate_and_evaluate(cal_l, oracle.label_2609[oracle.cal_genes], cal_g, cand_l, oracle.true_label[oracle.cand_genes], cand_g, 0, strata_names_for(disease))

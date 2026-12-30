@@ -27,8 +27,15 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import polars as pl
-from sklearn.decomposition import PCA
 
+from cefw_act.data.split_transforms import (
+    fit_apply_median_threshold,
+    fit_apply_pca_zscore,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    fit_tissue_pca_zscore,
+    split_gene_indices,
+)
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -68,14 +75,6 @@ EQTL_TO_GTEX_V10 = {
     "QTD000266_GTEx_v10_liver": "Liver",
     "QTD000574_PISA_islet": "Pancreas_Islets",
 }
-
-
-def _zscore_cols(x: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mu = x.mean(axis=0, keepdims=True)
-    sd = x.std(axis=0, keepdims=True)
-    sd = np.where(sd < 1e-6, 1.0, sd)
-    return np.clip((x - mu) / sd, -6.0, 6.0).astype(np.float32)
 
 
 def load_gtex_v10_matrix(
@@ -255,6 +254,7 @@ class RealT2DPrimeKGReplayOracle:
         max_genes: int = 3600,
         num_candidates: int = 350,
         num_cal_genes: int = 500,
+        val_frac: float = 0.2,
         obs_tissues: Optional[List[str]] = None,
         heldout_tissues: Optional[List[str]] = None,
         primekg_cache: Optional[dict] = None,
@@ -270,6 +270,7 @@ class RealT2DPrimeKGReplayOracle:
         self.all_tissues = self.obs_tissues + self.heldout_tissues
         self.num_candidates = int(num_candidates)
         self.num_cal_genes = int(num_cal_genes)
+        self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
 
@@ -321,11 +322,20 @@ class RealT2DPrimeKGReplayOracle:
         self.num_genes = len(self.gene_ids)
         gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
 
-        # Random symmetric train / cal / cand split FIRST (so GTEx PCA-16 fits strictly on train_genes!)
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        # Deterministic disjoint 4-way split FIRST (so all transforms fit strictly on tr_fit!)
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=True,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
         cand_set = set(int(g) for g in self.cand_genes)
 
         # Load (or reuse cached) T2D-stripped PrimeKG context
@@ -341,28 +351,24 @@ class RealT2DPrimeKGReplayOracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Fit PCA-16 across all 68 GTEx tissues using ONLY train_genes (ZERO cal/cand leakage!)
-        # X_tissues: [68, len(train_genes)]
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_mu = X_t_train.mean(axis=0, keepdims=True)
-        X_t_c = X_t_train - X_t_mu
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        pca_t = PCA(n_components=n_comp, random_state=self.seed)
-        tissue_pca_all = pca_t.fit_transform(X_t_c).astype(np.float32)  # [68, 16]
-        # Standardize PCA-16 tissue coords for balanced bilinear scale
-        tissue_pca_all = _zscore_cols(tissue_pca_all)
+        # Fit PCA-16 across all 68 GTEx tissues using ONLY tr_fit (ZERO tr_val/cal/cand leakage!)
+        tissue_pca_all, self.tissue_pca_params = fit_tissue_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
+        )
 
-        # Also compute 8-dim gene expression PCA fit on train_genes ONLY (for SignedHGTScorer biological signal!)
-        pca_g = PCA(n_components=8, random_state=self.seed)
-        pca_g.fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_cols(pca_g.transform(gtex_mat).astype(np.float32))  # [G, 8]
+        # Also compute 8-dim gene expression PCA fit on tr_fit ONLY (for SignedHGTScorer biological signal!)
+        gene_expr_pca8, self.gene_pca8_params = fit_apply_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=8, seed=self.seed, center=False
+        )
 
         # Build expression-weighted GTEx tissue PCA-16 coordinate for each gene (zero eQTL/GWAS leak!)
         # Lets bilinear compatibility (z_v^T M z_u) know which genes are highly expressed in which tissues!
         expr_probs = np.maximum(gtex_mat, 0.0)
         expr_denom = expr_probs.sum(axis=1, keepdims=True)
         expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_cols((expr_w @ tissue_pca_all).astype(np.float32))  # [G, 16]
+        gene_t_pca16, self.gene_t_pca16_zscore_params = fit_apply_zscore(
+            (expr_w @ tissue_pca_all).astype(np.float32), self.tr_fit
+        )
 
         # Node layout: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel | PrimeKG non-T2D ctx nodes]
         self.num_tissues = len(self.all_tissues)
@@ -380,10 +386,11 @@ class RealT2DPrimeKGReplayOracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        # Observable ancestry tag (median split on clipped csa_missing_frac for MVCP group audit)
+        # Observable ancestry tag (median split on clipped csa_missing_frac fitted strictly on tr_fit)
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
+        self.node_ancestry[:self.num_genes] = gene_anc
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         for t in self.heldout_tissues:
             if "islet" in t or "pancreas" in t:
@@ -398,10 +405,8 @@ class RealT2DPrimeKGReplayOracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
 
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(score_2612, self.tr_fit, 0.65, op=">=")
+        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(score_2609, self.tr_fit, 0.65, op=">=")
 
         # Assemble strictly ZERO-LEAKAGE node features:
         # [gnomAD (9) | Pan-UKBB EUR + clipped csa_missing_frac (8) | PrimeKG T2D-stripped degs (6) |
@@ -409,8 +414,8 @@ class RealT2DPrimeKGReplayOracle:
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
         feat_base = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)])
-        feat_base_z = _zscore_cols(feat_base)                      # 17
-        pkg_deg_z = _zscore_cols(pkg["pkg_deg_feats"])             # 6
+        feat_base_z, self.feat_base_zscore_params = fit_apply_zscore(feat_base, self.tr_fit)               # 17
+        pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)        # 6
 
         core_dim = 17 + 6 + 8 + 16  # 47
         self.feature_dim = core_dim + 5  # 52
@@ -542,7 +547,7 @@ class RealT2DPrimeKGReplayOracle:
             if m_t.sum() > 0:
                 self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
         # Held-out tissues also have clean mean gene baseline in [:23] (zero held-out info!) + EXACT GTEx v10 PCA-16 in [31:47]!
-        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
+        train_mean_23 = self.node_features[self.tr_fit, :23].mean(axis=0)
         for t_name in self.heldout_tissues:
             nid = tissue_to_nid[t_name]
             self.node_features[nid, :23] = train_mean_23

@@ -352,12 +352,28 @@ def compute_density_ratio_weights(
     return w
 
 
-def make_group_ids(node_ancestry: np.ndarray, obs_degree: np.ndarray, is_conflict_obs: np.ndarray) -> Tuple[np.ndarray, Dict[int, str]]:
-    """Create interpretable multivalid strata from observable metadata only (zero leakage!)."""
-    deg_med = float(np.median(obs_degree)) if len(obs_degree) > 0 else 0.0
-    low_deg = (obs_degree <= deg_med).astype(np.int64)
+def fit_degree_threshold(obs_degree: np.ndarray) -> float:
+    """Fit a single frozen degree threshold (median) on non-candidate genes."""
+    deg = np.asarray(obs_degree, dtype=np.float64)
+    if deg.size == 0:
+        return 0.0
+    return float(np.median(deg))
+
+
+def make_group_ids(
+    node_ancestry: np.ndarray,
+    obs_degree: np.ndarray,
+    is_conflict_obs: np.ndarray,
+    deg_threshold: float,
+) -> Tuple[np.ndarray, Dict[int, str]]:
+    """Create interpretable multivalid strata from observable metadata using a frozen degree threshold."""
+    if deg_threshold is None:
+        raise ValueError(
+            "deg_threshold must be explicitly provided (fit via fit_degree_threshold on non-candidate genes)."
+        )
+    low_deg = (np.asarray(obs_degree) <= float(deg_threshold)).astype(np.int64)
     # 4 groups: (ancestry in {EUR=0, SAS=1}) x (degree in {high=0, low=1})
-    groups = node_ancestry.astype(np.int64) * 2 + low_deg
+    groups = np.asarray(node_ancestry, dtype=np.int64) * 2 + low_deg
     names = {
         0: "EUR_high_deg",
         1: "EUR_low_deg",

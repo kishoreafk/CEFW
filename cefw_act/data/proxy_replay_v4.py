@@ -19,7 +19,6 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import polars as pl
-from sklearn.decomposition import PCA
 
 from cefw_act.data.proxy_replay_ad import (
     AD_EQTL_TO_GTEX_V10,
@@ -31,9 +30,16 @@ from cefw_act.data.proxy_replay_v3 import (
     EQTL_TO_GTEX_V10,
     HELDOUT_TISSUES_DEFAULT,
     OBS_TISSUES_DEFAULT,
-    _zscore_cols,
     load_gtex_v10_matrix,
     load_primekg_stripped_context,
+)
+from cefw_act.data.split_transforms import (
+    fit_apply_median_threshold,
+    fit_apply_pca_zscore,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    fit_tissue_pca_zscore,
+    split_gene_indices,
 )
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
@@ -87,30 +93,15 @@ def fit_train_only_esm2_pca(
     if len(tr_matched) < n_components + 5:
         return np.zeros((G, n_components), dtype=np.float32), float(matched.mean())
 
-    mu = mat[tr_matched].mean(axis=0, keepdims=True)
-    Xc_tr = mat[tr_matched] - mu
-    k = min(n_components, Xc_tr.shape[0] - 1, Xc_tr.shape[1])
-    pca = PCA(n_components=k, random_state=seed)
-    pca.fit(Xc_tr)
-
-    out = np.zeros((G, n_components), dtype=np.float32)
-    m_idx = np.where(matched)[0]
-    proj_m = pca.transform(mat[m_idx] - mu).astype(np.float32)
-    # Standardize strictly using train_genes matched statistics (unmatched stay at 0 = train mean!)
-    tr_pos_in_m = np.isin(m_idx, tr_matched)
-    p_mu = proj_m[tr_pos_in_m].mean(axis=0, keepdims=True)
-    p_sd = proj_m[tr_pos_in_m].std(axis=0, keepdims=True)
-    p_sd = np.where(p_sd < 1e-6, 1.0, p_sd)
-    out[m_idx, :k] = np.clip((proj_m - p_mu) / p_sd, -6.0, 6.0)
+    out, _ = fit_apply_pca_zscore(
+        mat,
+        tr_matched,
+        n_components=n_components,
+        seed=seed,
+        center=True,
+        valid_mask=matched,
+    )
     return out, float(matched.mean())
-
-
-def _zscore_train_only(x: np.ndarray, train_idx: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mu = x[train_idx].mean(axis=0, keepdims=True)
-    sd = x[train_idx].std(axis=0, keepdims=True)
-    sd = np.where(sd < 1e-6, 1.0, sd)
-    return np.clip((x - mu) / sd, -6.0, 6.0).astype(np.float32)
 
 
 class RealT2Dv4Oracle:
@@ -127,6 +118,7 @@ class RealT2Dv4Oracle:
         max_genes: int = 3600,
         num_candidates: int = 350,
         num_cal_genes: int = 500,
+        val_frac: float = 0.2,
         primekg_cache: Optional[dict] = None,
         gtex_cache: Optional[Tuple[np.ndarray, List[str], Dict[str, int]]] = None,
     ):
@@ -142,6 +134,7 @@ class RealT2Dv4Oracle:
         self.all_tissues = self.obs_tissues + self.heldout_tissues
         self.num_candidates = int(num_candidates)
         self.num_cal_genes = int(num_cal_genes)
+        self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
@@ -190,10 +183,19 @@ class RealT2Dv4Oracle:
         self.num_genes = len(self.gene_ids)
         gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
 
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=True,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -203,22 +205,24 @@ class RealT2Dv4Oracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Train-only GTEx PCA-16 across 68 tissues + gene PCA-8
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        tissue_pca_all = _zscore_cols(PCA(n_components=n_comp, random_state=self.seed).fit_transform(X_t_c).astype(np.float32))
-        pca_g = PCA(n_components=8, random_state=self.seed).fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_train_only(pca_g.transform(gtex_mat).astype(np.float32), self.train_genes)
+        # tr_fit-only GTEx PCA-16 across 68 tissues + gene PCA-8
+        tissue_pca_all, self.tissue_pca_params = fit_tissue_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
+        )
+        gene_expr_pca8, self.gene_pca8_params = fit_apply_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=8, seed=self.seed, center=False
+        )
 
         expr_probs = np.maximum(gtex_mat, 0.0)
         expr_denom = expr_probs.sum(axis=1, keepdims=True)
         expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_train_only((expr_w @ tissue_pca_all).astype(np.float32), self.train_genes)
+        gene_t_pca16, self.gene_t_pca16_zscore_params = fit_apply_zscore(
+            (expr_w @ tissue_pca_all).astype(np.float32), self.tr_fit
+        )
 
-        # Train-only ESM-2 650M PCA-32 (0 GB extra VRAM during GNN training!)
+        # tr_fit-only ESM-2 650M PCA-32 (0 GB extra VRAM during GNN training!)
         esm2_pca, esm2_cov = fit_train_only_esm2_pca(
-            self.gene_ids, self.train_genes, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
+            self.gene_ids, self.tr_fit, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
         )
         self.esm2_coverage = round(esm2_cov, 4)
 
@@ -238,7 +242,8 @@ class RealT2Dv4Oracle:
 
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
+        self.node_ancestry[:self.num_genes] = gene_anc
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         for t in self.heldout_tissues:
             if "islet" in t or "pancreas" in t:
@@ -253,18 +258,16 @@ class RealT2Dv4Oracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(score_2612, self.tr_fit, 0.65, op=">=")
+        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(score_2609, self.tr_fit, 0.65, op=">=")
 
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
-        feat_base_z = _zscore_train_only(
+        feat_base_z, self.feat_base_zscore_params = fit_apply_zscore(
             np.column_stack([joined[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)]),
-            self.train_genes,
+            self.tr_fit,
         )
-        pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
+        pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)
 
         core_dim = 17 + 6 + 8 + 16 + self.esm2_pca_dim
         self.feature_dim = core_dim + 5
@@ -378,7 +381,7 @@ class RealT2Dv4Oracle:
                 self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
                 if self.esm2_pca_dim > 0:
                     self.node_features[nid, 47:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 47:core_dim].mean(axis=0)
-        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
+        train_mean_23 = self.node_features[self.tr_fit, :23].mean(axis=0)
         for t_name in self.heldout_tissues:
             self.node_features[tissue_to_nid[t_name], :23] = train_mean_23
 
@@ -512,6 +515,7 @@ class RealADv4Oracle:
         max_genes: int = 3600,
         num_candidates: int = 350,
         num_cal_genes: int = 500,
+        val_frac: float = 0.2,
         primekg_cache: Optional[dict] = None,
         gtex_cache: Optional[Tuple[np.ndarray, List[str], Dict[str, int]]] = None,
     ):
@@ -528,6 +532,7 @@ class RealADv4Oracle:
         self.all_tissues = self.obs_tissues + self.heldout_tissues
         self.num_candidates = int(num_candidates)
         self.num_cal_genes = int(num_cal_genes)
+        self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self.num_rel_types = 4
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
@@ -569,10 +574,19 @@ class RealADv4Oracle:
         self.num_genes = len(self.gene_ids)
         gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
 
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=True,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_ad_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -582,20 +596,22 @@ class RealADv4Oracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_c = X_t_train - X_t_train.mean(axis=0, keepdims=True)
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        tissue_pca_all = _zscore_cols(PCA(n_components=n_comp, random_state=self.seed).fit_transform(X_t_c).astype(np.float32))
-        pca_g = PCA(n_components=8, random_state=self.seed).fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_train_only(pca_g.transform(gtex_mat).astype(np.float32), self.train_genes)
+        tissue_pca_all, self.tissue_pca_params = fit_tissue_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
+        )
+        gene_expr_pca8, self.gene_pca8_params = fit_apply_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=8, seed=self.seed, center=False
+        )
 
         expr_probs = np.maximum(gtex_mat, 0.0)
         expr_denom = expr_probs.sum(axis=1, keepdims=True)
         expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_train_only((expr_w @ tissue_pca_all).astype(np.float32), self.train_genes)
+        gene_t_pca16, self.gene_t_pca16_zscore_params = fit_apply_zscore(
+            (expr_w @ tissue_pca_all).astype(np.float32), self.tr_fit
+        )
 
         esm2_pca, esm2_cov = fit_train_only_esm2_pca(
-            self.gene_ids, self.train_genes, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
+            self.gene_ids, self.tr_fit, self.esm2_map, n_components=self.esm2_pca_dim, seed=self.seed
         )
         self.esm2_coverage = round(esm2_cov, 4)
 
@@ -630,15 +646,15 @@ class RealADv4Oracle:
         self.has_clinical_2612 = np.nan_to_num(joined["clinical_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_chembl_2612 = self.has_clinical_2612
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(score_2612, self.tr_fit, 0.65, op=">=")
+        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(score_2609, self.tr_fit, 0.65, op=">=")
 
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         gn_mat = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in gn_cols])
-        feat_base_z = _zscore_train_only(np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]), self.train_genes)
-        pkg_deg_z = _zscore_train_only(pkg["pkg_deg_feats"], self.train_genes)
+        feat_base_z, self.feat_base_zscore_params = fit_apply_zscore(
+            np.column_stack([gn_mat, obs_t_counts.astype(np.float32)]), self.tr_fit
+        )
+        pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)
 
         core_dim = 10 + 6 + 8 + 16 + self.esm2_pca_dim
         self.feature_dim = core_dim + 5
@@ -721,7 +737,7 @@ class RealADv4Oracle:
                 self.node_features[nid, :16] = self.node_features[self.obs_edges_0.dst[m_t], :16].mean(axis=0)
                 if self.esm2_pca_dim > 0:
                     self.node_features[nid, 40:core_dim] = self.node_features[self.obs_edges_0.dst[m_t], 40:core_dim].mean(axis=0)
-        train_mean_16 = self.node_features[self.train_genes, :16].mean(axis=0)
+        train_mean_16 = self.node_features[self.tr_fit, :16].mean(axis=0)
         for t_name in self.heldout_tissues:
             self.node_features[tissue_to_nid[t_name], :16] = train_mean_16
 

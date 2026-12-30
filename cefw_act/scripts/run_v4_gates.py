@@ -34,7 +34,11 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.acquisition.conformal_shortlist import (
+    ConformalShortlistTracker,
+    fit_degree_threshold,
+    make_group_ids,
+)
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -206,10 +210,7 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
         for si, seed in enumerate(seeds):
             np.random.seed(seed); torch.manual_seed(seed)
             oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-            tr_rng = np.random.default_rng(seed + 101)
-            tr_perm = tr_rng.permutation(oracle.train_genes)
-            n_fit = int(len(tr_perm) * 0.8)
-            tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+            tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
 
             # Main G0 model: ChannelDecoupledSignedHGT + ESM-2 PCA-32
             scorer = ChannelDecoupledSignedHGT(
@@ -323,9 +324,6 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
         for seed in seeds:
             np.random.seed(seed); torch.manual_seed(seed)
             oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-            tr_rng = np.random.default_rng(seed + 101)
-            tr_perm = tr_rng.permutation(oracle.train_genes)
-            n_fit = int(len(tr_perm) * 0.8)
             scorer = ChannelDecoupledSignedHGT(
                 in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
                 num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
@@ -333,7 +331,7 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
             )
             scorer, sm = train_base_scorer(
                 scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-                tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+                oracle.tr_fit, oracle.tr_val, oracle.label_2609, cfg["base_scorer"], device,
             )
             ego_0 = make_ego_cache(oracle, cfg)
             allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
@@ -435,8 +433,13 @@ def run_g2_episode(
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
+    cal_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+    )
+    cand_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+    )
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -682,12 +685,9 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+            oracle.tr_fit, oracle.tr_val, oracle.label_2609, cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)

@@ -40,7 +40,11 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.acquisition.conformal_shortlist import (
+    ConformalShortlistTracker,
+    fit_degree_threshold,
+    make_group_ids,
+)
 from cefw_act.acquisition.witness_policy import (
     score_ecsc_queries,
     score_entropy_queries,
@@ -258,8 +262,8 @@ def fit_loto_outcome_temp(
     all_anc = np.concatenate([ancs, na])
     all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
 
-    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from train_genes
-    train_mean_16 = oracle.node_features[oracle.train_genes, :16].mean(axis=0)
+    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from tr_fit
+    train_mean_16 = oracle.node_features[oracle.tr_fit, :16].mean(axis=0)
     all_xu_masked16 = all_xu.copy()
     if all_xu_masked16.shape[1] >= 16:
         all_xu_masked16[:, :16] = train_mean_16[None, :]
@@ -518,8 +522,13 @@ def run_surgical_episode(
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
+    cal_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+    )
+    cand_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+    )
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -820,10 +829,7 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,

@@ -25,6 +25,12 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.split_transforms import (
+    fit_apply_median_threshold,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    split_gene_indices,
+)
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -54,14 +60,6 @@ HELDOUT_TISSUES_DEFAULT = [
 ]
 
 
-def _zscore_cols(x: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mu = x.mean(axis=0, keepdims=True)
-    sd = x.std(axis=0, keepdims=True)
-    sd = np.where(sd < 1e-6, 1.0, sd)
-    return np.clip((x - mu) / sd, -6.0, 6.0).astype(np.float32)
-
-
 class RealT2DProxyReplayOracle:
     """Closed-loop T2D tissue/ancestry replay oracle built from verified open Parquet overlays."""
 
@@ -72,6 +70,7 @@ class RealT2DProxyReplayOracle:
         max_genes: int = 3200,
         num_candidates: int = 500,
         num_cal_genes: int = 500,
+        val_frac: float = 0.2,
         obs_tissues: Optional[List[str]] = None,
         heldout_tissues: Optional[List[str]] = None,
         interaction_parquet: Optional[str | Path] = None,
@@ -84,6 +83,7 @@ class RealT2DProxyReplayOracle:
         self.all_tissues = self.obs_tissues + self.heldout_tissues
         self.num_candidates = int(num_candidates)
         self.num_cal_genes = int(num_cal_genes)
+        self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self.interaction_parquet = Path(interaction_parquet) if interaction_parquet else None
         self._build()
@@ -141,6 +141,22 @@ class RealT2DProxyReplayOracle:
         self.num_genes = len(self.gene_ids)
         gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
 
+        # Deterministic disjoint 4-way split BEFORE any feature scaling or thresholding
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=True,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
+        cand_set = set(int(g) for g in self.cand_genes)
+
         # Nodes: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel, T2D_disease]
         self.num_tissues = len(self.all_tissues)
         self.num_anc_panels = 2
@@ -161,8 +177,9 @@ class RealT2DProxyReplayOracle:
         csa_miss = np.nan_to_num(joined_meta["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0)
         csa_miss = np.clip(csa_miss, 0.0, 1.0)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        # Genes with low csa_missing_frac (richer CSA evidence) = 1; depleted = 0 (for MVCP group audit!)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        # Genes with low csa_missing_frac (richer CSA evidence) = 1; depleted = 0 (threshold fit strictly on tr_fit!)
+        gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
+        self.node_ancestry[:self.num_genes] = gene_anc
         # Mark held-out CSA panel node as SAS/CSA=1
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         # Mark held-out tissues with mixed panel tags (PISA islet / pancreas / liver / visceral)
@@ -179,17 +196,16 @@ class RealT2DProxyReplayOracle:
         self.has_chembl_2612 = np.nan_to_num(joined_meta["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined_meta["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
 
-        # Binary target viability threshold: top 35% of OT 26.12 T2D overall association score
-        thr = float(np.quantile(score_2612, 0.65))
-        self.true_label = (score_2612 >= thr).astype(np.int64)
-        self.label_2609 = (score_2609 >= float(np.quantile(score_2609, 0.65))).astype(np.int64)
+        # Binary target viability threshold: top 35% of OT 26.12/26.09 fitted strictly on tr_fit
+        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(score_2612, self.tr_fit, 0.65, op=">=")
+        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(score_2609, self.tr_fit, 0.65, op=">=")
 
         # Observable node features (STRICTLY gnomAD + Pan-UKBB EUR + clipped csa_missing_frac + node type + obs deg)
         # ZERO 26.12 leakage, ZERO CSA beta leakage, ZERO held-out tissue leakage!
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
         feat_raw = np.column_stack([joined_meta[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)])
-        feat_z = _zscore_cols(feat_raw)
+        feat_z, self.feat_zscore_params = fit_apply_zscore(feat_raw, self.tr_fit)
 
         # Append node-type one-hot (3), ancestry tag (1), obs log-deg placeholder (1) = 5 extra dims
         # STRICT ZERO LEAKAGE: neither score_2609 (defines label_2609) nor score_2612 is placed in node_features!
@@ -339,13 +355,6 @@ class RealT2DProxyReplayOracle:
         # Compute observed node degree feature from G_0 ONLY
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, feat_z.shape[1] + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
-
-        # Split genes symmetrically into train / cal / cand (ensuring real held-out tissue conflicts in cand & cal!)
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
-        cand_set = set(int(g) for g in self.cand_genes)
 
         # Build candidate-incident real hidden oracle pool U_0 (held-out tissues + Pan-UKBB CSA + null pairs)
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
