@@ -8,6 +8,7 @@ adding a signed edge induces a faithful logit shift.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -163,7 +164,9 @@ class SignedHGTScorer(nn.Module):
         edge_sign: torch.Tensor,
         edge_beta: torch.Tensor,
         center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del split_edges
         h0 = self.in_proj(x) + self.node_type_emb(node_type)
         h1 = self.layer1(h0, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
         h2 = self.layer2(h1, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
@@ -323,6 +326,34 @@ class ChannelDecoupledSignedHGT(nn.Module):
         stats[:, 7] = sas_sum / denom
         return stats
 
+    def split_graph_edges(
+        self,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]:
+        """Pre-split graph edges into (structural_edges, causal_edges) tuples."""
+        if edge_src.numel() > 0:
+            c_mask = self._causal_mask(edge_rel)
+            s_mask = ~c_mask
+            struct_edges = (
+                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
+                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+            )
+            causal_edges = (
+                edge_src[c_mask], edge_dst[c_mask], edge_rel[c_mask],
+                edge_anc[c_mask], edge_sign[c_mask], edge_beta[c_mask],
+            )
+        else:
+            empty_l = edge_src
+            empty_f = edge_sign
+            struct_edges = (empty_l, empty_l, empty_l, empty_l, empty_f, empty_f)
+            causal_edges = (empty_l, empty_l, empty_l, empty_l, empty_f, empty_f)
+        return struct_edges, causal_edges
+
     def forward_subgraph(
         self,
         x: torch.Tensor,
@@ -334,28 +365,18 @@ class ChannelDecoupledSignedHGT(nn.Module):
         edge_sign: torch.Tensor,
         edge_beta: torch.Tensor,
         center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         N = x.shape[0]
         h0 = self.in_proj(x) + self.node_type_emb(node_type)
 
-        if edge_src.numel() > 0:
-            c_mask = self._causal_mask(edge_rel)
-            s_mask = ~c_mask
-            s_src, s_dst, s_rel, s_anc, s_sign, s_beta = (
-                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
-                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+        if split_edges is None:
+            split_edges = self.split_graph_edges(
+                edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
             )
-            c_src, c_dst, c_rel, c_anc, c_sign, c_beta = (
-                edge_src[c_mask], edge_dst[c_mask], edge_rel[c_mask],
-                edge_anc[c_mask], edge_sign[c_mask], edge_beta[c_mask],
-            )
-        else:
-            empty_l = edge_src
-            empty_f = edge_sign
-            s_src = s_dst = s_rel = s_anc = empty_l
-            s_sign = s_beta = empty_f
-            c_src = c_dst = c_rel = c_anc = empty_l
-            c_sign = c_beta = empty_f
+        (s_src, s_dst, s_rel, s_anc, s_sign, s_beta), (
+            c_src, c_dst, c_rel, c_anc, c_sign, c_beta
+        ) = split_edges
 
         # Pathway 1: Structural representation (PrimeKG PPI + non-disease ctx only)
         hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
@@ -541,10 +562,11 @@ def predict_logits(
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run frozen base scorer on a graph snapshot and return (logits, hidden_emb) for node_indices."""
     model.eval()
-    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    g, split_edges = _get_cached_full_graph(node_features, node_type, edges, device, model=model)
     logits, h = model.forward_subgraph(
         g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
         g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        split_edges=split_edges,
     )
     idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
     return logits[idx_t].cpu().numpy(), h[idx_t].cpu().numpy()
@@ -562,17 +584,18 @@ def predict_mc_dropout_probs(
 ) -> np.ndarray:
     """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
     model.train()  # activates dropout only; requires_grad remains False
-    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    g, split_edges = _get_cached_full_graph(node_features, node_type, edges, device, model=model)
     idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
     outs = []
     for _ in range(mc_samples):
         logits, _ = model.forward_subgraph(
             g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
             g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            split_edges=split_edges,
         )
-        outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
+        outs.append(torch.sigmoid(logits[idx_t]))
     model.eval()
-    return np.stack(outs, axis=0)
+    return torch.stack(outs, dim=0).cpu().numpy()
 
 
 @torch.no_grad()

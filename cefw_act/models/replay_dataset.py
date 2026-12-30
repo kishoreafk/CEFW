@@ -16,6 +16,7 @@ from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.splits import assert_disjoint_replay_splits
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
+from cefw_act.models.split_guards import validate_allowed_genes
 
 
 def build_masked_edge_replay_data(
@@ -51,6 +52,8 @@ def build_masked_edge_replay_data(
     When tissue_matched_neg=True, samples unobserved non-edges per observed tissue
     proportional to that tissue's observed positive frequency, preventing tissue-density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
+    When forbidden_genes is provided, raises ValueError if allowed_dst_genes overlaps
+    forbidden_genes. Train/val splits are grouped deterministically by destination gene.
     """
     if return_cal_split and cal_frac == 0.0:
         cal_frac = 0.15
@@ -63,7 +66,7 @@ def build_masked_edge_replay_data(
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
 
-    # Observed edges of the target relation incident to allowed train/cal genes
+    # Observed edges of the target relation incident to allowed training genes
     cand_idx = [
         i for i in range(len(obs_edges))
         if int(obs_edges.rel_type[i]) == target_rel_type and int(obs_edges.dst[i]) in allowed_set
@@ -180,6 +183,7 @@ def build_masked_edge_replay_data(
         cls_rel = np.concatenate([rels[p_i], neg_rels[n_i]], axis=0)
         cls_anc = np.concatenate([ancs[p_i], neg_ancs[n_i]], axis=0)
         cls_o = np.concatenate([o_pos[p_i], neg_o[n_i]], axis=0)
+        cls_dst = np.concatenate([dsts[p_i], neg_dsts[n_i]], axis=0)
 
         # Transition dataset: factual masked edges + counterfactual flips + subset of null edges
         n_null_tr = min(len(n_i), max(1, len(p_i) // 3))
@@ -193,13 +197,14 @@ def build_masked_edge_replay_data(
         tr_anc = np.concatenate([ancs[p_i], f_ancs[f_i], neg_ancs[ni_sub]], axis=0)
         tr_o = np.concatenate([o_pos[p_i], f_o[f_i], np.zeros(n_null_tr, dtype=np.int64)], axis=0)
         tr_delta = np.concatenate([delta_true[p_i], d_flip_true[f_i], np.zeros(n_null_tr, dtype=np.float32)], axis=0)
+        tr_dst = np.concatenate([dsts[p_i], f_dsts[f_i], neg_dsts[ni_sub]], axis=0)
 
         return {
             "cls_src": cls_src, "cls_dst": cls_dst,
             "cls_xv": cls_xv, "cls_xu": cls_xu, "cls_rel": cls_rel, "cls_anc": cls_anc, "cls_outcome": cls_o,
             "tr_src": tr_src, "tr_dst": tr_dst,
             "tr_xv": tr_xv, "tr_xv_full": tr_xv_full, "tr_xu": tr_xu, "tr_rel": tr_rel,
-            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta,
+            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta, "tr_dst": tr_dst,
         }
 
     if use_three_way:
