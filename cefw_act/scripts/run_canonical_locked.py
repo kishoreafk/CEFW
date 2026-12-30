@@ -30,9 +30,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import psutil
 import torch
-import torch.nn.functional as F
 import yaml
-from scipy.optimize import minimize_scalar
 from scipy.stats import spearmanr
 from sklearn.metrics import average_precision_score, roc_auc_score
 
@@ -53,7 +51,6 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
@@ -70,19 +67,19 @@ from cefw_act.models.baselines_wm import (
 )
 from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
-    CEFWProbabilisticMember,
     CEFWWorldModel,
-    compute_vicreg_reg,
-    outcome_val_to_idx,
     train_cefw_ensemble,
     train_cefw_world_model,
+)
+from cefw_act.models.loto_calibration import (
+    MaskedEgoCacheProxy,
+    fit_loto_ensemble_outcome_temp,
+    mask_replay_dict,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
     _sigmoid_np,
-    _softmax_np,
     audit_u0_per_study,
-    compute_3class_cal_metrics,
     fit_scorer_temperature,
 )
 from cefw_act.scripts.run_v4_gates import (
@@ -100,208 +97,7 @@ from cefw_act.scripts.run_v4_gates import (
 #   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
 #   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
 AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Masks self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
-
-    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on AD.
-    Frozen scorer calls extract_local_2hop_tensors -> forwarded unmasked to _base.
-    """
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
-
-
-def fit_loto_outcome_temp_matched(
-    oracle,
-    ego_wm,
-    allowed_genes: np.ndarray,
-    wm_cfg: dict,
-    device: torch.device,
-    seed: int,
-    max_pos_edges: int = 3200,
-    neg_null_ratio: float = 0.30,
-    loto_epochs: int = 35,
-    tissue_matched_neg: bool = True,
-) -> Tuple[float, dict]:
-    """4-fold Leave-One-Observed-Tissue-Out temperature calibration strictly inside G_0.
-
-    Uses tissue-matched negative sampling (matching replay_dataset.py) so sparse tissues
-    such as van_de_Bunt_islet are not flooded with synthetic negatives.
-    """
-    rng = np.random.default_rng(seed + 777)
-    allowed_set = set(int(g) for g in allowed_genes)
-    obs = oracle.obs_edges_0
-    t_lo = oracle.tissue_offset
-    n_obs_t = len(oracle.obs_tissues)
-    t_hi = t_lo + n_obs_t
-    tid_to_name = {t_lo + i: nm for i, nm in enumerate(oracle.obs_tissues)}
-
-    cand_idx = [
-        i for i in range(len(obs))
-        if int(obs.rel_type[i]) == REL_GENE_TISSUE
-        and int(obs.dst[i]) in allowed_set
-        and t_lo <= int(obs.src[i]) < t_hi
-    ]
-    rng.shuffle(cand_idx)
-    if len(cand_idx) > max_pos_edges:
-        cand_idx = cand_idx[:max_pos_edges]
-    cand_idx = np.array(cand_idx, dtype=np.int64)
-
-    srcs = obs.src[cand_idx]
-    dsts = obs.dst[cand_idx]
-    rels = obs.rel_type[cand_idx]
-    ancs = obs.ancestry[cand_idx]
-    o_pos = np.where(obs.sign[cand_idx] >= 0, 1, -1).astype(np.int64)
-
-    xv_pos = np.stack(
-        [ego_wm.get_masked_summary(int(d), int(s), int(r), int(a))
-         for s, d, r, a in zip(srcs, dsts, rels, ancs)],
-        axis=0,
-    )
-    xu_pos = ego_wm.get_ego_summaries(srcs.tolist())
-
-    obs_key_set = set(zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist()))
-    n_neg = int(round(len(cand_idx) * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
-    t_choices = np.arange(t_lo, t_hi, dtype=np.int64)
-    t_probs = None
-    if tissue_matched_neg and len(t_choices) > 0 and len(srcs) > 0:
-        t_counts = np.array([int(np.sum(srcs == t)) for t in t_choices], dtype=np.float64)
-        if t_counts.sum() > 0:
-            t_probs = t_counts / t_counts.sum()
-
-    ns, nd, na = [], [], []
-    attempts = 0
-    while len(ns) < n_neg and attempts < n_neg * 20:
-        attempts += 1
-        t_id = int(rng.choice(t_choices, p=t_probs)) if t_probs is not None else int(rng.integers(t_lo, t_hi))
-        g_id = int(rng.choice(allowed_genes))
-        a_id = int(oracle.node_ancestry[t_id])
-        if (t_id, g_id, REL_GENE_TISSUE, a_id) in obs_key_set:
-            continue
-        obs_key_set.add((t_id, g_id, REL_GENE_TISSUE, a_id))
-        ns.append(t_id); nd.append(g_id); na.append(a_id)
-
-    ns = np.array(ns, dtype=np.int64)
-    nd = np.array(nd, dtype=np.int64)
-    nr = np.full(len(ns), REL_GENE_TISSUE, dtype=np.int64)
-    na = np.array(na, dtype=np.int64)
-    no = np.zeros(len(ns), dtype=np.int64)
-    xv_neg = ego_wm.get_ego_summaries(nd.tolist())
-    xu_neg = ego_wm.get_ego_summaries(ns.tolist())
-
-    all_src = np.concatenate([srcs, ns])
-    all_xv = np.concatenate([xv_pos, xv_neg], axis=0)
-    all_xu = np.concatenate([xu_pos, xu_neg], axis=0)
-    all_rel = np.concatenate([rels, nr])
-    all_anc = np.concatenate([ancs, na])
-    all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
-
-    bs = int(wm_cfg.get("ens_batch_size", 512))
-    lr = float(wm_cfg.get("lr", 0.0025))
-    wd = float(wm_cfg.get("weight_decay", 0.001))
-    var_c = float(wm_cfg.get("vicreg_var_coeff", 2.0))
-    cov_c = float(wm_cfg.get("vicreg_cov_coeff", 0.08))
-
-    oof_logits, oof_y = [], []
-    per_tissue = {}
-    for fi in range(n_obs_t):
-        t_hold = t_lo + fi
-        tr_m = all_src != t_hold
-        va_m = all_src == t_hold
-        if tr_m.sum() < 32 or va_m.sum() < 8:
-            continue
-        torch.manual_seed(seed + 3001 + fi)
-        m = CEFWProbabilisticMember(
-            ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
-        ).to(device)
-        opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
-        xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
-        xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
-        rt_tr = torch.from_numpy(all_rel[tr_m]).to(device)
-        at_tr = torch.from_numpy(all_anc[tr_m]).to(device)
-        yy_tr = torch.from_numpy(all_y[tr_m]).to(device)
-        counts = torch.bincount(yy_tr, minlength=3).float().clamp(min=1.0)
-        ce_w = (counts.sum() / (3.0 * counts)).to(device)
-        steps = max(1, len(xv_tr) // bs)
-        for _ in range(loto_epochs):
-            m.train()
-            for _ in range(steps):
-                opt.zero_grad()
-                idx = torch.randint(0, len(xv_tr), (min(bs, len(xv_tr)),), device=device)
-                zv = m.encode(xv_tr[idx])
-                zu = m.encode(xu_tr[idx])
-                logits = m.predict_outcome_logits(zv, zu, rt_tr[idx], at_tr[idx])
-                loss_ce = F.cross_entropy(logits, yy_tr[idx], weight=ce_w)
-                loss_vic, _, _ = compute_vicreg_reg(torch.cat([zv, zu], dim=0), var_coeff=var_c, cov_coeff=cov_c)
-                (loss_ce + 0.5 * loss_vic).backward()
-                torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
-                opt.step()
-        m.eval()
-        with torch.no_grad():
-            l_va = m.predict_outcome_logits(
-                m.encode(torch.from_numpy(all_xv[va_m]).to(device)),
-                m.encode(torch.from_numpy(all_xu[va_m]).to(device)),
-                torch.from_numpy(all_rel[va_m]).to(device),
-                torch.from_numpy(all_anc[va_m]).to(device),
-            ).cpu().numpy()
-        y_va = all_y[va_m]
-        oof_logits.append(l_va)
-        oof_y.append(y_va)
-        per_tissue[tid_to_name[t_hold]] = compute_3class_cal_metrics(_softmax_np(l_va, 1.0), y_va)
-
-    if not oof_logits:
-        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
-
-    L = np.concatenate(oof_logits, axis=0)
-    Y = np.concatenate(oof_y, axis=0)
-
-    def nll(log_t: float) -> float:
-        p = np.clip(_softmax_np(L, float(np.exp(log_t))), 1e-7, 1.0)
-        return float(-np.mean(np.log(p[np.arange(len(Y)), Y])))
-
-    res = minimize_scalar(nll, bounds=(np.log(0.5), np.log(15.0)), method="bounded")
-    t_opt = float(np.exp(res.x))
-    return t_opt, {
-        "T_out_loto": round(t_opt, 4),
-        "tissue_matched_neg": tissue_matched_neg,
-        "pos_t_dist": {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)},
-        "neg_t_dist": {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)},
-        "before": compute_3class_cal_metrics(_softmax_np(L, 1.0), Y),
-        "after": compute_3class_cal_metrics(_softmax_np(L, t_opt), Y),
-        "per_obs_tissue": per_tissue,
-    }
+_mask_replay_dict = mask_replay_dict
 
 
 def run_locked_episode(
@@ -594,7 +390,10 @@ def main() -> int:
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--primary-gamma", type=float, default=0.80)
-    ap.add_argument("--loto-epochs", type=int, default=35)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=60)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
@@ -664,10 +463,17 @@ def main() -> int:
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
         va_wm = _mask_replay_dict(va_raw, zero_cols) if zero_cols else va_raw
 
-        # LOTO T_out strictly inside G_0 with matching tissue-matched neg_null
-        t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
-            oracle, ego_wm_0, allowed, cfg["world_model"], device,
-            seed=seed, loto_epochs=args.loto_epochs, tissue_matched_neg=True,
+        # Matched multi-task ensemble LOTO T_out strictly inside G_0
+        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+            oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
+            seed=seed,
+            loto_num_members=args.loto_num_members,
+            loto_epochs=args.loto_epochs,
+            beta_nll=args.beta_nll,
+            tissue_matched_neg=True,
+            zero_cols=zero_cols,
+            nll_weighting=args.loto_nll_weighting,
+            class_prior_bias=args.loto_class_prior_bias,
         )
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
@@ -742,6 +548,10 @@ def main() -> int:
         "tissue_matched_neg": True,
         "primary_alpha": 0.10,
         "primary_gamma": args.primary_gamma,
+        "loto_num_members": args.loto_num_members,
+        "loto_epochs": args.loto_epochs,
+        "loto_nll_weighting": args.loto_nll_weighting,
+        "loto_class_prior_bias": args.loto_class_prior_bias,
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),

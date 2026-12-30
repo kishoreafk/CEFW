@@ -30,10 +30,14 @@ from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
+from cefw_act.models.loto_calibration import (
+    MaskedEgoCacheProxy,
+    fit_loto_ensemble_outcome_temp,
+    mask_replay_dict,
+)
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
     audit_u0_per_study,
-    fit_loto_outcome_temp,
     fit_scorer_temperature,
     run_surgical_episode,
 )
@@ -44,43 +48,7 @@ from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_ora
 #   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
 #   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
 AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Read-only proxy masking self-count shortcut columns strictly for world-model inputs."""
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
+_mask_replay_dict = mask_replay_dict
 
 
 def main() -> int:
@@ -89,7 +57,10 @@ def main() -> int:
     ap.add_argument("--out-name", required=True)
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
-    ap.add_argument("--loto-epochs", type=int, default=35)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=60)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
@@ -139,8 +110,17 @@ def main() -> int:
         tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
         va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)
 
-        t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
+        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+            oracle, ego_0, scorer, allowed, cfg["world_model"], device,
+            seed=seed,
+            loto_num_members=args.loto_num_members,
+            loto_epochs=args.loto_epochs,
+            beta_nll=args.beta_nll,
+            tissue_matched_neg=True,
+            zero_cols=AD_LEAK_COLS,
+            nll_weighting=args.loto_nll_weighting,
+            class_prior_bias=args.loto_class_prior_bias,
+            include_masked16_diag=True,
         )
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
         ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_m, va_m, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
@@ -200,6 +180,10 @@ def main() -> int:
     out = {
         "experiment": "ad_noshortcut_check",
         "masked_cols": AD_LEAK_COLS,
+        "loto_num_members": args.loto_num_members,
+        "loto_epochs": args.loto_epochs,
+        "loto_nll_weighting": args.loto_nll_weighting,
+        "loto_class_prior_bias": args.loto_class_prior_bias,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_vram_gb": round(vram_gb, 4),

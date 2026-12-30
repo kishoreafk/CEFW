@@ -1,0 +1,824 @@
+"""Shared Leave-One-Tissue-Out (LOTO) multi-task ensemble temperature calibration.
+
+Aligns LOTO outcome probability calibration with CEFWProbabilisticEnsemble serving:
+  - Builds per-fold masked-edge replay data (factual positives, counterfactual
+    sign-flipped transitions, and unobserved null negatives) strictly inside G_0.
+  - Partitions strictly by observed tissue so the held-out tissue never enters
+    fold training or inner validation.
+  - Reuses `_train_prob_member` inside each LOTO fold so every fold member uses
+    the exact same 6-term multi-task loss, CosineAnnealingLR, 85% bootstrap
+    subsampling, and best-validation checkpointing as the serving ensemble.
+  - Collects per-member OOF logits via `predict_outcome_logits_members` and
+    optimizes `T_out` on ensemble-averaged probabilities matching
+    `CEFWProbabilisticEnsemble.predict_batch`.
+  - Aligns class weighting between inverse-frequency CE training and temperature
+    fitting via matched NLL weighting (default) or optional class-prior logit
+    bias correction.
+"""
+
+from __future__ import annotations
+
+import warnings
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+from scipy.optimize import minimize_scalar
+from sklearn.metrics import roc_auc_score
+
+from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
+from cefw_act.models.base_scorer import exact_counterfactual_logit_shifts
+from cefw_act.models.edit_world_model import (
+    CEFWProbabilisticEnsemble,
+    _train_prob_member,
+    outcome_val_to_idx,
+)
+
+
+class MaskedEgoCacheProxy:
+    """Masks shortcut columns strictly in world-model ego summary lookups.
+
+    Frozen scorer calls `extract_local_2hop_tensors` and reads `node_features`
+    directly on `_base`, keeping scorer targets unmasked.
+    """
+
+    def __init__(self, base_cache, zero_cols: Sequence[int]):
+        self._base = base_cache
+        self._zero_cols = [int(c) for c in zero_cols]
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def _mask(self, arr: np.ndarray) -> np.ndarray:
+        out = arr.copy()
+        if self._zero_cols:
+            out[..., self._zero_cols] = 0.0
+        return out
+
+    def get_ego_summaries(self, node_ids):
+        return self._mask(self._base.get_ego_summaries(node_ids))
+
+    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
+        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
+
+    def add_edges(self, new_edges):
+        return self._base.add_edges(new_edges)
+
+
+def mask_replay_dict(d: Dict[str, np.ndarray], zero_cols: Optional[Sequence[int]]) -> Dict[str, np.ndarray]:
+    """Zero out `zero_cols` on all world-model ego feature tensors in a replay dict."""
+    if not zero_cols:
+        return d
+    cols = [int(c) for c in zero_cols]
+    out: Dict[str, np.ndarray] = {}
+    for k, v in d.items():
+        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu") and len(v) > 0:
+            a = v.copy()
+            a[:, cols] = 0.0
+            out[k] = a
+        else:
+            out[k] = v
+    return out
+
+
+def _softmax_np(logits: np.ndarray, temp: float = 1.0, logit_bias: Optional[np.ndarray] = None) -> np.ndarray:
+    """Softmax over last axis of logits ([..., 3])."""
+    z = logits.astype(np.float64) / max(float(temp), 1e-4)
+    if logit_bias is not None:
+        z = z + np.asarray(logit_bias, dtype=np.float64)
+    z = z - np.max(z, axis=-1, keepdims=True)
+    ez = np.exp(np.clip(z, -40.0, 40.0))
+    return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
+
+
+def ensemble_probs_from_member_logits_np(
+    logits_m: np.ndarray,
+    temp: float = 1.0,
+    logit_bias: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Exact NumPy match to CEFWProbabilisticEnsemble.predict_batch:
+    mean_m softmax(logits_m / T [+ logit_bias]).
+
+    Args:
+        logits_m: Per-member raw 3-class logits of shape [M, N, 3].
+        temp: Positive temperature scalar.
+        logit_bias: Optional class logit bias of shape [3].
+    Returns:
+        Ensemble-averaged probabilities of shape [N, 3].
+    """
+    return _softmax_np(logits_m, temp=temp, logit_bias=logit_bias).mean(axis=0)
+
+
+def compute_ece(probs: np.ndarray, y_bin: np.ndarray, n_bins: int = 10) -> float:
+    probs = np.asarray(probs, dtype=np.float64)
+    y_bin = np.asarray(y_bin, dtype=np.float64)
+    if len(probs) == 0:
+        return 0.0
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i + 1]
+        m = (probs >= lo) & (probs <= hi if i == n_bins - 1 else probs < hi)
+        if m.sum() > 0:
+            ece += (m.sum() / len(probs)) * abs(float(y_bin[m].mean()) - float(probs[m].mean()))
+    return round(float(ece), 4)
+
+
+def compute_3class_cal_metrics(probs3: np.ndarray, y_idx: np.ndarray) -> dict:
+    """Compute 3-class calibration & discrimination metrics.
+
+    y_idx in {0, 1, 2} where 1=null, 0=-1, 2=+1.
+    """
+    if len(y_idx) == 0:
+        return {"n": 0}
+    p = np.clip(probs3.astype(np.float64), 1e-7, 1.0)
+    p = p / p.sum(axis=1, keepdims=True)
+    y_nn = (y_idx != 1).astype(np.int64)
+    p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7)
+    nll_3c = float(-np.mean(np.log(p[np.arange(len(y_idx)), y_idx])))
+    brier_nn = float(np.mean((p_nn - y_nn) ** 2))
+    conf = p.max(axis=1)
+    acc = (p.argmax(axis=1) == y_idx).astype(np.float64)
+    ece_3c = compute_ece(conf, acc, n_bins=10)
+    ece_nn = compute_ece(p_nn, y_nn, n_bins=10)
+    nn_auc = float(roc_auc_score(y_nn, p_nn)) if len(np.unique(y_nn)) == 2 else None
+    nn_mask = y_idx != 1
+    sign_auc = None
+    if nn_mask.sum() >= 4:
+        ys = (y_idx[nn_mask] == 2).astype(np.int64)
+        if len(np.unique(ys)) == 2:
+            ps = p[nn_mask, 2] / np.maximum(p[nn_mask, 0] + p[nn_mask, 2], 1e-7)
+            sign_auc = float(roc_auc_score(ys, ps))
+    return {
+        "n": int(len(y_idx)),
+        "n_nonnull": int(y_nn.sum()),
+        "emp_nonnull_rate": round(float(y_nn.mean()), 4),
+        "mean_pred_pnn": round(float(p_nn.mean()), 4),
+        "mean_pred_pmax": round(float(conf.mean()), 4),
+        "acc_3c": round(float(acc.mean()), 4),
+        "nll_3c": round(nll_3c, 4),
+        "brier_nn": round(brier_nn, 4),
+        "ece_nn": ece_nn,
+        "ece_3c": ece_3c,
+        "nonnull_auc": round(nn_auc, 4) if nn_auc is not None else None,
+        "sign_auc": round(sign_auc, 4) if sign_auc is not None else None,
+    }
+
+
+def _unwrap_ego_cache_and_cols(
+    ego_cache,
+    zero_cols: Optional[Sequence[int]] = None,
+) -> Tuple[object, Optional[List[int]]]:
+    """Unwrap MaskedEgoCacheProxy so scorer targets use unmasked ego_raw while merging zero_cols."""
+    cols: List[int] = []
+    cur = ego_cache
+    while hasattr(cur, "_base") and hasattr(cur, "_zero_cols"):
+        cols.extend(int(c) for c in cur._zero_cols)
+        cur = cur._base
+    if zero_cols is not None:
+        cols.extend(int(c) for c in zero_cols)
+    merged = sorted(set(cols)) if cols else None
+    return cur, merged
+
+
+def build_loto_replay_pool(
+    oracle,
+    ego_cache,
+    scorer,
+    allowed_genes: np.ndarray,
+    device: torch.device,
+    seed: int = 42,
+    max_pos_edges: int = 3200,
+    neg_null_ratio: float = 0.30,
+    target_rel_type: int = REL_GENE_TISSUE,
+    include_counterfactual_flips: bool = True,
+    tissue_matched_neg: bool = True,
+    zero_cols: Optional[Sequence[int]] = None,
+) -> Dict[str, object]:
+    """Build observed-graph G_0 replay pool with source tissue IDs for LOTO partitioning.
+
+    Never touches U_0, held-out tissues, or candidate genes.
+    Exact counterfactual delta_eta targets are computed on the UNMASKED ego cache +
+    frozen scorer; `zero_cols` masking is then applied identically to all world-model
+    ego feature arrays (matching serving replay construction).
+    """
+    ego_raw, eff_zero_cols = _unwrap_ego_cache_and_cols(ego_cache, zero_cols)
+    rng = np.random.default_rng(seed + 777)
+    allowed_set = set(int(g) for g in allowed_genes)
+    obs = oracle.obs_edges_0
+    t_lo = int(oracle.tissue_offset)
+    n_obs_t = len(oracle.obs_tissues)
+    t_hi = t_lo + n_obs_t
+    tid_to_name = {t_lo + i: nm for i, nm in enumerate(oracle.obs_tissues)}
+
+    cand_idx = [
+        i for i in range(len(obs))
+        if int(obs.rel_type[i]) == target_rel_type
+        and int(obs.dst[i]) in allowed_set
+        and t_lo <= int(obs.src[i]) < t_hi
+    ]
+    rng.shuffle(cand_idx)
+    if len(cand_idx) > max_pos_edges:
+        cand_idx = cand_idx[:max_pos_edges]
+    cand_idx = np.array(cand_idx, dtype=np.int64)
+
+    n_pos = len(cand_idx)
+    srcs = obs.src[cand_idx]
+    dsts = obs.dst[cand_idx]
+    rels = obs.rel_type[cand_idx]
+    ancs = obs.ancestry[cand_idx]
+    signs = obs.sign[cand_idx]
+    betas = obs.beta[cand_idx]
+    o_pos = np.where(signs >= 0, 1, -1).astype(np.int64)
+
+    if n_pos > 0:
+        skip_list = [(int(s), int(r), int(a)) for s, r, a in zip(srcs, rels, ancs)]
+        neg_deltas = exact_counterfactual_logit_shifts(
+            scorer, ego_raw, dsts.tolist(), skip_edges=skip_list, device=device, batch_size=128
+        )
+        delta_true = (-neg_deltas).astype(np.float32)
+        x_v_masked = np.stack(
+            [ego_raw.get_masked_summary(int(d), int(s), int(r), int(a))
+             for s, d, r, a in zip(srcs, dsts, rels, ancs)],
+            axis=0,
+        )
+        x_v_full = ego_raw.get_ego_summaries(dsts.tolist())
+        x_u = ego_raw.get_ego_summaries(srcs.tolist())
+    else:
+        neg_deltas = np.zeros(0, dtype=np.float32)
+        delta_true = np.zeros(0, dtype=np.float32)
+        x_v_masked = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+        x_v_full = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+        x_u = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+
+    if include_counterfactual_flips and n_pos > 0:
+        flip_sub = np.arange(0, n_pos, 2)
+        f_srcs = srcs[flip_sub]
+        f_dsts = dsts[flip_sub]
+        f_rels = rels[flip_sub]
+        f_ancs = ancs[flip_sub]
+        f_signs = -signs[flip_sub]
+        f_betas = betas[flip_sub]
+
+        f_skip = [(int(s), int(r), int(a)) for s, r, a in zip(f_srcs, f_rels, f_ancs)]
+        f_extra = [
+            (int(s), int(r), int(a), float(sg), float(bt))
+            for s, r, a, sg, bt in zip(f_srcs, f_rels, f_ancs, f_signs, f_betas)
+        ]
+        d_swap = exact_counterfactual_logit_shifts(
+            scorer, ego_raw, f_dsts.tolist(),
+            extra_edges=f_extra, skip_edges=f_skip, device=device, batch_size=128
+        )
+        d_flip_true = (d_swap - neg_deltas[flip_sub]).astype(np.float32)
+        f_xv_masked = x_v_masked[flip_sub].copy()
+        f_xu = x_u[flip_sub].copy()
+        f_xv_full = np.stack(
+            [ego_raw._compute_node_summary(int(d), extra_edge=ex, skip_edge=sk)
+             for d, ex, sk in zip(f_dsts, f_extra, f_skip)],
+            axis=0,
+        )
+        f_o = np.where(f_signs >= 0, 1, -1).astype(np.int64)
+    else:
+        f_srcs = np.zeros(0, dtype=np.int64)
+        f_dsts = np.zeros(0, dtype=np.int64)
+        f_rels = np.zeros(0, dtype=np.int64)
+        f_ancs = np.zeros(0, dtype=np.int64)
+        f_o = np.zeros(0, dtype=np.int64)
+        f_xv_masked = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+        f_xv_full = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+        f_xu = np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+        d_flip_true = np.zeros(0, dtype=np.float32)
+
+    obs_key_set = set(
+        zip(obs.src.tolist(), obs.dst.tolist(), obs.rel_type.tolist(), obs.ancestry.tolist())
+    )
+    n_neg = int(round(n_pos * neg_null_ratio / max(1.0 - neg_null_ratio, 0.1)))
+    t_choices = np.arange(t_lo, t_hi, dtype=np.int64)
+    allowed_unique = np.unique(allowed_genes).astype(np.int64)
+
+    ns, nd, na = [], [], []
+    if tissue_matched_neg and len(t_choices) > 0 and n_pos > 0 and n_neg > 0:
+        # Exact per-tissue sampling proportional to each tissue's observed positives,
+        # avoiding rejection-sampling bias that floods sparse tissues with synthetic nulls.
+        t_counts = np.array([int(np.sum(srcs == t)) for t in t_choices], dtype=np.float64)
+        if t_counts.sum() > 0:
+            t_probs = t_counts / t_counts.sum()
+            for t_id, tp in zip(t_choices, t_probs):
+                ti = int(t_id)
+                a_id = int(oracle.node_ancestry[ti])
+                target_t = int(round(n_neg * float(tp)))
+                if target_t <= 0:
+                    continue
+                unobs_g = [
+                    int(g) for g in allowed_unique
+                    if (ti, int(g), target_rel_type, a_id) not in obs_key_set
+                ]
+                if not unobs_g:
+                    continue
+                k_take = min(target_t, len(unobs_g))
+                picked = rng.choice(unobs_g, size=k_take, replace=False)
+                for g_id in picked:
+                    gi = int(g_id)
+                    obs_key_set.add((ti, gi, target_rel_type, a_id))
+                    ns.append(ti); nd.append(gi); na.append(a_id)
+    else:
+        attempts = 0
+        while len(ns) < n_neg and attempts < n_neg * 20:
+            attempts += 1
+            t_id = int(rng.integers(t_lo, t_hi))
+            g_id = int(rng.choice(allowed_genes))
+            a_id = int(oracle.node_ancestry[t_id])
+            if (t_id, g_id, target_rel_type, a_id) in obs_key_set:
+                continue
+            obs_key_set.add((t_id, g_id, target_rel_type, a_id))
+            ns.append(t_id); nd.append(g_id); na.append(a_id)
+
+    neg_srcs = np.array(ns, dtype=np.int64)
+    neg_dsts = np.array(nd, dtype=np.int64)
+    neg_rels = np.full(len(neg_srcs), target_rel_type, dtype=np.int64)
+    neg_ancs = np.array(na, dtype=np.int64)
+    neg_o = np.zeros(len(neg_srcs), dtype=np.int64)
+    neg_xv = (
+        ego_raw.get_ego_summaries(neg_dsts.tolist())
+        if len(neg_dsts) > 0
+        else np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+    )
+    neg_xu = (
+        ego_raw.get_ego_summaries(neg_srcs.tolist())
+        if len(neg_srcs) > 0
+        else np.zeros((0, ego_raw.ego_dim), dtype=np.float32)
+    )
+
+    # Apply identical shortcut column masking to ALL world-model ego feature tensors
+    if eff_zero_cols:
+        for arr in (x_v_masked, x_v_full, x_u, f_xv_masked, f_xv_full, f_xu, neg_xv, neg_xu):
+            if len(arr) > 0:
+                arr[:, eff_zero_cols] = 0.0
+
+    # Shortcut diagnostics on the (possibly masked) world-model inputs
+    pos_t_dist = {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)}
+    neg_t_dist = {tid_to_name[t_lo + i]: int((neg_srcs == (t_lo + i)).sum()) for i in range(n_obs_t)}
+    xv_diff_l2 = (
+        float(np.linalg.norm(x_v_masked.mean(axis=0) - neg_xv.mean(axis=0)))
+        if len(x_v_masked) > 0 and len(neg_xv) > 0
+        else 0.0
+    )
+    mask_effect_l2 = (
+        float(np.linalg.norm(x_v_masked - x_v_full, axis=1).mean())
+        if len(x_v_masked) > 0
+        else 0.0
+    )
+
+    top_xv_corrs = []
+    if len(x_v_masked) > 0 and len(neg_xv) > 0:
+        all_xv_diag = np.concatenate([x_v_masked, neg_xv], axis=0)
+        y_nn_diag = np.concatenate([np.ones(len(x_v_masked)), np.zeros(len(neg_xv))])
+        corrs_xv = []
+        for j in range(all_xv_diag.shape[1]):
+            sd = float(all_xv_diag[:, j].std())
+            if sd > 1e-6:
+                r = float(np.corrcoef(all_xv_diag[:, j], y_nn_diag)[0, 1])
+                if not np.isnan(r):
+                    corrs_xv.append((abs(r), j, r))
+        corrs_xv.sort(reverse=True)
+        top_xv_corrs = [{"dim": int(j), "r": round(r, 4)} for _, j, r in corrs_xv[:5]]
+
+    return {
+        "ego_dim": int(ego_raw.ego_dim),
+        "t_lo": t_lo,
+        "t_hi": t_hi,
+        "n_obs_t": n_obs_t,
+        "tid_to_name": tid_to_name,
+        "zero_cols": eff_zero_cols,
+        # Positive factual edges
+        "pos_src": srcs,
+        "pos_dst": dsts,
+        "pos_rel": rels,
+        "pos_anc": ancs,
+        "pos_o": o_pos,
+        "pos_xv_masked": x_v_masked,
+        "pos_xv_full": x_v_full,
+        "pos_xu": x_u,
+        "pos_delta": delta_true,
+        # Counterfactual sign-flipped transition tuples
+        "flip_src": f_srcs,
+        "flip_dst": f_dsts,
+        "flip_rel": f_rels,
+        "flip_anc": f_ancs,
+        "flip_o": f_o,
+        "flip_xv_masked": f_xv_masked,
+        "flip_xv_full": f_xv_full,
+        "flip_xu": f_xu,
+        "flip_delta": d_flip_true,
+        # Null non-edge tuples
+        "neg_src": neg_srcs,
+        "neg_dst": neg_dsts,
+        "neg_rel": neg_rels,
+        "neg_anc": neg_ancs,
+        "neg_o": neg_o,
+        "neg_xv": neg_xv,
+        "neg_xu": neg_xu,
+        # Diagnostics
+        "pos_t_dist": pos_t_dist,
+        "neg_t_dist": neg_t_dist,
+        "shortcut_diag": {
+            "pos_t_dist": pos_t_dist,
+            "neg_t_dist": neg_t_dist,
+            "xv_pos_neg_mean_l2": round(xv_diff_l2, 4),
+            "xv_mask_effect_l2": round(mask_effect_l2, 4),
+            "top_xv_nn_corrs": top_xv_corrs,
+        },
+    }
+
+
+def partition_loto_fold_replay(
+    pool: Dict[str, object],
+    holdout_tissue_id: int,
+    rng: np.random.Generator,
+    val_frac: float = 0.20,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Partition replay pool strictly by observed tissue for one LOTO fold.
+
+    Returns:
+        fold_train: Multi-task replay dict (cls_* and tr_*) strictly from src != holdout_tissue_id.
+        fold_inner_val: Multi-task inner validation replay dict strictly from src != holdout_tissue_id.
+        fold_eval: Held-out tissue classification dict strictly from src == holdout_tissue_id.
+    """
+    pos_src: np.ndarray = pool["pos_src"]  # type: ignore[assignment]
+    pos_dst: np.ndarray = pool["pos_dst"]  # type: ignore[assignment]
+    flip_src: np.ndarray = pool["flip_src"]  # type: ignore[assignment]
+    flip_dst: np.ndarray = pool["flip_dst"]  # type: ignore[assignment]
+    neg_src: np.ndarray = pool["neg_src"]  # type: ignore[assignment]
+
+    pos_in_idx = np.where(pos_src != holdout_tissue_id)[0]
+    pos_hold_idx = np.where(pos_src == holdout_tissue_id)[0]
+    neg_in_idx = np.where(neg_src != holdout_tissue_id)[0]
+    neg_hold_idx = np.where(neg_src == holdout_tissue_id)[0]
+    flip_in_idx = np.where(flip_src != holdout_tissue_id)[0]
+
+    def _split(idx_arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        n_items = len(idx_arr)
+        perm = rng.permutation(idx_arr)
+        nv = max(1, int(round(n_items * val_frac))) if n_items > 4 else 0
+        return perm[nv:], perm[:nv]
+
+    pos_tr, pos_va = _split(pos_in_idx)
+    neg_tr, neg_va = _split(neg_in_idx)
+
+    # Keep counterfactual flips aligned with inner-val edges (zero edge leakage between train & inner-val)
+    val_edge_keys = set(zip(pos_src[pos_va].tolist(), pos_dst[pos_va].tolist()))
+    if len(flip_in_idx) > 0:
+        flip_is_val = np.array(
+            [(int(flip_src[i]), int(flip_dst[i])) in val_edge_keys for i in flip_in_idx],
+            dtype=bool,
+        )
+        flip_tr = flip_in_idx[~flip_is_val]
+        flip_va = flip_in_idx[flip_is_val]
+    else:
+        flip_tr = np.zeros(0, dtype=np.int64)
+        flip_va = np.zeros(0, dtype=np.int64)
+
+    def _pack(p_i: np.ndarray, n_i: np.ndarray, f_i: np.ndarray) -> Dict[str, np.ndarray]:
+        cls_xv = np.concatenate([pool["pos_xv_masked"][p_i], pool["neg_xv"][n_i]], axis=0)
+        cls_xu = np.concatenate([pool["pos_xu"][p_i], pool["neg_xu"][n_i]], axis=0)
+        cls_rel = np.concatenate([pool["pos_rel"][p_i], pool["neg_rel"][n_i]], axis=0)
+        cls_anc = np.concatenate([pool["pos_anc"][p_i], pool["neg_anc"][n_i]], axis=0)
+        cls_o = np.concatenate([pool["pos_o"][p_i], pool["neg_o"][n_i]], axis=0)
+        cls_src = np.concatenate([pos_src[p_i], neg_src[n_i]], axis=0)
+
+        n_null_tr = min(len(n_i), max(1, len(p_i) // 3)) if len(n_i) > 0 else 0
+        ni_sub = n_i[:n_null_tr]
+        tr_xv = np.concatenate([pool["pos_xv_masked"][p_i], pool["flip_xv_masked"][f_i], pool["neg_xv"][ni_sub]], axis=0)
+        tr_xv_full = np.concatenate([pool["pos_xv_full"][p_i], pool["flip_xv_full"][f_i], pool["neg_xv"][ni_sub]], axis=0)
+        tr_xu = np.concatenate([pool["pos_xu"][p_i], pool["flip_xu"][f_i], pool["neg_xu"][ni_sub]], axis=0)
+        tr_rel = np.concatenate([pool["pos_rel"][p_i], pool["flip_rel"][f_i], pool["neg_rel"][ni_sub]], axis=0)
+        tr_anc = np.concatenate([pool["pos_anc"][p_i], pool["flip_anc"][f_i], pool["neg_anc"][ni_sub]], axis=0)
+        tr_o = np.concatenate([pool["pos_o"][p_i], pool["flip_o"][f_i], np.zeros(n_null_tr, dtype=np.int64)], axis=0)
+        tr_delta = np.concatenate([pool["pos_delta"][p_i], pool["flip_delta"][f_i], np.zeros(n_null_tr, dtype=np.float32)], axis=0)
+        tr_src = np.concatenate([pos_src[p_i], flip_src[f_i], neg_src[ni_sub]], axis=0)
+
+        return {
+            "cls_xv": cls_xv,
+            "cls_xu": cls_xu,
+            "cls_rel": cls_rel,
+            "cls_anc": cls_anc,
+            "cls_outcome": cls_o,
+            "cls_src": cls_src,
+            "tr_xv": tr_xv,
+            "tr_xv_full": tr_xv_full,
+            "tr_xu": tr_xu,
+            "tr_rel": tr_rel,
+            "tr_anc": tr_anc,
+            "tr_outcome": tr_o,
+            "tr_delta_eta": tr_delta,
+            "tr_src": tr_src,
+        }
+
+    fold_train = _pack(pos_tr, neg_tr, flip_tr)
+    fold_inner_val = _pack(pos_va, neg_va, flip_va)
+    fold_eval = {
+        "cls_xv": np.concatenate([pool["pos_xv_masked"][pos_hold_idx], pool["neg_xv"][neg_hold_idx]], axis=0),
+        "cls_xu": np.concatenate([pool["pos_xu"][pos_hold_idx], pool["neg_xu"][neg_hold_idx]], axis=0),
+        "cls_rel": np.concatenate([pool["pos_rel"][pos_hold_idx], pool["neg_rel"][neg_hold_idx]], axis=0),
+        "cls_anc": np.concatenate([pool["pos_anc"][pos_hold_idx], pool["neg_anc"][neg_hold_idx]], axis=0),
+        "cls_outcome": np.concatenate([pool["pos_o"][pos_hold_idx], pool["neg_o"][neg_hold_idx]], axis=0),
+        "cls_src": np.concatenate([pos_src[pos_hold_idx], neg_src[neg_hold_idx]], axis=0),
+    }
+    return fold_train, fold_inner_val, fold_eval
+
+
+def fit_ensemble_outcome_temperature(
+    logits_members: np.ndarray,
+    y_idx: np.ndarray,
+    nll_weighting: str = "unweighted",
+    class_prior_bias: bool = False,
+    t_bounds: Tuple[float, float] = (0.5, 15.0),
+) -> Tuple[float, Optional[np.ndarray], dict]:
+    """Fit scalar T_out on per-member OOF logits [M, N, 3] using exact ensemble aggregation.
+
+    Supports aligning class weighting with `_train_prob_member`'s inverse-frequency `ce_weights`:
+      - `nll_weighting="unweighted"` (default): minimizes standard unweighted 3-class NLL
+        on ensemble-averaged probabilities (guarantees monotonic OOF NLL improvement).
+      - `nll_weighting="matched"`: minimizes class-balanced NLL weighted by
+        `w_c = N / (3 * N_c)` matching `_train_prob_member`'s `ce_weights`.
+      - `class_prior_bias=True`: adds centered log-prior bias `-log(w_c)` to remove
+        the inverse-frequency logit shift before fitting `T_out` on unweighted NLL.
+    """
+    if nll_weighting not in ("matched", "unweighted"):
+        raise ValueError(f"Unsupported nll_weighting={nll_weighting!r}; expected 'matched' or 'unweighted'")
+    if len(y_idx) == 0:
+        return 1.0, None, {"obj_before": None, "obj_after": None}
+
+    y_arr = np.asarray(y_idx, dtype=np.int64)
+    counts = np.bincount(y_arr, minlength=3).astype(np.float64)
+    counts_safe = np.maximum(counts, 1.0)
+    inv_freq_w = counts_safe.sum() / (3.0 * counts_safe)
+
+    logit_bias: Optional[np.ndarray] = None
+    if class_prior_bias:
+        raw_bias = -np.log(inv_freq_w)
+        logit_bias = (raw_bias - raw_bias.mean()).astype(np.float64)
+        sample_w = np.ones(len(y_arr), dtype=np.float64)
+    elif nll_weighting == "matched":
+        sample_w = inv_freq_w[y_arr]
+    else:
+        sample_w = np.ones(len(y_arr), dtype=np.float64)
+
+    w_sum = float(np.maximum(sample_w.sum(), 1e-12))
+    row_idx = np.arange(len(y_arr))
+
+    def objective(log_t: float) -> float:
+        t = float(np.exp(log_t))
+        p = np.clip(
+            ensemble_probs_from_member_logits_np(logits_members, temp=t, logit_bias=logit_bias),
+            1e-7,
+            1.0,
+        )
+        losses = -np.log(p[row_idx, y_arr])
+        return float(np.sum(sample_w * losses) / w_sum)
+
+    res = minimize_scalar(
+        objective,
+        bounds=(np.log(max(t_bounds[0], 1e-4)), np.log(max(t_bounds[1], t_bounds[0] + 1e-3))),
+        method="bounded",
+    )
+    t_opt = float(np.exp(res.x))
+    return t_opt, logit_bias, {
+        "obj_before": round(objective(0.0), 4),
+        "obj_after": round(float(res.fun), 4),
+        "class_weights": [round(float(w), 4) for w in inv_freq_w],
+    }
+
+
+def fit_loto_ensemble_outcome_temp(
+    oracle,
+    ego_cache,
+    scorer,
+    allowed_genes: np.ndarray,
+    wm_cfg: dict,
+    device: torch.device,
+    seed: int,
+    max_pos_edges: int = 3200,
+    neg_null_ratio: float = 0.30,
+    loto_num_members: Optional[int] = None,
+    loto_epochs: Optional[int] = None,
+    beta_nll: float = 0.3,
+    tissue_matched_neg: bool = True,
+    zero_cols: Optional[Sequence[int]] = None,
+    nll_weighting: str = "unweighted",
+    class_prior_bias: bool = False,
+    min_fold_train_edges: int = 32,
+    min_fold_val_edges: int = 8,
+    min_fold_val_pos: int = 4,
+    include_masked16_diag: bool = False,
+    val_frac: float = 0.20,
+) -> Tuple[float, dict]:
+    """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
+
+    Trains a full multi-task `CEFWProbabilisticEnsemble` per held-out observed tissue fold
+    via `_train_prob_member` (identical 6-term multi-task loss, CosineAnnealingLR, 85%
+    bootstrap subsampling, and best-validation checkpointing), collects per-member OOF
+    logits via `predict_outcome_logits_members`, and fits scalar `T_out` using the exact
+    ensemble probability aggregation of `CEFWProbabilisticEnsemble.predict_batch`.
+    """
+    n_members = int(loto_num_members) if loto_num_members is not None else int(wm_cfg.get("ens_num_members", 5))
+    epochs = int(loto_epochs) if loto_epochs is not None else int(wm_cfg.get("ens_epochs", 60))
+    embed_dim = int(wm_cfg.get("embed_dim", 64))
+    hidden_dim = int(wm_cfg.get("hidden_dim", 128))
+
+    fold_cfg = dict(wm_cfg)
+    fold_cfg["ens_epochs"] = epochs
+
+    pool = build_loto_replay_pool(
+        oracle=oracle,
+        ego_cache=ego_cache,
+        scorer=scorer,
+        allowed_genes=allowed_genes,
+        device=device,
+        seed=seed,
+        max_pos_edges=max_pos_edges,
+        neg_null_ratio=neg_null_ratio,
+        tissue_matched_neg=tissue_matched_neg,
+        zero_cols=zero_cols,
+    )
+
+    ego_dim = int(pool["ego_dim"])  # type: ignore[arg-type]
+    t_lo = int(pool["t_lo"])  # type: ignore[arg-type]
+    n_obs_t = int(pool["n_obs_t"])  # type: ignore[arg-type]
+    tid_to_name: Dict[int, str] = pool["tid_to_name"]  # type: ignore[assignment]
+    eff_zero_cols: Optional[List[int]] = pool["zero_cols"]  # type: ignore[assignment]
+
+    train_mean_16 = None
+    if include_masked16_diag and oracle.node_features.shape[1] >= 16:
+        train_mean_16 = oracle.node_features[oracle.train_genes, :16].mean(axis=0)
+
+    oof_logits_members: List[np.ndarray] = []
+    oof_logits_m16_members: List[np.ndarray] = []
+    oof_y: List[np.ndarray] = []
+    per_tissue: Dict[str, dict] = {}
+    skipped_folds: List[dict] = []
+
+    for fi in range(n_obs_t):
+        t_hold = t_lo + fi
+        t_name = tid_to_name[t_hold]
+        fold_rng = np.random.default_rng(seed + 4001 + fi)
+        fold_train, fold_inner_val, fold_eval = partition_loto_fold_replay(
+            pool, holdout_tissue_id=t_hold, rng=fold_rng, val_frac=val_frac
+        )
+
+        n_tr_cls = len(fold_train["cls_outcome"])
+        n_tr_trans = len(fold_train["tr_outcome"])
+        n_iv_cls = len(fold_inner_val["cls_outcome"])
+        n_iv_trans = len(fold_inner_val["tr_outcome"])
+        n_ev_cls = len(fold_eval["cls_outcome"])
+        n_ev_pos = int((fold_eval["cls_outcome"] != 0).sum())
+
+        if (
+            n_tr_cls < min_fold_train_edges
+            or n_tr_trans < 16
+            or n_iv_cls < 2
+            or n_iv_trans < 2
+            or n_ev_cls < min_fold_val_edges
+            or n_ev_pos < min_fold_val_pos
+        ):
+            reason = (
+                f"sparse fold '{t_name}': n_tr_cls={n_tr_cls}, n_tr_trans={n_tr_trans}, "
+                f"n_inner_val_cls={n_iv_cls}, n_eval_cls={n_ev_cls}, n_eval_pos={n_ev_pos}"
+            )
+            warnings.warn(f"Skipping LOTO fold: {reason}", RuntimeWarning, stacklevel=2)
+            skipped_folds.append({"tissue": t_name, "reason": reason})
+            continue
+
+        fold_ens = CEFWProbabilisticEnsemble(
+            ego_dim=ego_dim,
+            num_members=n_members,
+            embed_dim=embed_dim,
+            hidden_dim=hidden_dim,
+            num_rel_types=4,
+        )
+        for mi, member in enumerate(fold_ens.members):
+            trained_m, _ = _train_prob_member(
+                member,
+                fold_train,
+                fold_inner_val,
+                fold_cfg,
+                device,
+                member_seed=seed + 3001 + 100 * fi + 1009 * (mi + 1),
+                beta_nll=beta_nll,
+            )
+            fold_ens.members[mi] = trained_m
+
+        fold_ens.eval()
+        with torch.no_grad():
+            xv_va = torch.from_numpy(fold_eval["cls_xv"]).to(device)
+            xu_va = torch.from_numpy(fold_eval["cls_xu"]).to(device)
+            rt_va = torch.from_numpy(fold_eval["cls_rel"]).to(device)
+            at_va = torch.from_numpy(fold_eval["cls_anc"]).to(device)
+            l_va_m = fold_ens.predict_outcome_logits_members(xv_va, xu_va, rt_va, at_va).cpu().numpy()
+
+            l_m16_m = None
+            if include_masked16_diag:
+                xu_m16 = fold_eval["cls_xu"].copy()
+                if train_mean_16 is not None and xu_m16.shape[1] >= 16:
+                    xu_m16[:, :16] = train_mean_16[None, :]
+                    if eff_zero_cols:
+                        xu_m16[:, eff_zero_cols] = 0.0
+                l_m16_m = fold_ens.predict_outcome_logits_members(
+                    xv_va, torch.from_numpy(xu_m16).to(device), rt_va, at_va
+                ).cpu().numpy()
+
+        y_va = outcome_val_to_idx(fold_eval["cls_outcome"])
+        oof_logits_members.append(l_va_m)
+        oof_y.append(y_va)
+        raw_metrics = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(l_va_m, temp=1.0), y_va
+        )
+        if include_masked16_diag and l_m16_m is not None:
+            oof_logits_m16_members.append(l_m16_m)
+            per_tissue[t_name] = {
+                "plain_raw": raw_metrics,
+                "masked16_raw": compute_3class_cal_metrics(
+                    ensemble_probs_from_member_logits_np(l_m16_m, temp=1.0), y_va
+                ),
+            }
+        else:
+            per_tissue[t_name] = raw_metrics
+
+    if not oof_logits_members:
+        return 1.0, {
+            "T_out_loto": 1.0,
+            "status": "insufficient_folds",
+            "loto_num_members": n_members,
+            "loto_epochs": epochs,
+            "beta_nll": beta_nll,
+            "nll_weighting": nll_weighting,
+            "class_prior_bias": class_prior_bias,
+            "logit_bias": None,
+            "tissue_matched_neg": tissue_matched_neg,
+            "zero_cols": eff_zero_cols,
+            "skipped_folds": skipped_folds,
+            "num_active_folds": 0,
+            "pos_t_dist": pool["pos_t_dist"],
+            "neg_t_dist": pool["neg_t_dist"],
+            "before": {},
+            "after": {},
+            "per_obs_tissue": per_tissue,
+            "shortcut_diag": pool["shortcut_diag"],
+        }
+
+    L_members = np.concatenate(oof_logits_members, axis=1)  # [M, N_oof, 3]
+    Y_oof = np.concatenate(oof_y, axis=0)
+
+    t_opt, logit_bias, fit_info = fit_ensemble_outcome_temperature(
+        L_members,
+        Y_oof,
+        nll_weighting=nll_weighting,
+        class_prior_bias=class_prior_bias,
+    )
+    before_metrics = compute_3class_cal_metrics(
+        ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
+    )
+    after_metrics = compute_3class_cal_metrics(
+        ensemble_probs_from_member_logits_np(L_members, temp=t_opt, logit_bias=logit_bias), Y_oof
+    )
+
+    audit: dict = {
+        "T_out_loto": round(t_opt, 4),
+        "loto_num_members": n_members,
+        "loto_epochs": epochs,
+        "beta_nll": beta_nll,
+        "nll_weighting": nll_weighting,
+        "class_prior_bias": class_prior_bias,
+        "logit_bias": [round(float(b), 4) for b in logit_bias] if logit_bias is not None else None,
+        "fit_info": fit_info,
+        "tissue_matched_neg": tissue_matched_neg,
+        "zero_cols": eff_zero_cols,
+        "skipped_folds": skipped_folds,
+        "num_active_folds": len(oof_logits_members),
+        "pos_t_dist": pool["pos_t_dist"],
+        "neg_t_dist": pool["neg_t_dist"],
+        "before": before_metrics,
+        "after": after_metrics,
+        "per_obs_tissue": per_tissue,
+        "shortcut_diag": pool["shortcut_diag"],
+    }
+
+    if include_masked16_diag and oof_logits_m16_members:
+        L_m16_members = np.concatenate(oof_logits_m16_members, axis=1)
+        t_m16, m16_bias, _ = fit_ensemble_outcome_temperature(
+            L_m16_members,
+            Y_oof,
+            nll_weighting=nll_weighting,
+            class_prior_bias=class_prior_bias,
+        )
+        audit["T_out_loto_masked16"] = round(t_m16, 4)
+        audit["plain_before"] = before_metrics
+        audit["plain_after"] = after_metrics
+        audit["masked16_before"] = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_m16_members, temp=1.0), Y_oof
+        )
+        audit["masked16_after"] = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_m16_members, temp=t_m16, logit_bias=m16_bias), Y_oof
+        )
+
+    return t_opt, audit

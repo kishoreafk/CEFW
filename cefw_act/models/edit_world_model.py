@@ -12,7 +12,7 @@ and non-null existence / driver magnitude via |b| and b^2 without memorizing nod
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -535,6 +535,28 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         return z_prime, mu
 
 
+def ensemble_outcome_probs_from_logits(
+    logits_members: torch.Tensor,
+    outcome_temp: float = 1.0,
+    logit_bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Exact ensemble probability aggregation: mean_m softmax(logits_m / T [+ logit_bias]).
+
+    Args:
+        logits_members: Per-member outcome logits of shape [M, B, 3].
+        outcome_temp: Positive scalar temperature applied before softmax.
+        logit_bias: Optional class logit bias of shape [3] (or broadcastable to [M, B, 3]).
+    Returns:
+        Ensemble-averaged 3-class probabilities of shape [B, 3].
+    """
+    t_out = max(float(outcome_temp), 1e-4)
+    scaled = logits_members / t_out if t_out != 1.0 else logits_members
+    if logit_bias is not None:
+        bias_t = logit_bias.to(device=scaled.device, dtype=scaled.dtype)
+        scaled = scaled + bias_t
+    return F.softmax(scaled, dim=-1).mean(dim=0)
+
+
 class CEFWProbabilisticEnsemble:
     """Compact M-member heteroscedastic beta-NLL ensemble (sigma_tot^2 = sigma_al^2 + sigma_ep^2)."""
 
@@ -599,12 +621,14 @@ class CEFWProbabilisticEnsemble:
         rel: torch.Tensor,
         anc: torch.Tensor,
         outcome_temp: float = 1.0,
+        logit_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (probs [B,3], mu [B,3], sigma_tot [B,3], var_al [B,3], var_ep [B,3])."""
         B = xv.shape[0]
         M = self.num_members
         device = xv.device
         t_out = max(float(outcome_temp), 1e-4)
+        bias_t = logit_bias.to(device=device, dtype=torch.float32) if logit_bias is not None else None
         p_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
         mu_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
         va_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
@@ -613,7 +637,10 @@ class CEFWProbabilisticEnsemble:
             zv = m.encode(xv)
             zu = m.encode(xu)
             o_logits = m.predict_outcome_logits(zv, zu, rel, anc)
-            p_all[mi] = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
+            scaled = o_logits / t_out if t_out != 1.0 else o_logits
+            if bias_t is not None:
+                scaled = scaled + bias_t
+            p_all[mi] = F.softmax(scaled, dim=-1)
             for k_idx in range(3):
                 ok = torch.full((B,), k_idx, dtype=torch.long, device=device)
                 _, mu_k, lv_k = m.rollout_dist(zv, zu, rel, anc, ok)
@@ -677,8 +704,8 @@ def _train_prob_member(
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
     rng = np.random.default_rng(member_seed)
-    boot_tr = torch.from_numpy(rng.choice(n_tr, size=max(16, int(0.85 * n_tr)), replace=False)).to(device)
-    boot_cls = torch.from_numpy(rng.choice(n_cls, size=max(16, int(0.85 * n_cls)), replace=False)).to(device)
+    boot_tr = torch.from_numpy(rng.choice(n_tr, size=min(n_tr, max(16, int(0.85 * n_tr))), replace=False)).to(device)
+    boot_cls = torch.from_numpy(rng.choice(n_cls, size=min(n_cls, max(16, int(0.85 * n_cls))), replace=False)).to(device)
     steps_per_ep = max(1, max(len(boot_cls), len(boot_tr)) // bs)
 
     best_score = -1e9
