@@ -273,24 +273,36 @@ def score_jepa_queries(
     ego_x = ego_cache.get_ego_summaries(unique_nodes)
     z_all = torch.from_numpy(ego_x).to(device)
     z_enc = []
+    z_tgt = []
     for start in range(0, len(unique_nodes), batch_size):
         end = min(start + batch_size, len(unique_nodes))
         z_enc.append(jepa.encode(z_all[start:end]))
+        z_tgt.append(jepa.target_encoder(z_all[start:end]))
     z_enc_t = torch.cat(z_enc, dim=0)
+    z_tgt_t = torch.cat(z_tgt, dim=0)
     u_idx = np.array([node_to_u[int(n)] for n in queries.src], dtype=np.int64)
     v_idx = np.array([node_to_u[int(n)] for n in queries.dst], dtype=np.int64)
 
     scores = np.zeros(m, dtype=np.float32)
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
-        zv = z_enc_t[torch.from_numpy(v_idx[start:end]).to(device)]
-        zu = z_enc_t[torch.from_numpy(u_idx[start:end]).to(device)]
+        v_b = torch.from_numpy(v_idx[start:end]).to(device)
+        u_b = torch.from_numpy(u_idx[start:end]).to(device)
+        zv = z_enc_t[v_b]
+        zv_tgt = z_tgt_t[v_b]
+        zu = z_enc_t[u_b]
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
-        zp = jepa.predict_latent(zv, zu, rt, at)
-        dz = zp - zv
-        dh = jepa.probe_delta(dz).squeeze(-1).abs()
-        scores[start:end] = (dz.norm(dim=-1) + dh).cpu().numpy()
+        feat_c = torch.cat([zv, zu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
+        o_probs = F.softmax(jepa.probe_outcome(feat_c), dim=-1)
+        exp_score = torch.zeros(end - start, device=device, dtype=zv.dtype)
+        for k_idx in range(3):
+            ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
+            zp_k = jepa.predict_latent(zv, zu, rt, at, ok)
+            dz_k = zp_k - zv
+            dh_k = jepa.probe_delta(dz_k).squeeze(-1).abs()
+            exp_score += o_probs[:, k_idx] * (dz_k.norm(dim=-1) + dh_k)
+        scores[start:end] = exp_score.cpu().numpy()
     return scores
 
 
