@@ -12,19 +12,18 @@ import numpy as np
 import pytest
 import torch
 
-from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.ego_cache import EgoSubgraphCache, compute_leak_mask_cols
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     SignedHGTScorer,
     exact_counterfactual_logit_shifts,
 )
+from cefw_act.models.calibration import fit_loto_outcome_temp_matched
+from cefw_act.models.loto_calibration import MaskedEgoCacheProxy
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_canonical_locked import (
-    AD_LEAK_COLS,
-    MaskedEgoCacheProxy,
-    fit_loto_outcome_temp_matched,
-)
+
+AD_LEAK_COLS = list(compute_leak_mask_cols("ad", core_dim=40, feat_dim=45, rel_stat_dim=40))
 
 
 # ---------------------------------------------------------------------------
@@ -69,12 +68,15 @@ class ReferencePythonEgoSubgraphCache:
         self._summary_cache: Dict[int, np.ndarray] = {}
         self.feat_dim = self.node_features.shape[1]
         self.rel_stat_dim = self.num_rel_types * 2 * 5
-        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
+        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 8
+        self.has_observed_anc1 = bool(len(edges) > 0 and np.any(edges.ancestry == 1))
 
     def add_edges(self, new_edges: EdgeArray) -> List[int]:
         if len(new_edges) == 0:
             return []
         self.edges = self.edges.concat(new_edges)
+        if np.any(new_edges.ancestry == 1):
+            self.has_observed_anc1 = True
         seeds = set()
         for s, d, r, a, sg, bt in zip(
             new_edges.src,
@@ -130,7 +132,7 @@ class ReferencePythonEgoSubgraphCache:
             nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
         if extra_edge is not None:
             nbrs = list(nbrs) + [extra_edge]
-        nbrs = self._cap_h1(nbrs)
+        # Summaries aggregate ALL 1-hop incoming edges without capping
 
         out = np.zeros(self.ego_dim, dtype=np.float32)
         out[: self.feat_dim] = self.node_features[node_id]
@@ -148,16 +150,30 @@ class ReferencePythonEgoSubgraphCache:
         h2_signed_sum = 0.0
         h2_count = 0.0
         causal_count = 0
+        obs_tissues = set()
 
         for s, r, a, sg, bt in nbrs:
-            slot = (r * 2 + a) * 5
-            out[offset_stats + slot] += 1.0
-            if sg >= 0:
-                out[offset_stats + slot + 1] += bt
-            else:
-                out[offset_stats + slot + 2] += bt
+            if int(self.node_type[s]) == 1:
+                obs_tissues.add(int(s))
             signed_b = sg * bt
-            out[offset_stats + slot + 3] += signed_b
+            # Block 1: pooled per-relation stats
+            slot_p = r * 5
+            out[offset_stats + slot_p] += 1.0
+            if sg >= 0:
+                out[offset_stats + slot_p + 1] += bt
+            else:
+                out[offset_stats + slot_p + 2] += bt
+            out[offset_stats + slot_p + 3] += signed_b
+
+            # Block 2: optional anc=1 delta stats
+            if self.has_observed_anc1 and a == 1:
+                slot_d = (self.num_rel_types + r) * 5
+                out[offset_stats + slot_d] += 1.0
+                if sg >= 0:
+                    out[offset_stats + slot_d + 1] += bt
+                else:
+                    out[offset_stats + slot_d + 2] += bt
+                out[offset_stats + slot_d + 3] += signed_b
 
             if self.causal_rel_types is None or r in self.causal_rel_types:
                 causal_count += 1
@@ -165,7 +181,7 @@ class ReferencePythonEgoSubgraphCache:
                     pos_total += bt
                 else:
                     neg_total += bt
-                if a == 1:
+                if self.has_observed_anc1 and a == 1:
                     sas_net += signed_b
                 else:
                     eur_net += signed_b
@@ -173,6 +189,9 @@ class ReferencePythonEgoSubgraphCache:
                 nbr_w_sum += abs(bt)
 
             h2_nbrs = self.in_adj[s]
+            if skip_edge is not None:
+                sk_s, sk_r, sk_a = skip_edge
+                h2_nbrs = [e for e in h2_nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
             if self.causal_rel_types is not None:
                 h2_nbrs = [e for e in h2_nbrs if e[1] in self.causal_rel_types]
             if h2_nbrs:
@@ -200,6 +219,8 @@ class ReferencePythonEgoSubgraphCache:
         out[offset_glob + 3] = sas_net
         out[offset_glob + 4] = eur_net
         out[offset_glob + 5] = h2_signed_sum / max(np.sqrt(h2_count), 1.0)
+        out[offset_glob + 6] = np.log1p(len(nbrs))
+        out[offset_glob + 7] = np.log1p(len(obs_tissues))
         return out
 
     def get_ego_summaries(self, node_ids):
@@ -707,18 +728,8 @@ def test_masked_proxy_and_loto_cache_reuse():
         max_pos_edges=500, neg_null_ratio=0.30, tissue_matched_neg=True,
     )
     cached_after_replay = ego_raw_0.masked_cache_size()
-    assert cached_after_replay == len(obs_edges)
-
-    # Now instrument compute_node_summaries_batch to count how many masked summaries LOTO recomputes
-    recompute_calls = []
-    orig_compute = ego_raw_0.compute_node_summaries_batch
-
-    def spy_compute(node_ids, extra_edges=None, skip_edges=None):
-        if skip_edges is not None:
-            recompute_calls.append(len(node_ids))
-        return orig_compute(node_ids, extra_edges=extra_edges, skip_edges=skip_edges)
-
-    ego_raw_0.compute_node_summaries_batch = spy_compute
+    # Train split uses an isolated train_cache (excluding val target edges); val split populates ego_raw_0
+    assert 0 < cached_after_replay <= len(obs_edges)
 
     fake_oracle = SimpleNamespace(
         obs_edges_0=obs_edges,
@@ -731,7 +742,24 @@ def test_masked_proxy_and_loto_cache_reuse():
         wm_cfg={"ens_batch_size": 64, "lr": 0.002, "weight_decay": 0.001},
         device=device, seed=42, max_pos_edges=500, loto_epochs=2, tissue_matched_neg=True,
     )
-    # Every edge in LOTO was already cached during build_masked_edge_replay_data -> ZERO recomputations!
+    assert ego_raw_0.masked_cache_size() == len(obs_edges)
+
+    # Now instrument compute_node_summaries_batch to verify repeat LOTO does ZERO masked recomputations
+    recompute_calls = []
+    orig_compute = ego_raw_0.compute_node_summaries_batch
+
+    def spy_compute(node_ids, extra_edges=None, skip_edges=None):
+        if skip_edges is not None:
+            recompute_calls.append(len(node_ids))
+        return orig_compute(node_ids, extra_edges=extra_edges, skip_edges=skip_edges)
+
+    ego_raw_0.compute_node_summaries_batch = spy_compute
+
+    fit_loto_outcome_temp_matched(
+        fake_oracle, ego_wm_0, allowed,
+        wm_cfg={"ens_batch_size": 64, "lr": 0.002, "weight_decay": 0.001},
+        device=device, seed=42, max_pos_edges=500, loto_epochs=2, tissue_matched_neg=True,
+    )
     assert recompute_calls == [], f"Expected zero masked summary recomputations in LOTO, got {recompute_calls}"
 
 

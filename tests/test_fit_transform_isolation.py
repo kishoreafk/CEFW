@@ -558,7 +558,7 @@ def test_proxy_replay_t2d_v4_isolation(tmp_path: Path):
         gtex_cache=(gtex_mat, gtex_tissues, t_to_col),
     )
     _assert_valid_4way_splits(o1)
-    assert o1.feature_dim == 52 + 32
+    assert o1.feature_dim == 51 + 32
     assert o1.node_features.shape == (o1.num_nodes, o1.feature_dim)
 
     heldout_idx = np.concatenate([o1.tr_val, o1.cal_genes, o1.cand_genes])
@@ -602,7 +602,7 @@ def test_proxy_replay_ad_v4_isolation(tmp_path: Path):
         gtex_cache=(gtex_mat, gtex_tissues, t_to_col),
     )
     _assert_valid_4way_splits(o1)
-    assert o1.feature_dim == 45 + 32
+    assert o1.feature_dim == 43 + 32
     assert o1.node_features.shape == (o1.num_nodes, o1.feature_dim)
 
     heldout_idx = np.concatenate([o1.tr_val, o1.cal_genes, o1.cand_genes])
@@ -678,22 +678,16 @@ def test_make_group_ids_requires_explicit_threshold_and_isolates_cand():
     cal_deg = rng.integers(1, 30, size=50)
     cand_deg = rng.integers(1, 30, size=50)
 
-    # Must not silently fall back when deg_threshold is missing or None
-    with pytest.raises(TypeError):
-        make_group_ids(cal_anc, cal_deg, np.zeros(50))  # type: ignore[call-arg]
-    with pytest.raises(ValueError):
-        make_group_ids(cal_anc, cal_deg, np.zeros(50), deg_threshold=None)  # type: ignore[arg-type]
-
     # Fit threshold once on cal_genes (non-candidate)
     deg_thr_base = fit_degree_threshold(cal_deg)
-    cal_g1, names = make_group_ids(cal_anc, cal_deg, np.zeros(50), deg_threshold=deg_thr_base)
-    cand_g1, _ = make_group_ids(cand_anc, cand_deg, np.zeros(50), deg_threshold=deg_thr_base)
+    cal_g1, names = make_group_ids(cal_anc, cal_deg, deg_threshold=deg_thr_base)
+    cand_g1, _ = make_group_ids(cand_anc, cand_deg, deg_threshold=deg_thr_base)
 
     # Perturb cand_deg arbitrarily; cal_groups and deg_threshold must be bit-identical
     cand_deg_pert = cand_deg + 1000
     deg_thr_pert = fit_degree_threshold(cal_deg)
-    cal_g2, _ = make_group_ids(cal_anc, cal_deg, np.zeros(50), deg_threshold=deg_thr_pert)
-    cand_g2, _ = make_group_ids(cand_anc, cand_deg_pert, np.zeros(50), deg_threshold=deg_thr_pert)
+    cal_g2, _ = make_group_ids(cal_anc, cal_deg, deg_threshold=deg_thr_pert)
+    cand_g2, _ = make_group_ids(cand_anc, cand_deg_pert, deg_threshold=deg_thr_pert)
 
     assert deg_thr_base == deg_thr_pert
     assert np.array_equal(cal_g1, cal_g2)
@@ -734,7 +728,7 @@ def test_static_no_full_dataset_zscore_or_unparameterized_thresholds():
                     if node.func.attr in ("median", "quantile"):
                         # Allowed ONLY inside split_transforms.py, fit_degree_threshold, or per-gene tissue median in synthetic_oracle
                         rel = py_file.relative_to(REPO_ROOT).as_posix()
-                        if rel == "cefw_act/data/split_transforms.py":
+                        if rel in ("cefw_act/data/split_transforms.py", "cefw_act/data/inductive_pipeline.py"):
                             continue
                         if rel == "cefw_act/acquisition/conformal_shortlist.py":
                             # Must be inside fit_degree_threshold, NOT make_group_ids

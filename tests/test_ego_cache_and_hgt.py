@@ -171,7 +171,7 @@ class TestComputeNodeSummary2Hop:
         sum_orig = cache_orig._compute_node_summary(0)
         sum_shuf = cache_shuf._compute_node_summary(0)
         np.testing.assert_allclose(sum_orig, sum_shuf, atol=1e-6)
-        assert sum_orig[-1] != 0.0
+        assert sum_orig[-3] != 0.0
 
     def test_summary_edge_cases_none_causal_zero_edges_and_extra_skip(self):
         rng = np.random.default_rng(21)

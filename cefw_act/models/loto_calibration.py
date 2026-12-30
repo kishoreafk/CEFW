@@ -61,6 +61,22 @@ class MaskedEgoCacheProxy:
     def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
         return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
 
+    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
+        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
+
+    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
+        return self._mask(
+            self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta)
+        )
+
+    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
+        return self._mask(
+            self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas)
+        )
+
+    def clone(self) -> "MaskedEgoCacheProxy":
+        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
+
     def add_edges(self, new_edges):
         return self._base.add_edges(new_edges)
 

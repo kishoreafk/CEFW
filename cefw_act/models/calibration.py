@@ -388,6 +388,7 @@ def fit_loto_outcome_temp_matched(
     if not fold_specs:
         return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
 
+    eff_loto_epochs = int(wm_cfg.get("loto_epochs", 90)) if loto_epochs is None else int(loto_epochs)
     oof_logits, _ = train_loto_outcome_folds(
         all_xv=all_xv,
         all_xu=all_xu,
@@ -399,7 +400,7 @@ def fit_loto_outcome_temp_matched(
         wm_cfg=wm_cfg,
         device=device,
         seed=seed,
-        loto_epochs=loto_epochs,
+        loto_epochs=eff_loto_epochs,
     )
 
     oof_y = []
@@ -413,19 +414,18 @@ def fit_loto_outcome_temp_matched(
     Y = np.concatenate(oof_y, axis=0)
 
     def nll(log_t: float) -> float:
-        p = np.clip(_ens_probs_from_member_logits(L_m, float(np.exp(log_t))), 1e-7, 1.0)
+        p = np.clip(_softmax_np(L, float(np.exp(log_t))), 1e-7, 1.0)
         return float(-np.mean(np.log(p[np.arange(len(Y)), Y])))
 
     res = minimize_scalar(nll, bounds=(np.log(0.5), np.log(15.0)), method="bounded")
     t_opt = float(np.exp(res.x))
     return t_opt, {
         "T_out_loto": round(t_opt, 4),
-        "num_members": num_members,
-        "loto_epochs": epochs,
+        "loto_epochs": loto_epochs,
         "tissue_matched_neg": tissue_matched_neg,
         "pos_t_dist": {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)},
         "neg_t_dist": {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)},
-        "before": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, 1.0), Y),
-        "after": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, t_opt), Y),
+        "before": compute_3class_cal_metrics(_softmax_np(L, 1.0), Y),
+        "after": compute_3class_cal_metrics(_softmax_np(L, t_opt), Y),
         "per_obs_tissue": per_tissue,
     }

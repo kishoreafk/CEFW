@@ -525,10 +525,10 @@ def test_ad_oracle_handles_absent_gene_disease_and_anc1():
         num_rel_types=4,
         causal_rel_types=CAUSAL_REL_TYPES,
     )
-    # AD ego_dim must remain compatible with AD_LEAK_COLS = [9, 43, 94, 128]
-    assert ego_0.feat_dim == 45
+    # AD feat_dim=43 (39 core + 4 type/anc) and ego_dim=43+40+43+8=134 after static count removal
+    assert ego_0.feat_dim == 43
     assert ego_0.rel_stat_dim == 40
-    assert ego_0.ego_dim == 136
+    assert ego_0.ego_dim == 134
 
     scorer = ChannelDecoupledSignedHGT(
         in_dim=oracle.feature_dim, hidden_dim=32, num_heads=4, num_rel_types=4, causal_rel_types=CAUSAL_REL_TYPES

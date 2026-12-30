@@ -86,7 +86,7 @@ def test_outcome_polish_freezes_rollout_and_shared_compat():
     toid = torch.from_numpy(val_data["tr_outcome"] + 1)
     with torch.no_grad():
         pre_zp, pre_delta = model.rollout(model.encode(txv), model.encode(txu), trel, tanc, toid)
-    pre_bil_mat = model.bil_mat.detach().clone()
+    pre_bil_mat = {k: v.detach().clone() for k, v in model.bil_mat.state_dict().items()}
     pre_compat_v = {k: v.detach().clone() for k, v in model.compat_v.state_dict().items()}
     pre_compat_u = {k: v.detach().clone() for k, v in model.compat_u.state_dict().items()}
 
@@ -99,14 +99,15 @@ def test_outcome_polish_freezes_rollout_and_shared_compat():
         device,
     )
 
-    assert torch.equal(trained.bil_mat.detach(), pre_bil_mat)
+    for k, v in pre_bil_mat.items():
+        assert torch.equal(trained.bil_mat.state_dict()[k].detach(), v)
     for k, v in pre_compat_v.items():
         assert torch.equal(trained.compat_v.state_dict()[k].detach(), v)
     for k, v in pre_compat_u.items():
         assert torch.equal(trained.compat_u.state_dict()[k].detach(), v)
 
     # requires_grad must be restored after polish
-    assert trained.bil_mat.requires_grad
+    assert all(p.requires_grad for p in trained.bil_mat.parameters())
     assert all(p.requires_grad for p in trained.compat_v.parameters())
     assert all(p.requires_grad for p in trained.compat_u.parameters())
 
@@ -181,10 +182,12 @@ def test_infonce_minibatches_have_no_duplicates_in_training():
     def spy_encode_det(x):
         if det.training and x.shape[0] > 0:
             col0 = x[:, 0].detach().cpu().numpy()
-            # Transition batches have exact multiples of 100.0 in col0
-            if np.allclose(col0 % 100.0, 0.0, atol=1e-4) and np.all(col0 >= 0.0):
-                seen_det_batches.append(col0)
-                assert len(np.unique(col0)) == len(col0), "Duplicate sample found in det_wm InfoNCE batch"
+            # Transition batches have exact multiples of 100.0 in col0 (may be part of a fused encode batch)
+            tr_mask = (np.abs(col0 % 100.0) < 1e-4) & (col0 >= 0.0)
+            if int(tr_mask.sum()) >= 2:
+                tr_col0 = col0[tr_mask]
+                seen_det_batches.append(tr_col0)
+                assert len(np.unique(tr_col0)) == len(tr_col0), "Duplicate sample found in det_wm InfoNCE batch"
         return orig_encode(x)
 
     det.encode = spy_encode_det  # type: ignore[method-assign]
@@ -199,9 +202,11 @@ def test_infonce_minibatches_have_no_duplicates_in_training():
     def spy_encode_prob(x):
         if prob.training and x.shape[0] > 0:
             col0 = x[:, 0].detach().cpu().numpy()
-            if np.allclose(col0 % 100.0, 0.0, atol=1e-4) and np.all(col0 >= 0.0):
-                seen_prob_batches.append(col0)
-                assert len(np.unique(col0)) == len(col0), "Duplicate sample found in prob_member InfoNCE batch"
+            tr_mask = (np.abs(col0 % 100.0) < 1e-4) & (col0 >= 0.0)
+            if int(tr_mask.sum()) >= 2:
+                tr_col0 = col0[tr_mask]
+                seen_prob_batches.append(tr_col0)
+                assert len(np.unique(tr_col0)) == len(tr_col0), "Duplicate sample found in prob_member InfoNCE batch"
         return orig_encode_p(x)
 
     prob.encode = spy_encode_prob  # type: ignore[method-assign]

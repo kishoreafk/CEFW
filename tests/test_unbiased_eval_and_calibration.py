@@ -32,11 +32,9 @@ from cefw_act.scripts.compute_v4_rigor_stats import (
     paired_stats as rigor_paired_stats,
     summarize_disease,
 )
+from cefw_act.models.calibration import fit_loto_outcome_temp_matched
 from cefw_act.scripts.eval_g3_conformal_sweep import sweep_disease
-from cefw_act.scripts.run_canonical_locked import (
-    derive_policy_seed,
-    fit_loto_outcome_temp_matched,
-)
+from cefw_act.seeding import derive_seed as derive_policy_seed
 
 REPORTS = ROOT / "cefw_act" / "reports"
 
@@ -268,7 +266,7 @@ def test_derive_policy_seed_independent_of_pythonhashseed():
     code = (
         "import json, sys; "
         f"sys.path.insert(0, {str(ROOT)!r}); "
-        "from cefw_act.scripts.run_canonical_locked import derive_policy_seed; "
+        "from cefw_act.seeding import derive_seed as derive_policy_seed; "
         f"pols = {policies!r}; "
         "print(json.dumps({p: derive_policy_seed(42, p) for p in pols}))"
     )

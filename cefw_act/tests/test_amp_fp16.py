@@ -102,7 +102,7 @@ def _assert_all_linear_aligned_8(module: nn.Module, name: str) -> None:
     """
     for sub_name, sub in module.named_modules():
         if isinstance(sub, nn.Linear):
-            if sub.out_features in (1, 2, 3) and sub_name.endswith("signed_readout"):
+            if sub.out_features in (1, 2, 3) and "signed_readout" in sub_name:
                 # Final 1-dim direct edge-kind readout head is excluded
                 continue
             assert sub.in_features % 8 == 0, (
@@ -181,8 +181,8 @@ def test_multiple_of_8_alignment_and_feature_contract_preserved():
         edges=empty_edges,
         num_rel_types=4,
     )
-    assert cache.ego_dim == 140
-    assert cache.get_ego_summaries([0, 1]).shape == (2, 140)
+    assert cache.ego_dim == 142
+    assert cache.get_ego_summaries([0, 1]).shape == (2, 142)
 
     # Check exact padded dimensions specified in Requirement 6
     wm = CEFWWorldModel(ego_dim=140, embed_dim=64, hidden_dim=128, num_rel_types=4)
@@ -284,7 +284,7 @@ def test_hazard3_compat_features_fp32_guard_and_preclamp():
     wm.eval()
     # Force large s_val > 500 so s_val.pow(2) would overflow FP16 without pre-clamp
     with torch.no_grad():
-        wm.bil_mat.fill_(2.0)
+        wm.bil_mat.base.fill_(2.0)
     zv = torch.full((16, 64), 20.0, device=device, dtype=torch.float16)
     zu = torch.full((16, 64), 20.0, device=device, dtype=torch.float16)
     rel = torch.zeros(16, device=device, dtype=torch.long)

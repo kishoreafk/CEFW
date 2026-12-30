@@ -23,6 +23,10 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
+from cefw_act.data.split_transforms import (
+    fit_quantile_threshold,
+    split_gene_indices,
+)
 from cefw_act.data.split_verifier import verify_oracle_integrity
 
 

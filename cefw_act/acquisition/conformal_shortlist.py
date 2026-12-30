@@ -543,15 +543,18 @@ def compute_density_ratio_weights(
     n_cand = float(n_cand_int)
     n_cells = float(len(groups) * n_l_bins)
 
+    lo_clip, hi_clip = float(clip_bounds[0]), float(clip_bounds[1])
+
     # Match (group, logit_bin) marginals with Laplace smoothing
     for g in groups:
         for b in range(n_l_bins):
             mc = (cal_g == g) & (cal_bin == b)
             if not np.any(mc):
                 continue
-            p_cand = (mt.sum() + 0.5) / (n_cand + 0.5 * len(groups) * (len(edges) + 1))
-            p_cal = (mc.sum() + 0.5) / (n_cal + 0.5 * len(groups) * (len(edges) + 1))
-            w[mc] = np.clip(p_cand / p_cal, 0.25, 4.0)
+            mt = (cand_g == g) & (cand_bin == b)
+            p_cand = (mt.sum() + 0.5) / (n_cand + 0.5 * n_cells)
+            p_cal = (mc.sum() + 0.5) / (n_cal + 0.5 * n_cells)
+            w[mc] = np.clip(p_cand / p_cal, lo_clip, hi_clip)
     return w
 
 
@@ -571,8 +574,7 @@ def compute_degree_cutoff(obs_degree: np.ndarray) -> float:
 def make_group_ids(
     node_ancestry: np.ndarray,
     obs_degree: np.ndarray,
-    is_conflict_obs: np.ndarray,
-    deg_threshold: float,
+    deg_threshold: Optional[float] = None,
 ) -> Tuple[np.ndarray, Dict[int, str]]:
     """Create interpretable multivalid strata from observable metadata using a frozen degree threshold."""
     if deg_threshold is None:

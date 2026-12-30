@@ -25,6 +25,13 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.inductive_pipeline import aggregate_train_only_node_features
+from cefw_act.data.split_transforms import (
+    fit_apply_median_threshold,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    split_gene_indices,
+)
 from cefw_act.data.split_verifier import (
     assert_unique_keys,
     deduplicate_by_key,
@@ -110,16 +117,16 @@ class RealT2DProxyReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        joined_meta = select_inductive_gene_universe(
+        universe = select_temporal_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
-            max_genes=self.max_genes,
             pan=pan,
             min_gnomad_genes=2000,
         )
@@ -166,7 +173,6 @@ class RealT2DProxyReplayOracle:
         # Observable ancestry tag: mark genes with high CSA coverage vs depleted (train-only median split on clipped csa_missing_frac)
         csa_miss = np.nan_to_num(joined_meta["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0)
         csa_miss = np.clip(csa_miss, 0.0, 1.0)
-        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
         # Genes with low csa_missing_frac (richer CSA evidence) = 1; depleted = 0 (threshold fit strictly on tr_fit!)
         gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")

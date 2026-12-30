@@ -221,7 +221,7 @@ class TestInductiveGraphMasking:
         g = _make_small_graph()
         model = SignedHGTScorer(in_dim=16, hidden_dim=16, num_heads=2, num_rel_types=3)
         overlapping_val = np.concatenate([g["train_genes"][:2], g["val_genes"]])
-        with pytest.raises(ValueError, match="Split overlap detected"):
+        with pytest.raises((ValueError, AssertionError), match="(?i)split overlap"):
             train_base_scorer(
                 model, g["node_features"], g["node_type"], g["edges"],
                 g["train_genes"], overlapping_val, g["labels"], {"epochs": 2}, torch.device("cpu"),

@@ -57,6 +57,7 @@ world_model:
   ens_eval_every: 10
   lambda_nll: 0.75
   ens_val_nll_weight: 0.25
+  use_amp: true
 
 jepa_baseline:
   embed_dim: 64

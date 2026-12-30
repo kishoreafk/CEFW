@@ -30,6 +30,7 @@ from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     SignedHGTLayer,
     SignedHGTScorer,
+    _effective_residual_mask,
     predict_logits,
 )
 from cefw_act.models.edit_world_model import (
@@ -240,14 +241,17 @@ def _ref_signed_hgt_layer_forward(layer: SignedHGTLayer, h, node_type, edge_src,
         Q = layer.q_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
         K = layer.k_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
         V = layer.v_proj(h_typed)
-        edge_kind = edge_rel * layer.num_ancestries + edge_anc
+        anc_m = layer._anc_mask(h.dtype).view(1, layer.num_ancestries, 1)
+        att_scale = layer.rel_att_scale_base[edge_rel] + (layer.rel_att_scale_anc_res * anc_m)[edge_rel, edge_anc]
+        msg_scale = layer.rel_msg_scale_base[edge_rel] + (layer.rel_msg_scale_anc_res * anc_m)[edge_rel, edge_anc]
+        msg_gate = layer.rel_msg_gate_base(edge_rel) + (layer.rel_msg_gate_anc_res * anc_m)[edge_rel, edge_anc]
         q_e = Q[edge_dst]
         k_e = K[edge_src]
         att = (q_e * k_e).sum(dim=-1) / (layer.head_dim ** 0.5)
-        att = att * layer.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+        att = att * att_scale + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
         att_w = torch.sigmoid(att) * (0.35 + layer.beta_weight.abs() * edge_beta.unsqueeze(-1))
-        signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * layer.rel_msg_gate(edge_kind))
-        src_val = (V[edge_src] * layer.rel_msg_scale[edge_kind]) + signed_base
+        signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * msg_gate)
+        src_val = (V[edge_src] * msg_scale) + signed_base
         msg = src_val * edge_sign.unsqueeze(-1)
         msg = (msg.view(-1, layer.num_heads, layer.head_dim) * att_w.unsqueeze(-1)).view(-1, layer.hidden_dim)
         msg = layer.dropout(msg)
@@ -264,18 +268,27 @@ def _ref_signed_hgt_scorer_forward(model: SignedHGTScorer, x, node_type, edge_sr
     h1 = _ref_signed_hgt_layer_forward(model.layer1, h0, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
     h2 = _ref_signed_hgt_layer_forward(model.layer2, h1, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
     N = x.shape[0]
+    rel_bal = torch.zeros(N, model.num_rel_types, device=x.device, dtype=x.dtype)
     ek_dim = model.num_rel_types * model.num_ancestries
     direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
     if edge_src.numel() > 0:
+        sb = edge_sign * edge_beta
+        rel_bal.index_add_(0, edge_dst, F.one_hot(edge_rel, model.num_rel_types).to(x.dtype) * sb.unsqueeze(-1))
         ek = edge_rel * model.num_ancestries + edge_anc
         contrib = torch.zeros(edge_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-        contrib.scatter_(1, ek.unsqueeze(-1), (edge_sign * edge_beta).unsqueeze(-1))
+        contrib.scatter_(1, ek.unsqueeze(-1), sb.unsqueeze(-1))
         direct_bal.index_add_(0, edge_dst, contrib)
     if center_idx is not None:
-        h0_c, h2_c, db_c = h0[center_idx], h2[center_idx], direct_bal[center_idx]
+        h0_c, h2_c, rb_c, db_c = h0[center_idx], h2[center_idx], rel_bal[center_idx], direct_bal[center_idx]
     else:
-        h0_c, h2_c, db_c = h0, h2, direct_bal
-    logits = model.head(torch.cat([h0_c, h2_c], dim=-1)).squeeze(-1) + model.signed_readout(db_c).squeeze(-1)
+        h0_c, h2_c, rb_c, db_c = h0, h2, rel_bal, direct_bal
+    anc_m = _effective_residual_mask(model.observed_ancestries, x.dtype)
+    anc_flat = anc_m.unsqueeze(0).expand(model.num_rel_types, -1).reshape(1, -1)
+    logits = (
+        model.head(torch.cat([h0_c, h2_c], dim=-1)).squeeze(-1)
+        + model.signed_readout_rel(rb_c).squeeze(-1)
+        + F.linear(db_c, model.signed_readout_anc_res.weight * anc_flat).squeeze(-1)
+    )
     return logits, h2_c
 
 
@@ -305,20 +318,26 @@ def _ref_channel_decoupled_forward(model: ChannelDecoupledSignedHGT, x, node_typ
     h_causal = model.causal_fuse(torch.cat([hc_msg, model.causal_stat_proj(causal_stats)], dim=-1))
     gamma_v = 2.0 * torch.sigmoid(model.gamma_gate(torch.cat([h_struct, causal_stats], dim=-1)))
     h_final = h_struct + gamma_v * h_causal
+    rel_bal = torch.zeros(N, model.num_rel_types, device=x.device, dtype=x.dtype)
     ek_dim = model.num_rel_types * model.num_ancestries
     direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
     if c_src.numel() > 0:
+        sb = c_sign * c_beta
+        rel_bal.index_add_(0, c_dst, F.one_hot(c_rel, model.num_rel_types).to(x.dtype) * sb.unsqueeze(-1))
         ek = c_rel * model.num_ancestries + c_anc
         contrib = torch.zeros(c_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
-        contrib.scatter_(1, ek.unsqueeze(-1), (c_sign * c_beta).unsqueeze(-1))
+        contrib.scatter_(1, ek.unsqueeze(-1), sb.unsqueeze(-1))
         direct_bal.index_add_(0, c_dst, contrib)
     if center_idx is not None:
-        h0_c, hf_c, cs_c, db_c = h0[center_idx], h_final[center_idx], causal_stats[center_idx], direct_bal[center_idx]
+        h0_c, hf_c, cs_c, rb_c, db_c = h0[center_idx], h_final[center_idx], causal_stats[center_idx], rel_bal[center_idx], direct_bal[center_idx]
     else:
-        h0_c, hf_c, cs_c, db_c = h0, h_final, causal_stats, direct_bal
+        h0_c, hf_c, cs_c, rb_c, db_c = h0, h_final, causal_stats, rel_bal, direct_bal
+    anc_m = _effective_residual_mask(model.observed_ancestries, x.dtype)
+    anc_flat = anc_m.unsqueeze(0).expand(model.num_rel_types, -1).reshape(1, -1)
     logits = (
         model.head(torch.cat([h0_c, hf_c, cs_c], dim=-1)).squeeze(-1)
-        + model.signed_readout(db_c).squeeze(-1)
+        + model.signed_readout_rel(rb_c).squeeze(-1)
+        + F.linear(db_c, model.signed_readout_anc_res.weight * anc_flat).squeeze(-1)
         + model.conflict_readout(cs_c).squeeze(-1)
     )
     return logits, hf_c
@@ -346,12 +365,15 @@ class _RefEgoSubgraphCache:
         self._summary_cache = {}
         self.feat_dim = self.node_features.shape[1]
         self.rel_stat_dim = self.num_rel_types * 2 * 5
-        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
+        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 8
+        self.has_observed_anc1 = bool(len(edges) > 0 and np.any(edges.ancestry == 1))
 
     def add_edges(self, new_edges):
         if len(new_edges) == 0:
             return []
         self.edges = self.edges.concat(new_edges)
+        if np.any(new_edges.ancestry == 1):
+            self.has_observed_anc1 = True
         for s, d, r, a, sg, bt in zip(new_edges.src, new_edges.dst, new_edges.rel_type, new_edges.ancestry, new_edges.sign, new_edges.beta):
             si, di = int(s), int(d)
             self.in_adj[di].append((si, int(r), int(a), float(sg), float(bt)))
@@ -362,16 +384,17 @@ class _RefEgoSubgraphCache:
     def _cap_h1(self, nbrs):
         if len(nbrs) <= self.max_h1:
             return nbrs
+        sort_key = lambda x: (-abs(x[4]), x[0], x[1], x[2])
         if self.causal_rel_types is not None:
             causal = [e for e in nbrs if e[1] in self.causal_rel_types]
             struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
-            causal.sort(key=lambda x: -abs(x[4]))
+            causal.sort(key=sort_key)
             if len(causal) >= self.max_h1:
                 return causal[:self.max_h1]
             rem = self.max_h1 - len(causal)
-            struct.sort(key=lambda x: -abs(x[4]))
+            struct.sort(key=sort_key)
             return causal + struct[:rem]
-        return sorted(nbrs, key=lambda x: -abs(x[4]))[:self.max_h1]
+        return sorted(nbrs, key=sort_key)[:self.max_h1]
 
     def _compute_node_summary(self, node_id, extra_edge=None, skip_edge=None):
         nbrs = self.in_adj[node_id]
@@ -380,7 +403,6 @@ class _RefEgoSubgraphCache:
             nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
         if extra_edge is not None:
             nbrs = list(nbrs) + [extra_edge]
-        nbrs = self._cap_h1(nbrs)
         out = np.zeros(self.ego_dim, dtype=np.float32)
         out[:self.feat_dim] = self.node_features[node_id]
         offset_stats = self.feat_dim
@@ -389,36 +411,51 @@ class _RefEgoSubgraphCache:
         pos_total = neg_total = nbr_w_sum = sas_net = eur_net = h2_signed_sum = h2_count = 0.0
         nbr_acc = np.zeros(self.feat_dim, dtype=np.float32)
         causal_count = 0
+        obs_tissues = set()
         for s, r, a, sg, bt in nbrs:
-            slot = (r * 2 + a) * 5
-            out[offset_stats + slot] += 1.0
-            if sg >= 0:
-                out[offset_stats + slot + 1] += bt
-            else:
-                out[offset_stats + slot + 2] += bt
+            if int(self.node_type[s]) == 1:
+                obs_tissues.add(int(s))
             signed_b = sg * bt
-            out[offset_stats + slot + 3] += signed_b
-            if self.causal_rel_types is not None and r not in self.causal_rel_types:
-                continue
-            causal_count += 1
+            slot_p = r * 5
+            out[offset_stats + slot_p] += 1.0
             if sg >= 0:
-                pos_total += bt
+                out[offset_stats + slot_p + 1] += bt
             else:
-                neg_total += bt
-            if a == 1:
-                sas_net += signed_b
-            else:
-                eur_net += signed_b
-            nbr_acc += signed_b * self.node_features[s]
-            nbr_w_sum += abs(bt)
+                out[offset_stats + slot_p + 2] += bt
+            out[offset_stats + slot_p + 3] += signed_b
+            if self.has_observed_anc1 and a == 1:
+                slot_d = (self.num_rel_types + r) * 5
+                out[offset_stats + slot_d] += 1.0
+                if sg >= 0:
+                    out[offset_stats + slot_d + 1] += bt
+                else:
+                    out[offset_stats + slot_d + 2] += bt
+                out[offset_stats + slot_d + 3] += signed_b
+            if self.causal_rel_types is None or r in self.causal_rel_types:
+                causal_count += 1
+                if sg >= 0:
+                    pos_total += bt
+                else:
+                    neg_total += bt
+                if self.has_observed_anc1 and a == 1:
+                    sas_net += signed_b
+                else:
+                    eur_net += signed_b
+                nbr_acc += signed_b * self.node_features[s]
+                nbr_w_sum += abs(bt)
             h2_nbrs = self.in_adj[s]
-            if len(h2_nbrs) > self.max_h2:
-                h2_nbrs = h2_nbrs[:self.max_h2]
-            for _, r2, _, sg2, bt2 in h2_nbrs:
-                if self.causal_rel_types is not None and r2 not in self.causal_rel_types:
-                    continue
-                h2_signed_sum += sg * sg2 * bt2 * 0.25
-                h2_count += 1.0
+            if skip_edge is not None:
+                sk_s, sk_r, sk_a = skip_edge
+                h2_nbrs = [e for e in h2_nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
+            if self.causal_rel_types is not None:
+                h2_nbrs = [e for e in h2_nbrs if e[1] in self.causal_rel_types]
+            if h2_nbrs:
+                h2_nbrs = sorted(h2_nbrs, key=lambda x: (-abs(x[4]), x[0], x[1], x[2]))
+                if len(h2_nbrs) > self.max_h2:
+                    h2_nbrs = h2_nbrs[:self.max_h2]
+                for _, _, _, sg2, bt2 in h2_nbrs:
+                    h2_signed_sum += sg * sg2 * bt2 * 0.25
+                    h2_count += 1.0
         for idx in range(self.num_rel_types * 2):
             base = offset_stats + idx * 5
             p_b, n_b = out[base + 1], out[base + 2]
@@ -433,6 +470,8 @@ class _RefEgoSubgraphCache:
         out[offset_glob + 3] = sas_net
         out[offset_glob + 4] = eur_net
         out[offset_glob + 5] = h2_signed_sum / max(np.sqrt(h2_count), 1.0)
+        out[offset_glob + 6] = np.log1p(len(nbrs))
+        out[offset_glob + 7] = np.log1p(len(obs_tissues))
         return out
 
     def get_ego_summaries(self, node_ids):
@@ -465,7 +504,7 @@ class _RefEgoSubgraphCache:
             if ex is not None:
                 h1 = list(h1) + [ex]
             h1 = self._cap_h1(h1)
-            h1_nodes_seen = set()
+            h1_nodes_seen = {c}
             for s, r, a, sg, bt in h1:
                 sl = get_local(s)
                 edge_src.append(sl); edge_dst.append(c_local)
@@ -475,7 +514,13 @@ class _RefEgoSubgraphCache:
                     h1_nodes_seen.add(s)
                     h2 = self.in_adj[s]
                     if len(h2) > self.max_h2:
-                        h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
+                        sort_key = lambda x: (-abs(x[4]), x[0], x[1], x[2])
+                        if self.causal_rel_types is not None:
+                            causal = sorted([e for e in h2 if e[1] in self.causal_rel_types], key=sort_key)
+                            struct = sorted([e for e in h2 if e[1] not in self.causal_rel_types], key=sort_key)
+                            h2 = (causal + struct)[:self.max_h2]
+                        else:
+                            h2 = sorted(h2, key=sort_key)[:self.max_h2]
                     for s2, r2, a2, sg2, bt2 in h2:
                         s2l = get_local(s2)
                         edge_src.append(s2l); edge_dst.append(sl)
