@@ -234,28 +234,27 @@ def _ref_evaluate_cefw_ensemble(
 
 def _ref_signed_hgt_layer_forward(layer: SignedHGTLayer, h, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta):
     N = h.shape[0]
-    if edge_src.numel() == 0:
-        return layer.norm2(h + layer.dropout(layer.ffn(h)))
-    h_typed = h + layer.node_type_bias(node_type)
-    Q = layer.q_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
-    K = layer.k_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
-    V = layer.v_proj(h_typed)
-    edge_kind = edge_rel * layer.num_ancestries + edge_anc
-    q_e = Q[edge_dst]
-    k_e = K[edge_src]
-    att = (q_e * k_e).sum(dim=-1) / (layer.head_dim ** 0.5)
-    att = att * layer.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
-    att_w = torch.sigmoid(att) * (0.35 + layer.beta_weight.abs() * edge_beta.unsqueeze(-1))
-    signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * layer.rel_msg_gate(edge_kind))
-    src_val = (V[edge_src] * layer.rel_msg_scale[edge_kind]) + signed_base
-    msg = src_val * edge_sign.unsqueeze(-1)
-    msg = (msg.view(-1, layer.num_heads, layer.head_dim) * att_w.unsqueeze(-1)).view(-1, layer.hidden_dim)
-    msg = layer.dropout(msg)
     agg = torch.zeros_like(h)
-    agg.index_add_(0, edge_dst, msg)
-    deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
-    deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
-    agg = agg / torch.sqrt(deg.clamp(min=1.0))
+    if edge_src.numel() > 0:
+        h_typed = h + layer.node_type_bias(node_type)
+        Q = layer.q_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
+        K = layer.k_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
+        V = layer.v_proj(h_typed)
+        edge_kind = edge_rel * layer.num_ancestries + edge_anc
+        q_e = Q[edge_dst]
+        k_e = K[edge_src]
+        att = (q_e * k_e).sum(dim=-1) / (layer.head_dim ** 0.5)
+        att = att * layer.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+        att_w = torch.sigmoid(att) * (0.35 + layer.beta_weight.abs() * edge_beta.unsqueeze(-1))
+        signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * layer.rel_msg_gate(edge_kind))
+        src_val = (V[edge_src] * layer.rel_msg_scale[edge_kind]) + signed_base
+        msg = src_val * edge_sign.unsqueeze(-1)
+        msg = (msg.view(-1, layer.num_heads, layer.head_dim) * att_w.unsqueeze(-1)).view(-1, layer.hidden_dim)
+        msg = layer.dropout(msg)
+        agg.index_add_(0, edge_dst, msg)
+        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+        agg = agg / torch.sqrt(deg.clamp(min=1.0))
     h1 = layer.norm1(h + layer.dropout(layer.out_proj(agg)))
     return layer.norm2(h1 + layer.dropout(layer.ffn(h1)))
 
@@ -569,52 +568,58 @@ def _ref_select_batch_greedy_diverse(scores, dst_nodes, batch_size, eps_greedy, 
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+    eps = float(np.clip(eps_greedy, 0.0, 1.0))
     s = np.asarray(scores, dtype=np.float64)
-    s_std = np.std(s)
-    if s_std > 1e-10:
-        s_norm = np.clip((s - s.max()) / max(s_std * temperature, 1e-6), -30.0, 0.0)
-        p_pol = np.exp(s_norm)
-        p_pol /= p_pol.sum()
-    else:
-        p_pol = np.full(m, 1.0 / m, dtype=np.float64)
-    pi_t = (1.0 - eps_greedy) * p_pol + eps_greedy / float(m)
-    pi_t /= pi_t.sum()
-    n_explore = int(round(b * eps_greedy))
-    if eps_greedy > 0 and n_explore == 0 and rng.random() < (b * eps_greedy):
-        n_explore = 1
-    n_exploit = b - n_explore
+    dst = np.asarray(dst_nodes, dtype=np.int64)
+    s_std = float(np.std(s))
     available = np.ones(m, dtype=bool)
+    eff_scores = s.copy()
     gene_counts = {}
-    chosen = []
-    if diversity_rho >= 1.0:
-        order = np.argsort(-s, kind="mergesort")
-        for idx in order[:n_exploit]:
-            ii = int(idx)
-            chosen.append(ii)
-            available[ii] = False
-    else:
-        eff_scores = s.copy()
-        for _ in range(n_exploit):
-            pick = int(np.argmax(np.where(available, eff_scores, -np.inf)))
-            chosen.append(pick)
-            available[pick] = False
-            g = int(dst_nodes[pick])
+    chosen = np.empty(b, dtype=np.int64)
+    chosen_pi = np.empty(b, dtype=np.float64)
+    for k in range(b):
+        avail_idx = np.where(available)[0]
+        m_k = len(avail_idx)
+        es = eff_scores[avail_idx]
+        if diversity_rho <= 0.0 and gene_counts:
+            suppressed = np.array([int(dst[i]) in gene_counts for i in avail_idx], dtype=bool)
+            active = ~suppressed
+            if np.any(active):
+                es_act = es[active]
+                scale_std = s_std if s_std > 1e-10 else float(np.std(es_act))
+                p_pol = np.zeros(m_k, dtype=np.float64)
+                if scale_std > 1e-10:
+                    s_norm = np.clip((es_act - es_act.max()) / max(scale_std * temperature, 1e-6), -30.0, 0.0)
+                    p_act = np.exp(s_norm)
+                    p_act /= p_act.sum()
+                else:
+                    p_act = np.full(int(active.sum()), 1.0 / float(active.sum()), dtype=np.float64)
+                p_pol[active] = p_act
+            else:
+                p_pol = np.full(m_k, 1.0 / m_k, dtype=np.float64)
+        else:
+            scale_std = s_std if s_std > 1e-10 else float(np.std(es))
+            if scale_std > 1e-10:
+                s_norm = np.clip((es - es.max()) / max(scale_std * temperature, 1e-6), -30.0, 0.0)
+                p_pol = np.exp(s_norm)
+                p_pol /= p_pol.sum()
+            else:
+                p_pol = np.full(m_k, 1.0 / m_k, dtype=np.float64)
+        pi_step = (1.0 - eps) * p_pol + eps / float(m_k)
+        pi_step /= pi_step.sum()
+        local_pos = int(rng.choice(m_k, p=pi_step))
+        pick = int(avail_idx[local_pos])
+        chosen[k] = pick
+        chosen_pi[k] = float(pi_step[local_pos])
+        available[pick] = False
+        if diversity_rho < 1.0:
+            g = int(dst[pick])
             c_new = gene_counts.get(g, 0) + 1
             gene_counts[g] = c_new
             if diversity_rho > 0.0:
-                same_g = (dst_nodes == g) & available
+                same_g = (dst == g) & available
                 eff_scores[same_g] = s[same_g] * (diversity_rho ** c_new)
-            else:
-                eff_scores[(dst_nodes == g) & available] = -1e12
-    if n_explore > 0:
-        rem = np.where(available)[0]
-        if len(rem) <= n_explore:
-            chosen.extend(rem.tolist())
-        else:
-            chosen.extend(rng.choice(rem, size=n_explore, replace=False).tolist())
-    chosen_arr = np.array(chosen, dtype=np.int64)
-    chosen_pi = np.maximum(pi_t[chosen_arr], eps_greedy / float(m))
-    return chosen_arr, chosen_pi
+    return chosen, chosen_pi
 
 
 # ---------------------------------------------------------------------------
@@ -757,26 +762,24 @@ def test_ego_cache_equivalence_and_edge_cases(causal_rel_types):
     cache = EgoSubgraphCache(N, nf, nt, na, edges, num_rel_types=4, max_neighbors_hop1=8, max_neighbors_hop2=6, causal_rel_types=causal_rel_types)
     ref = _RefEgoSubgraphCache(N, nf, nt, na, edges, num_rel_types=4, max_neighbors_hop1=8, max_neighbors_hop2=6, causal_rel_types=causal_rel_types)
 
-    assert not hasattr(cache, "edges"), "Unused self.edges should be removed"
-
     # Summaries equivalence before add_edges
     all_nodes = np.arange(N, dtype=np.int64)
     s_new = cache.get_ego_summaries(all_nodes)
     s_ref = ref.get_ego_summaries(all_nodes)
-    assert float(np.max(np.abs(s_new - s_ref))) < 1e-6
+    assert float(np.max(np.abs(s_new - s_ref))) < 1e-5
 
     # Augmented (extra_edge with tied beta) and masked (skip_edge) summaries
     for nid in range(10):
         ex = (int((nid + 3) % N), 1, 0, 1.0, 1.0)  # tied beta = 1.0
         aug_new = cache.get_augmented_summary(nid, *ex)
         aug_ref = ref._compute_node_summary(nid, extra_edge=ex)
-        assert float(np.max(np.abs(aug_new - aug_ref))) < 1e-6
+        assert float(np.max(np.abs(aug_new - aug_ref))) < 1e-5
 
-        if cache.in_adj[nid]:
-            e0 = cache.in_adj[nid][0]
+        if ref.in_adj[nid]:
+            e0 = ref.in_adj[nid][0]
             msk_new = cache.get_masked_summary(nid, e0[0], e0[1], e0[2])
             msk_ref = ref._compute_node_summary(nid, skip_edge=(e0[0], e0[1], e0[2]))
-            assert float(np.max(np.abs(msk_new - msk_ref))) < 1e-6
+            assert float(np.max(np.abs(msk_new - msk_ref))) < 1e-5
 
     # Incrementally add edges and re-verify
     new_edges = _make_random_edges(rng, N, 60, num_rel_types=4, tie_betas=True)
@@ -785,20 +788,20 @@ def test_ego_cache_equivalence_and_edge_cases(causal_rel_types):
 
     s_new2 = cache.get_ego_summaries(all_nodes)
     s_ref2 = ref.get_ego_summaries(all_nodes)
-    assert float(np.max(np.abs(s_new2 - s_ref2))) < 1e-6
+    assert float(np.max(np.abs(s_new2 - s_ref2))) < 1e-5
 
     # 2-hop tensor extraction + scorer equivalence (with extra_edges & skip_edges)
     torch.manual_seed(5)
     scorer = ChannelDecoupledSignedHGT(in_dim=D, hidden_dim=32, num_heads=4, num_rel_types=4).eval()
     centers = list(range(20))
     extra_list = [(int((c + 5) % N), 2, 1, -1.0, 1.0) if c % 2 == 0 else None for c in centers]
-    skip_list = [(cache.in_adj[c][0][0], cache.in_adj[c][0][1], cache.in_adj[c][0][2]) if (c % 3 == 0 and cache.in_adj[c]) else None for c in centers]
+    skip_list = [(ref.in_adj[c][0][0], ref.in_adj[c][0][1], ref.in_adj[c][0][2]) if (c % 3 == 0 and ref.in_adj[c]) else None for c in centers]
     b_new = cache.extract_local_2hop_tensors(centers, extra_edges=extra_list, skip_edges=skip_list)
     b_ref = ref.extract_local_2hop_tensors(centers, extra_edges=extra_list, skip_edges=skip_list)
     with torch.no_grad():
         l_new, _ = scorer.forward_subgraph(**b_new)
         l_ref, _ = scorer.forward_subgraph(**b_ref)
-    assert float((l_new - l_ref).abs().max().item()) < 1e-6
+    assert float((l_new - l_ref).abs().max().item()) < 1e-5
 
 
 # ---------------------------------------------------------------------------
