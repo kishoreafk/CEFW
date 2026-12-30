@@ -76,6 +76,7 @@ from cefw_act.models.edit_world_model import (
     outcome_val_to_idx,
     train_cefw_ensemble,
     train_cefw_world_model,
+    train_loto_outcome_folds,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_g2_g3_surgical import (
@@ -228,61 +229,42 @@ def fit_loto_outcome_temp_matched(
     all_anc = np.concatenate([ancs, na])
     all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
 
-    bs = int(wm_cfg.get("ens_batch_size", 512))
-    lr = float(wm_cfg.get("lr", 0.0025))
-    wd = float(wm_cfg.get("weight_decay", 0.001))
-    var_c = float(wm_cfg.get("vicreg_var_coeff", 2.0))
-    cov_c = float(wm_cfg.get("vicreg_cov_coeff", 0.08))
-
-    oof_logits, oof_y = [], []
-    per_tissue = {}
+    fold_specs = []
+    fold_meta = []
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
         tr_m = all_src != t_hold
         va_m = all_src == t_hold
         if tr_m.sum() < 32 or va_m.sum() < 8:
             continue
-        torch.manual_seed(seed + 3001 + fi)
-        m = CEFWProbabilisticMember(
-            ego_dim=ego_wm.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
-        ).to(device)
-        opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
-        xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
-        xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
-        rt_tr = torch.from_numpy(all_rel[tr_m]).to(device)
-        at_tr = torch.from_numpy(all_anc[tr_m]).to(device)
-        yy_tr = torch.from_numpy(all_y[tr_m]).to(device)
-        counts = torch.bincount(yy_tr, minlength=3).float().clamp(min=1.0)
-        ce_w = (counts.sum() / (3.0 * counts)).to(device)
-        steps = max(1, len(xv_tr) // bs)
-        for _ in range(loto_epochs):
-            m.train()
-            for _ in range(steps):
-                opt.zero_grad()
-                idx = torch.randint(0, len(xv_tr), (min(bs, len(xv_tr)),), device=device)
-                zv = m.encode(xv_tr[idx])
-                zu = m.encode(xu_tr[idx])
-                logits = m.predict_outcome_logits(zv, zu, rt_tr[idx], at_tr[idx])
-                loss_ce = F.cross_entropy(logits, yy_tr[idx], weight=ce_w)
-                loss_vic, _, _ = compute_vicreg_reg(torch.cat([zv, zu], dim=0), var_coeff=var_c, cov_coeff=cov_c)
-                (loss_ce + 0.5 * loss_vic).backward()
-                torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
-                opt.step()
-        m.eval()
-        with torch.no_grad():
-            l_va = m.predict_outcome_logits(
-                m.encode(torch.from_numpy(all_xv[va_m]).to(device)),
-                m.encode(torch.from_numpy(all_xu[va_m]).to(device)),
-                torch.from_numpy(all_rel[va_m]).to(device),
-                torch.from_numpy(all_anc[va_m]).to(device),
-            ).cpu().numpy()
-        y_va = all_y[va_m]
-        oof_logits.append(l_va)
+        tr_idx = np.where(tr_m)[0]
+        va_idx = np.where(va_m)[0]
+        fold_specs.append((fi, tr_idx, va_idx))
+        fold_meta.append((t_hold, va_idx))
+
+    if not fold_specs:
+        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
+
+    oof_logits, _ = train_loto_outcome_folds(
+        all_xv=all_xv,
+        all_xu=all_xu,
+        all_rel=all_rel,
+        all_anc=all_anc,
+        all_y=all_y,
+        fold_specs=fold_specs,
+        ego_dim=ego_wm.ego_dim,
+        wm_cfg=wm_cfg,
+        device=device,
+        seed=seed,
+        loto_epochs=loto_epochs,
+    )
+
+    oof_y = []
+    per_tissue = {}
+    for l_va, (t_hold, va_idx) in zip(oof_logits, fold_meta):
+        y_va = all_y[va_idx]
         oof_y.append(y_va)
         per_tissue[tid_to_name[t_hold]] = compute_3class_cal_metrics(_softmax_np(l_va, 1.0), y_va)
-
-    if not oof_logits:
-        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
 
     L = np.concatenate(oof_logits, axis=0)
     Y = np.concatenate(oof_y, axis=0)

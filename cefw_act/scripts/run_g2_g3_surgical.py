@@ -62,6 +62,7 @@ from cefw_act.models.edit_world_model import (
     compute_vicreg_reg,
     outcome_val_to_idx,
     train_cefw_ensemble,
+    train_loto_outcome_folds,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.scripts.run_v4_gates import (
@@ -275,72 +276,49 @@ def fit_loto_outcome_temp(
     corrs_xv.sort(reverse=True)
     top_xv_corrs = [{"dim": int(j), "r": round(r, 4)} for _, j, r in corrs_xv[:5]]
 
-    # 4-fold Leave-One-Observed-Tissue-Out
-    bs = int(wm_cfg.get("ens_batch_size", 512))
-    lr = float(wm_cfg.get("lr", 0.0025))
-    wd = float(wm_cfg.get("weight_decay", 0.001))
-    var_c = float(wm_cfg.get("vicreg_var_coeff", 2.0))
-    cov_c = float(wm_cfg.get("vicreg_cov_coeff", 0.08))
-
-    oof_logits_plain, oof_logits_m16, oof_y, oof_src = [], [], [], []
-    per_tissue = {}
+    # 4-fold Leave-One-Observed-Tissue-Out (vectorized across valid folds via vmap)
+    fold_specs = []
+    fold_meta = []
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
         tr_m = all_src != t_hold
         va_m = all_src == t_hold
         if tr_m.sum() < 32 or va_m.sum() < 8:
             continue
+        tr_idx = np.where(tr_m)[0]
+        va_idx = np.where(va_m)[0]
+        fold_specs.append((fi, tr_idx, va_idx))
+        fold_meta.append((t_hold, va_idx))
 
-        torch.manual_seed(seed + 3001 + fi)
-        m = CEFWProbabilisticMember(
-            ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
-        ).to(device)
-        opt = torch.optim.AdamW(m.parameters(), lr=lr, weight_decay=wd)
+    if not fold_specs:
+        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
 
-        xv_tr = torch.from_numpy(all_xv[tr_m]).to(device)
-        xu_tr = torch.from_numpy(all_xu[tr_m]).to(device)
-        rt_tr = torch.from_numpy(all_rel[tr_m]).to(device)
-        at_tr = torch.from_numpy(all_anc[tr_m]).to(device)
-        yy_tr = torch.from_numpy(all_y[tr_m]).to(device)
-        counts = torch.bincount(yy_tr, minlength=3).float().clamp(min=1.0)
-        ce_w = (counts.sum() / (3.0 * counts)).to(device)
-        steps = max(1, len(xv_tr) // bs)
-        for _ in range(loto_epochs):
-            m.train()
-            for _ in range(steps):
-                opt.zero_grad()
-                idx = torch.randint(0, len(xv_tr), (min(bs, len(xv_tr)),), device=device)
-                zv = m.encode(xv_tr[idx])
-                zu = m.encode(xu_tr[idx])
-                logits = m.predict_outcome_logits(zv, zu, rt_tr[idx], at_tr[idx])
-                loss_ce = F.cross_entropy(logits, yy_tr[idx], weight=ce_w)
-                loss_vic, _, _ = compute_vicreg_reg(torch.cat([zv, zu], dim=0), var_coeff=var_c, cov_coeff=cov_c)
-                (loss_ce + 0.5 * loss_vic).backward()
-                torch.nn.utils.clip_grad_norm_(m.parameters(), 2.0)
-                opt.step()
+    oof_logits_plain, oof_logits_m16 = train_loto_outcome_folds(
+        all_xv=all_xv,
+        all_xu=all_xu,
+        all_rel=all_rel,
+        all_anc=all_anc,
+        all_y=all_y,
+        fold_specs=fold_specs,
+        ego_dim=ego_0.ego_dim,
+        wm_cfg=wm_cfg,
+        device=device,
+        seed=seed,
+        loto_epochs=loto_epochs,
+        all_xu_masked16=all_xu_masked16,
+    )
+    assert oof_logits_m16 is not None
 
-        m.eval()
-        with torch.no_grad():
-            xv_va = torch.from_numpy(all_xv[va_m]).to(device)
-            xu_va = torch.from_numpy(all_xu[va_m]).to(device)
-            xu_va_m = torch.from_numpy(all_xu_masked16[va_m]).to(device)
-            rt_va = torch.from_numpy(all_rel[va_m]).to(device)
-            at_va = torch.from_numpy(all_anc[va_m]).to(device)
-            l_plain = m.predict_outcome_logits(m.encode(xv_va), m.encode(xu_va), rt_va, at_va).cpu().numpy()
-            l_m16 = m.predict_outcome_logits(m.encode(xv_va), m.encode(xu_va_m), rt_va, at_va).cpu().numpy()
-
-        y_va = all_y[va_m]
-        oof_logits_plain.append(l_plain)
-        oof_logits_m16.append(l_m16)
+    oof_y, oof_src = [], []
+    per_tissue = {}
+    for l_plain, l_m16, (t_hold, va_idx) in zip(oof_logits_plain, oof_logits_m16, fold_meta):
+        y_va = all_y[va_idx]
         oof_y.append(y_va)
-        oof_src.append(all_src[va_m])
+        oof_src.append(all_src[va_idx])
         per_tissue[tid_to_name[t_hold]] = {
             "plain_raw": compute_3class_cal_metrics(_softmax_np(l_plain, 1.0), y_va),
             "masked16_raw": compute_3class_cal_metrics(_softmax_np(l_m16, 1.0), y_va),
         }
-
-    if not oof_logits_plain:
-        return 1.0, {"T_out_loto": 1.0, "status": "insufficient_folds"}
 
     L_plain = np.concatenate(oof_logits_plain, axis=0)
     L_m16 = np.concatenate(oof_logits_m16, axis=0)

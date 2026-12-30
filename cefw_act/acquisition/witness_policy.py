@@ -436,8 +436,16 @@ def score_ecsc_queries(
     dst_pos_t = torch.from_numpy(np.maximum(dst_pos, 0)).to(device)
     valid_t = torch.from_numpy(valid).to(device)
 
+    use_ens_latents = is_ensemble and hasattr(wm, "encode_members") and hasattr(wm, "predict_batch_from_latents")
     z_all_single = None
-    if not is_ensemble:
+    z_all_ens = None
+    if use_ens_latents:
+        zs = []
+        for s in range(0, len(unique_nodes), batch_size):
+            e = min(s + batch_size, len(unique_nodes))
+            zs.append(wm.encode_members(ego_x_t[s:e]))
+        z_all_ens = torch.cat(zs, dim=1)  # [M, U, embed_dim]
+    elif not is_ensemble:
         zs = []
         for s in range(0, len(unique_nodes), batch_size):
             e = min(s + batch_size, len(unique_nodes))
@@ -452,26 +460,55 @@ def score_ecsc_queries(
 
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
+        bsz = end - start
         vi = torch.from_numpy(v_idx_all[start:end]).to(device)
         ui = torch.from_numpy(u_idx_all[start:end]).to(device)
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
-        if is_ensemble:
+        if use_ens_latents:
+            p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
+                z_all_ens[:, vi], z_all_ens[:, ui], rt, at, outcome_temp=t_out
+            )
+        elif is_ensemble:
             p_b, mu_b, sig_b, _, _ = wm.predict_batch(
                 ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out
             )
         else:
             zv = z_all_single[vi]
             zu = z_all_single[ui]
-            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+            if hasattr(wm, "_compat_features"):
+                b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at, compat_feats=(b_prod, s_feats))
+                ok_02 = torch.cat([
+                    torch.zeros(bsz, dtype=torch.long, device=device),
+                    torch.full((bsz,), 2, dtype=torch.long, device=device),
+                ], dim=0)
+                _, d_02 = wm.rollout(
+                    torch.cat([zv, zv], dim=0),
+                    torch.cat([zu, zu], dim=0),
+                    torch.cat([rt, rt], dim=0),
+                    torch.cat([at, at], dim=0),
+                    ok_02,
+                    s_feats=torch.cat([s_feats, s_feats], dim=0),
+                )
+            else:
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+                ok_02 = torch.cat([
+                    torch.zeros(bsz, dtype=torch.long, device=device),
+                    torch.full((bsz,), 2, dtype=torch.long, device=device),
+                ], dim=0)
+                _, d_02 = wm.rollout(
+                    torch.cat([zv, zv], dim=0),
+                    torch.cat([zu, zu], dim=0),
+                    torch.cat([rt, rt], dim=0),
+                    torch.cat([at, at], dim=0),
+                    ok_02,
+                )
             p_b = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
-            mu_b = torch.zeros((end - start, 3), device=device, dtype=torch.float32)
-            for k_idx in range(3):
-                ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
-                _, dh = wm.rollout(zv, zu, rt, at, ok)
-                mu_b[:, k_idx] = dh
-            sig_b = torch.full((end - start, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
+            d_0, d_2 = d_02.chunk(2, dim=0)
+            mu_b = torch.stack([d_0, torch.zeros_like(d_0), d_2], dim=-1)
+            sig_b = torch.full((bsz, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
             sig_b[:, 1] = 0.0
 
         pred_probs_t[start:end] = p_b
