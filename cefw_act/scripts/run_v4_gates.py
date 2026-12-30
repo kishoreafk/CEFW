@@ -121,7 +121,15 @@ def strata_names_for(disease: str) -> dict:
     }
 
 
-def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache, gtex_cache):
+def make_oracle(
+    disease: str,
+    seed: int,
+    esm2_map,
+    esm2_pca_dim: int,
+    pkg_cache,
+    gtex_cache,
+    overlay_cache=None,
+):
     if disease == "t2d":
         return RealT2Dv4Oracle(
             overlay_dir=os.environ["CEFW_OVERLAY_DIR"],
@@ -135,6 +143,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
             num_cal_genes=500,
             primekg_cache=pkg_cache,
             gtex_cache=gtex_cache,
+            overlay_cache=overlay_cache,
         )
     return RealADv4Oracle(
         ad_overlay_dir=os.environ["CEFW_AD_OVERLAY_DIR"],
@@ -149,6 +158,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
         num_cal_genes=500,
         primekg_cache=pkg_cache,
         gtex_cache=gtex_cache,
+        overlay_cache=overlay_cache,
     )
 
 
@@ -200,12 +210,13 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
         print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} ===", flush=True)
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         rows = []
         for si, seed in enumerate(seeds):
             np.random.seed(seed); torch.manual_seed(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
+            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
             tr_rng = np.random.default_rng(seed + 101)
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
@@ -227,7 +238,7 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
 
             # Check single-seed ESM-2 ablation (without ESM-2)
             if args.esm2_pca_dim > 0:
-                oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+                oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c, ov_c)
                 sc_no_esm = ChannelDecoupledSignedHGT(
                     in_dim=oracle_no_esm.feature_dim,
                     hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -317,12 +328,13 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
         print(f"\n=== [G1] Disease={disease.upper()} | seeds={seeds} | betas={betas} ===", flush=True)
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         d_rows = []
         for seed in seeds:
             np.random.seed(seed); torch.manual_seed(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
+            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
             tr_rng = np.random.default_rng(seed + 101)
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
@@ -669,13 +681,14 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
 
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     all_seeds = {}
     wm_audits = []
     for si, seed in enumerate(seeds):
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
         scorer = ChannelDecoupledSignedHGT(
             in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],

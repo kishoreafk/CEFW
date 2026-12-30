@@ -100,13 +100,14 @@ def main() -> int:
 
     base_o = make_oracle("ad", seeds[0], None, 0, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
         np.random.seed(seed); torch.manual_seed(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c)
+        oracle = base_o if seed == seeds[0] else make_oracle("ad", seed, None, 0, pkg_c, gtex_c, ov_c)
         ego_0 = make_ego_cache(oracle, cfg)
         ego_0_m = MaskedEgoCacheProxy(ego_0, AD_LEAK_COLS)
 
