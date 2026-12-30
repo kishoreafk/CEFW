@@ -15,6 +15,7 @@ import torch
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
+from cefw_act.models.split_guards import validate_allowed_genes
 
 
 def build_masked_edge_replay_data(
@@ -32,6 +33,7 @@ def build_masked_edge_replay_data(
     target_rel_type: int = REL_GENE_TISSUE,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Build exact masked-edge replay train/val splits strictly from observed G_0.
 
@@ -40,11 +42,16 @@ def build_masked_edge_replay_data(
     When tissue_matched_neg=True, samples unobserved non-edges per observed tissue
     proportional to that tissue's observed positive frequency, preventing tissue-density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
+    When forbidden_genes is provided, raises ValueError if allowed_dst_genes overlaps
+    forbidden_genes. Train/val splits are grouped deterministically by destination gene.
     """
+    allowed_dst_genes = validate_allowed_genes(
+        allowed_dst_genes, forbidden_genes, context="build_masked_edge_replay_data"
+    )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
 
-    # Observed edges of the target relation incident to allowed train/cal genes
+    # Observed edges of the target relation incident to allowed training genes
     cand_idx = [
         i for i in range(len(obs_edges))
         if int(obs_edges.rel_type[i]) == target_rel_type and int(obs_edges.dst[i]) in allowed_set
@@ -110,6 +117,7 @@ def build_masked_edge_replay_data(
         )
         f_o = np.where(f_signs >= 0, 1, -1).astype(np.int64)
     else:
+        f_dsts = np.zeros(0, dtype=np.int64)
         f_xv_masked = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
         f_xv_full = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
         f_xu = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
@@ -150,22 +158,34 @@ def build_masked_edge_replay_data(
     neg_xv = ego_cache.get_ego_summaries(neg_dsts.tolist()) if len(neg_dsts) > 0 else np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
     neg_xu = ego_cache.get_ego_summaries(neg_srcs.tolist()) if len(neg_srcs) > 0 else np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
 
-    # Split pos, neg, flip deterministically into train/val by random permutation
-    def split_idx(n_items: int) -> Tuple[np.ndarray, np.ndarray]:
-        perm = rng.permutation(n_items)
-        nv = max(1, int(round(n_items * val_frac))) if n_items > 4 else 0
-        return perm[nv:], perm[:nv]
+    # Split pos, neg, and counterfactual flips deterministically by destination gene
+    # so all records for a given destination gene stay strictly in either train or val.
+    pos_genes = np.unique(dsts)
+    neg_only_genes = np.setdiff1d(np.unique(neg_dsts), pos_genes, assume_unique=True)
 
-    pos_tr, pos_va = split_idx(n_pos)
-    neg_tr, neg_va = split_idx(len(neg_srcs))
-    # Keep flip validation strictly aligned with validation edges (no edge leakage between train/val!)
-    val_dst_src_set = set(zip(srcs[pos_va].tolist(), dsts[pos_va].tolist()))
+    val_gene_set: set[int] = set()
+    if val_frac > 0.0:
+        if len(pos_genes) >= 2:
+            pos_perm = rng.permutation(pos_genes)
+            n_val_pos_genes = min(len(pos_genes) - 1, max(1, int(round(len(pos_genes) * val_frac))))
+            val_gene_set.update(int(g) for g in pos_perm[:n_val_pos_genes])
+        if len(neg_only_genes) >= 2:
+            neg_perm = rng.permutation(neg_only_genes)
+            n_val_neg_genes = min(len(neg_only_genes) - 1, max(1, int(round(len(neg_only_genes) * val_frac))))
+            val_gene_set.update(int(g) for g in neg_perm[:n_val_neg_genes])
+
+    pos_is_val = np.array([int(d) in val_gene_set for d in dsts], dtype=bool)
+    pos_tr = rng.permutation(np.where(~pos_is_val)[0])
+    pos_va = rng.permutation(np.where(pos_is_val)[0])
+
+    neg_is_val = np.array([int(d) in val_gene_set for d in neg_dsts], dtype=bool)
+    neg_tr = rng.permutation(np.where(~neg_is_val)[0])
+    neg_va = rng.permutation(np.where(neg_is_val)[0])
+
     if include_counterfactual_flips and n_pos > 0:
-        flip_is_val = np.array(
-            [(int(s), int(d)) in val_dst_src_set for s, d in zip(f_srcs, f_dsts)], dtype=bool
-        )
-        flip_tr = np.where(~flip_is_val)[0]
-        flip_va = np.where(flip_is_val)[0]
+        flip_is_val = np.array([int(d) in val_gene_set for d in f_dsts], dtype=bool)
+        flip_tr = rng.permutation(np.where(~flip_is_val)[0])
+        flip_va = rng.permutation(np.where(flip_is_val)[0])
     else:
         flip_tr = np.zeros(0, dtype=np.int64)
         flip_va = np.zeros(0, dtype=np.int64)
@@ -176,6 +196,7 @@ def build_masked_edge_replay_data(
         cls_rel = np.concatenate([rels[p_i], neg_rels[n_i]], axis=0)
         cls_anc = np.concatenate([ancs[p_i], neg_ancs[n_i]], axis=0)
         cls_o = np.concatenate([o_pos[p_i], neg_o[n_i]], axis=0)
+        cls_dst = np.concatenate([dsts[p_i], neg_dsts[n_i]], axis=0)
 
         # Transition dataset: factual masked edges + counterfactual flips + subset of null edges
         n_null_tr = min(len(n_i), max(1, len(p_i) // 3))
@@ -187,11 +208,13 @@ def build_masked_edge_replay_data(
         tr_anc = np.concatenate([ancs[p_i], f_ancs[f_i], neg_ancs[ni_sub]], axis=0)
         tr_o = np.concatenate([o_pos[p_i], f_o[f_i], np.zeros(n_null_tr, dtype=np.int64)], axis=0)
         tr_delta = np.concatenate([delta_true[p_i], d_flip_true[f_i], np.zeros(n_null_tr, dtype=np.float32)], axis=0)
+        tr_dst = np.concatenate([dsts[p_i], f_dsts[f_i], neg_dsts[ni_sub]], axis=0)
 
         return {
             "cls_xv": cls_xv, "cls_xu": cls_xu, "cls_rel": cls_rel, "cls_anc": cls_anc, "cls_outcome": cls_o,
+            "cls_dst": cls_dst,
             "tr_xv": tr_xv, "tr_xv_full": tr_xv_full, "tr_xu": tr_xu, "tr_rel": tr_rel,
-            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta,
+            "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta, "tr_dst": tr_dst,
         }
 
     return pack(pos_tr, neg_tr, flip_tr), pack(pos_va, neg_va, flip_va)

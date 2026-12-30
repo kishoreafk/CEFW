@@ -35,6 +35,7 @@ from cefw_act.data.proxy_replay_v3 import (
     load_gtex_v10_matrix,
     load_primekg_stripped_context,
 )
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
