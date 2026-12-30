@@ -19,7 +19,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import spearmanr
-from torch.func import functional_call, stack_module_state, vmap
+
+from cefw_act.data.split_verifier import verify_replay_split_data
+from cefw_act.models.factorized import (
+    FactorizedBilinear,
+    FactorizedEmbedding,
+    compute_train_data_support,
+)
 
 
 def compute_vicreg_reg(
@@ -411,19 +417,22 @@ def train_cefw_world_model(
     val_data: Dict[str, np.ndarray],
     cfg: dict,
     device: torch.device,
-    cal_data: Optional[Dict[str, np.ndarray]] = None,
+    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
+    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[CEFWWorldModel, dict]:
-    """Train CEFWWorldModel offline on exact masked-edge replay tuples from frozen base scorer.
-
-    Uses val_data strictly for checkpoint selection and outcome-head polish.
-    When cal_data is provided, computes returned final_logs (including delta_res_std)
-    exclusively on cal_data after enforcing zero edge overlap against train_data and val_data.
-    """
-    if cal_data is not None:
-        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data, cal_data=cal_data)
-    else:
-        assert_disjoint_replay_splits(train_data=train_data, val_data=val_data)
-
+    """Train CEFWWorldModel offline on exact masked-edge replay tuples from frozen base scorer."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_cefw_world_model",
+    )
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
@@ -1196,6 +1205,7 @@ def _train_prob_member(
     beta_nll: float = 0.5,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    val_tensors: Optional[Dict[str, torch.Tensor]] = None,
 ) -> Tuple[CEFWProbabilisticMember, dict]:
     torch.manual_seed(member_seed)
     model = model.to(device)
@@ -1320,114 +1330,32 @@ def train_cefw_ensemble(
     device: torch.device,
     base_seed: int = 42,
     beta_nll: float = 0.5,
-    cal_data: Optional[Dict[str, np.ndarray]] = None,
+    observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
+    observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[CEFWProbabilisticEnsemble, dict]:
-    """Train M-member heteroscedastic beta-NLL ensemble in parallel via torch.func.vmap."""
-    M = ensemble.num_members
-    epochs = int(cfg.get("ens_epochs", 60))
-    bs = int(cfg.get("ens_batch_size", 512))
-    eval_every = int(cfg.get("ens_eval_every", 30))
-    lr = float(cfg.get("lr", 0.0025))
-    wd = float(cfg.get("weight_decay", 0.001))
-    lambda_ce = float(cfg.get("lambda_ce", 1.5))
-    lambda_var = float(cfg.get("lambda_var", 1.0))
-    var_c = float(cfg.get("vicreg_var_coeff", 2.0))
-    cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
-    lambda_nll = float(cfg.get("lambda_nll", 0.75))
-
-    # Upload all 12 training arrays and validation arrays to device ONCE
-    cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
-    cls_xu = torch.from_numpy(train_data["cls_xu"]).to(device)
-    cls_rel = torch.from_numpy(train_data["cls_rel"]).to(device)
-    cls_anc = torch.from_numpy(train_data["cls_anc"]).to(device)
-    cls_y = torch.from_numpy(outcome_val_to_idx(train_data["cls_outcome"])).to(device)
-
-    tr_xv = torch.from_numpy(train_data["tr_xv"]).to(device)
-    tr_xv_full = torch.from_numpy(train_data["tr_xv_full"]).to(device)
-    tr_xu = torch.from_numpy(train_data["tr_xu"]).to(device)
-    tr_rel = torch.from_numpy(train_data["tr_rel"]).to(device)
-    tr_anc = torch.from_numpy(train_data["tr_anc"]).to(device)
-    tr_oidx = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
-    tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
-
+    """Train M-member heteroscedastic beta-NLL ensemble and audit epistemic calibration."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_cefw_ensemble",
+    )
     val_tensors = prepare_val_tensors(val_data, device)
-    val_xv = val_tensors["cls_xv"]
-    val_xu = val_tensors["cls_xu"]
-    val_rel = val_tensors["cls_rel"]
-    val_anc = val_tensors["cls_anc"]
-    val_y_cls = val_data["cls_outcome"]
-
-    val_txv = val_tensors["tr_xv"]
-    val_txv_full = val_tensors["tr_xv_full"]
-    val_txu = val_tensors["tr_xu"]
-    val_trel = val_tensors["tr_rel"]
-    val_tanc = val_tensors["tr_anc"]
-    val_toid = val_tensors["tr_oidx"]
-    val_tdelta_true = val_data["tr_delta_eta"]
-    val_nn_mask = val_data["tr_outcome"] != 0
-
-    counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
-    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
-
-    # Per-member 85% bootstrap subsampling for epistemic diversity
-    n_cls = cls_xv.shape[0]
-    n_tr = tr_xv.shape[0]
-    n_boot_cls = min(n_cls, max(16, int(0.85 * n_cls)))
-    n_boot_tr = min(n_tr, max(16, int(0.85 * n_tr)))
-    boot_cls_list = []
-    boot_tr_list = []
-    for mi in range(M):
-        rng = np.random.default_rng(base_seed + 1009 * (mi + 1))
-        boot_tr_list.append(rng.choice(n_tr, size=n_boot_tr, replace=False))
-        boot_cls_list.append(rng.choice(n_cls, size=n_boot_cls, replace=False))
-    boot_cls = torch.from_numpy(np.stack(boot_cls_list, axis=0)).to(device)  # [M, n_boot_cls]
-    boot_tr = torch.from_numpy(np.stack(boot_tr_list, axis=0)).to(device)    # [M, n_boot_tr]
-
-    bs_c = min(bs, n_boot_cls)
-    bs_t = min(bs, n_boot_tr)
-    steps_per_ep = max(1, max(n_boot_cls, n_boot_tr) // bs)
-
-    torch.manual_seed(base_seed + 1009)
-    for m in ensemble.members:
-        m.to(device)
-    raw_params, raw_buffers = stack_module_state(ensemble.members)
-    params = {k: nn.Parameter(v.detach().clone()) for k, v in raw_params.items()}
-    buffers = {k: v.detach().clone() for k, v in raw_buffers.items()}
-
-    opt = torch.optim.AdamW(list(params.values()), lr=lr, weight_decay=wd)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
-
-    template = ensemble.members[0]
-    step_kwargs = {
-        "_mode": "ens_train_step",
-        "beta_nll": beta_nll,
-        "lambda_nll": lambda_nll,
-        "lambda_ce": lambda_ce,
-        "lambda_var": lambda_var,
-        "var_c": var_c,
-        "cov_c": cov_c,
-    }
-
-    def _member_train_step(p, b, ic_m, it_m):
-        return functional_call(
-            template,
-            (p, b),
-            (
-                cls_xv[ic_m], cls_xu[ic_m], cls_rel[ic_m], cls_anc[ic_m], cls_y[ic_m],
-                tr_xv[it_m], tr_xu[it_m], tr_xv_full[it_m], tr_rel[it_m], tr_anc[it_m], tr_oidx[it_m], tr_delta[it_m],
-                ce_weights,
-            ),
-            step_kwargs,
-        )
-
-    vmapped_train_step = vmap(_member_train_step, in_dims=(0, 0, 0, 0), randomness="different")
-
-    def _member_eval_val(p, b):
-        return functional_call(
-            template,
-            (p, b),
-            (val_xv, val_xu, val_rel, val_anc, val_txv, val_txv_full, val_txu, val_trel, val_tanc, val_toid),
-            {"_mode": "eval_val_member"},
+    member_logs = []
+    for mi, m in enumerate(ensemble.members):
+        trained_m, ml = _train_prob_member(
+            m, train_data, val_data, cfg, device,
+            member_seed=base_seed + 1009 * (mi + 1),
+            beta_nll=beta_nll,
+            observed_rels=observed_rels,
+            observed_ancestries=observed_ancestries,
+            val_tensors=val_tensors,
         )
 
     vmapped_eval_val = vmap(_member_eval_val, in_dims=(0, 0))

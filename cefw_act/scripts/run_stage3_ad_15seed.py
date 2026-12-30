@@ -53,6 +53,7 @@ from cefw_act.multi_gpu import (
     seed_worker_rng,
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import (
     SignedHGTScorer,
     exact_counterfactual_logit_shifts,
@@ -528,9 +529,13 @@ def main() -> int:
         tr_rng = np.random.default_rng(seed + 101)
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_ad_15seed:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)

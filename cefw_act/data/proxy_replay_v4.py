@@ -34,13 +34,10 @@ from cefw_act.data.proxy_replay_v3 import (
     load_gtex_v10_matrix,
     load_primekg_stripped_context,
 )
-from cefw_act.data.split_transforms import (
-    fit_apply_median_threshold,
-    fit_apply_pca_zscore,
-    fit_apply_quantile_threshold,
-    fit_apply_zscore,
-    fit_tissue_pca_zscore,
-    split_gene_indices,
+from cefw_act.data.split_verifier import (
+    assert_unique_keys,
+    deduplicate_by_key,
+    verify_oracle_integrity,
 )
 from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
@@ -246,9 +243,19 @@ class RealT2Dv4Oracle:
         if overlay_cache is not None and overlay_cache.get("max_genes") == self.max_genes:
             ov = overlay_cache
         else:
-            ot = pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet")
+            ot = deduplicate_by_key(
+                pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
+                "targetId",
+                sort_by=["targetId", "score_2609"],
+                descending=[False, True],
+                name="ot_t2d_v4",
+            )
             eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
-            pan = pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet")
+            pan = deduplicate_by_key(
+                pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
+                "gene_id",
+                name="pan_ukbb_t2d_v4",
+            )
             gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
 
             n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
@@ -263,13 +270,15 @@ class RealT2Dv4Oracle:
                 obs_tissues=self.obs_tissues,
                 max_genes=self.max_genes,
                 ot_columns=[
-                    "targetId", "symbol", "score_2609", "score_2612", "delta",
+                    "targetId", "symbol", "score_2609", "score_2612",
                     "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
                 ],
                 pan=pan,
                 min_gnomad_genes=2500,
             )
             joined = universe.joined
+            assert_unique_keys(joined, "targetId", name="joined_t2d_v4")
+
             gene_ids = universe.gene_ids
             gene_symbols = universe.gene_symbols
             gene_to_idx = universe.gene_to_idx
@@ -331,19 +340,10 @@ class RealT2Dv4Oracle:
         self.gene_to_idx = dict(ov["gene_to_idx"])
         gene_to_idx = self.gene_to_idx
 
-        splits = split_gene_indices(
-            self.num_genes,
-            self.num_candidates,
-            self.num_cal_genes,
-            self.rng,
-            val_frac=self.val_frac,
-            cand_first=True,
-        )
-        self.tr_fit = splits.tr_fit
-        self.tr_val = splits.tr_val
-        self.train_genes = splits.train_genes
-        self.cal_genes = splits.cal_genes
-        self.cand_genes = splits.cand_genes
+        g_perm = self.rng.permutation(self.num_genes)
+        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
+        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
+        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -617,31 +617,9 @@ class RealT2Dv4Oracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self, full_check: bool = False) -> None:
-        if full_check:
-            obs_keys = set(zip(
-                self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
-            ))
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in obs_keys, f"LEAKAGE DETECTED in T2D v4: {key}"
-            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
-                self._base_leakage_checked = True
-            return
-
-        if not self._base_leakage_checked:
-            obs_keys = self._obs_keys_0 if not self._obs_keys_added else (self._obs_keys_0 | self._obs_keys_added)
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in obs_keys, f"LEAKAGE DETECTED in T2D v4: {key}"
-            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
-                self._base_leakage_checked = True
-            return
-
-        if self._obs_keys_added:
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in self._obs_keys_added, f"LEAKAGE DETECTED in T2D v4: {key}"
+        verify_oracle_integrity(self, context="RealT2Dv4Oracle")
+        if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+            self._base_leakage_checked = True
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -657,8 +635,10 @@ class RealT2Dv4Oracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch.")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs, betas, wits = self._oracle_outcome[query_ids], self._oracle_beta[query_ids], self._oracle_is_witness[query_ids]
         nn = outs != 0
@@ -674,6 +654,7 @@ class RealT2Dv4Oracle:
                 new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
             ))
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),
@@ -758,7 +739,13 @@ class RealADv4Oracle:
             ov = overlay_cache
         else:
             ot_v4 = self.ad_overlay_dir / "ot_ad_2609_2612_v4.parquet"
-            ot = pl.read_parquet(ot_v4 if ot_v4.exists() else (self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet"))
+            ot = deduplicate_by_key(
+                pl.read_parquet(ot_v4 if ot_v4.exists() else (self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")),
+                "targetId",
+                sort_by=["targetId", "score_2609"],
+                descending=[False, True],
+                name="ot_ad_v4",
+            )
             ot_source_file = ot_v4.name if ot_v4.exists() else "ot_ad_2609_2612_merged.parquet"
             eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
             gn = pl.read_parquet(self.gnomad_path)
@@ -769,13 +756,15 @@ class RealADv4Oracle:
                 obs_tissues=self.obs_tissues,
                 max_genes=self.max_genes,
                 ot_columns=[
-                    "targetId", "symbol", "score_2609", "score_2612", "delta",
+                    "targetId", "symbol", "score_2609", "score_2612",
                     "gwas_cs_2612", "chembl_2612", "clinical_2612", "genetic_2612",
                 ],
                 pan=None,
                 min_gnomad_genes=2500,
             )
             joined = universe.joined
+            assert_unique_keys(joined, "targetId", name="joined_ad_v4")
+
             gene_ids = universe.gene_ids
             gene_symbols = universe.gene_symbols
             num_genes = len(gene_ids)
@@ -828,19 +817,10 @@ class RealADv4Oracle:
         self.gene_to_idx = dict(ov["gene_to_idx"])
         gene_to_idx = self.gene_to_idx
 
-        splits = split_gene_indices(
-            self.num_genes,
-            self.num_candidates,
-            self.num_cal_genes,
-            self.rng,
-            val_frac=self.val_frac,
-            cand_first=True,
-        )
-        self.tr_fit = splits.tr_fit
-        self.tr_val = splits.tr_val
-        self.train_genes = splits.train_genes
-        self.cal_genes = splits.cal_genes
-        self.cand_genes = splits.cand_genes
+        g_perm = self.rng.permutation(self.num_genes)
+        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
+        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
+        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
         cand_set = set(int(g) for g in self.cand_genes)
 
         pkg = load_primekg_ad_stripped_context(self.primekg_dir, self.gene_symbols) if primekg_cache is None else primekg_cache
@@ -1072,31 +1052,9 @@ class RealADv4Oracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self, full_check: bool = False) -> None:
-        if full_check:
-            obs_keys = set(zip(
-                self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist(),
-            ))
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in obs_keys, f"LEAKAGE DETECTED in AD v4: {key}"
-            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
-                self._base_leakage_checked = True
-            return
-
-        if not self._base_leakage_checked:
-            obs_keys = self._obs_keys_0 if not self._obs_keys_added else (self._obs_keys_0 | self._obs_keys_added)
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in obs_keys, f"LEAKAGE DETECTED in AD v4: {key}"
-            if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
-                self._base_leakage_checked = True
-            return
-
-        if self._obs_keys_added:
-            for i in np.where(~self._queried_mask)[0]:
-                key = self._q_keys[int(i)]
-                assert key not in self._obs_keys_added, f"LEAKAGE DETECTED in AD v4: {key}"
+        verify_oracle_integrity(self, context="RealADv4Oracle")
+        if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
+            self._base_leakage_checked = True
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -1112,8 +1070,10 @@ class RealADv4Oracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch.")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs, betas, wits = self._oracle_outcome[query_ids], self._oracle_beta[query_ids], self._oracle_is_witness[query_ids]
         nn = outs != 0
@@ -1129,6 +1089,7 @@ class RealADv4Oracle:
                 new_edges.rel_type.tolist(), new_edges.ancestry.tolist(),
             ))
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),

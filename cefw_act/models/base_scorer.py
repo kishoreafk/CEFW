@@ -17,8 +17,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.splits import assert_disjoint_splits
-from cefw_act.data.synthetic_oracle import EdgeArray, NODE_GENE, REL_GENE_DISEASE, REL_GENE_TISSUE
+from cefw_act.data.split_verifier import verify_disjoint_splits
+from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
+from cefw_act.models.factorized import _effective_residual_mask, compute_observed_support
 
 
 class SignedHGTLayer(nn.Module):
@@ -110,37 +111,38 @@ class SignedHGTLayer(nn.Module):
         edge_beta: torch.Tensor,
     ) -> torch.Tensor:
         N = h.shape[0]
-        if edge_src.numel() == 0:
-            h1 = self.norm1(h + self.dropout(self.out_proj(torch.zeros_like(h))))
-            return self.norm2(h1 + self.dropout(self.ffn(h1)))
-
-        h_typed = h + self.node_type_bias(node_type)
-        Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
-        V = self.v_proj(h_typed)
-
-        edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
-
-        # Attention score using magnitude of beta (sign modulates message direction)
-        q_e = Q[edge_dst]
-        k_e = K[edge_src]
-        att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
-        att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
-        # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
-        # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
-        att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
-
-        # Signed message preserves both source features and direct edge polarity
-        signed_base = self.sign_msg_proj(self.rel_msg_gate.weight)[edge_kind]
-        src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
-        msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
-        msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
-        msg = self.dropout(msg)
-
         agg = torch.zeros_like(h)
-        agg.index_add_(0, edge_dst, msg)
-        deg = torch.bincount(edge_dst, minlength=N).to(h.dtype).unsqueeze(-1)
-        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+        if edge_src.numel() > 0:
+            h_typed = h + self.node_type_bias(node_type)
+            Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
+            V = self.v_proj(h_typed)
+
+            anc_m = _effective_residual_mask(self.observed_ancestries, h.dtype).view(1, self.num_ancestries, 1)
+            att_scale = self.rel_att_scale_base[edge_rel] + (self.rel_att_scale_anc_res * anc_m)[edge_rel, edge_anc]
+            msg_scale = self.rel_msg_scale_base[edge_rel] + (self.rel_msg_scale_anc_res * anc_m)[edge_rel, edge_anc]
+            msg_gate = self.rel_msg_gate_base(edge_rel) + (self.rel_msg_gate_anc_res * anc_m)[edge_rel, edge_anc]
+
+            # Attention score using magnitude of beta (sign modulates message direction)
+            q_e = Q[edge_dst]
+            k_e = K[edge_src]
+            att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
+            att = att * att_scale + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+            # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
+            # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
+            att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
+
+            # Signed message preserves both source features and direct edge polarity
+            signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * msg_gate)
+            src_val = (V[edge_src] * msg_scale) + signed_base
+            msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
+            msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
+            msg = self.dropout(msg)
+
+            agg.index_add_(0, edge_dst, msg)
+            deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+            deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+            agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
         h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
@@ -968,11 +970,13 @@ def train_base_scorer(
     cfg: dict,
     device: torch.device,
 ) -> Tuple[SignedHGTScorer, dict]:
-    """Train the 2-layer Signed-HGT base scorer inductively on observed graph G_0 and freeze it."""
-    train_genes = np.asarray(train_genes, dtype=np.int64).ravel()
-    val_genes = np.asarray(val_genes, dtype=np.int64).ravel()
-    assert_disjoint_splits(train_genes=train_genes, val_genes=val_genes)
-
+    """Train the 2-layer Signed-HGT base scorer on observed graph G_0 and freeze it."""
+    verify_disjoint_splits(
+        {"train_genes": train_genes, "val_genes": val_genes},
+        require_non_empty=True,
+        num_items=len(node_features),
+        context="train_base_scorer",
+    )
     model = model.to(device)
     train_edges = filter_inductive_edges(edges, node_type, train_genes)
     val_edges = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))

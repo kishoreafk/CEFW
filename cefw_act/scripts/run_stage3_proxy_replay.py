@@ -55,6 +55,7 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.proxy_replay import RealT2DProxyReplayOracle
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import (
     SignedHGTScorer,
     exact_counterfactual_logit_shifts,
@@ -506,7 +507,11 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"],
             dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_fit, tr_val = split_train_val_genes(oracle.train_genes, seed)
+        n_fit = int(len(oracle.train_genes) * 0.8)
+        tr_fit, tr_val = oracle.train_genes[:n_fit], oracle.train_genes[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_proxy_replay:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val, oracle.label_2609,

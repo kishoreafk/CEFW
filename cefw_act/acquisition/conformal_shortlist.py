@@ -18,6 +18,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
+from cefw_act.data.split_verifier import verify_disjoint_splits
+
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
     x_c = np.clip(x, -30.0, 30.0)
@@ -272,8 +274,34 @@ class ConformalShortlistTracker:
         round_idx: int,
         group_names: Optional[Dict[int, str]] = None,
         cand_shift_weights: Optional[np.ndarray] = None,
+        *,
+        cal_genes: Optional[np.ndarray] = None,
+        cand_genes: Optional[np.ndarray] = None,
     ) -> ConformalSnapshot:
         """Compute round-t non-exchangeable conformal shortlist and compare calibrators."""
+        if len(cal_logits) == 0 or len(cand_logits) == 0:
+            raise AssertionError(
+                f"[ConformalShortlistTracker.calibrate_and_evaluate] cal and cand splits must be non-empty "
+                f"(cal={len(cal_logits)}, cand={len(cand_logits)})"
+            )
+        if not (len(cal_logits) == len(cal_labels) == len(cal_groups)):
+            raise AssertionError(
+                "[ConformalShortlistTracker.calibrate_and_evaluate] mismatched calibration array lengths"
+            )
+        if not (len(cand_logits) == len(cand_labels) == len(cand_groups)):
+            raise AssertionError(
+                "[ConformalShortlistTracker.calibrate_and_evaluate] mismatched candidate array lengths"
+            )
+        if cal_genes is not None or cand_genes is not None:
+            if cal_genes is None or cand_genes is None:
+                raise AssertionError(
+                    "[ConformalShortlistTracker.calibrate_and_evaluate] both cal_genes and cand_genes must be provided"
+                )
+            verify_disjoint_splits(
+                {"cal_genes": cal_genes, "cand_genes": cand_genes},
+                require_non_empty=True,
+                context="ConformalShortlistTracker.calibrate_and_evaluate",
+            )
         if self._cal_round_weights is None or len(self._cal_round_weights) != len(cal_labels):
             self.reset(len(cal_labels))
         if group_names is None:

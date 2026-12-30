@@ -13,7 +13,7 @@ import numpy as np
 import torch
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.splits import assert_disjoint_replay_splits
+from cefw_act.data.split_verifier import verify_disjoint_splits
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
 from cefw_act.models.split_guards import validate_allowed_genes
@@ -37,16 +37,9 @@ def _build_split_replay_data(
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
     forbidden_genes: Optional[np.ndarray] = None,
-) -> Union[
-    Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]],
-    Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray]],
-]:
-    """Build exact masked-edge replay splits strictly from observed G_0.
-
-    When cal_frac > 0 or return_cal_split=True, returns a deterministic three-way
-    split (train, val_select, val_cal) grouped by destination gene with
-    counterfactual flips aligned to their parent split and zero edge/gene overlap.
-    Otherwise returns a backward-compatible two-way (train, val) split.
+    forbidden_dst_genes: Optional[np.ndarray] = None,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Build exact masked-edge replay train/val splits strictly from observed G_0.
 
     Also returns exact delta_eta shifts evaluated via the frozen SignedHGTScorer on
     bounded 2-hop ego-subgraphs (zero full-graph re-encoding, zero oracle leakage).
@@ -66,6 +59,14 @@ def _build_split_replay_data(
         )
     allowed_dst_genes = validate_allowed_genes(
         allowed_dst_genes, forbidden_genes, context="build_masked_edge_replay_data"
+    )
+    dst_splits = {"allowed_dst_genes": allowed_dst_genes}
+    if forbidden_dst_genes is not None:
+        dst_splits["forbidden_dst_genes"] = forbidden_dst_genes
+    verify_disjoint_splits(
+        dst_splits,
+        require_non_empty=True,
+        context="build_masked_edge_replay_data",
     )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
@@ -377,48 +378,20 @@ def _build_split_replay_data(
     }
 
 
-def build_masked_edge_replay_data(
-    obs_edges: EdgeArray,
-    ego_cache: EgoSubgraphCache,
-    scorer: SignedHGTScorer,
-    allowed_dst_genes: np.ndarray,
-    tissue_range: Tuple[int, int],
-    node_ancestry: np.ndarray,
-    device: torch.device,
-    seed: int = 42,
-    max_pos_edges: int = 2400,
-    neg_null_ratio: float = 0.35,
-    val_frac: float = 0.20,
-    target_rel_type: int = REL_GENE_TISSUE,
-    include_counterfactual_flips: bool = True,
-    tissue_matched_neg: bool = False,
-    forbidden_genes: Optional[np.ndarray] = None,
-) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """Build exact masked-edge replay train/val splits strictly from observed G_0.
-
-    Partitions `allowed_dst_genes` deterministically into disjoint `train_dst_genes`
-    and `val_dst_genes` before sampling edges, counterfactual flips, or negative
-    non-edges. Training summaries and targets are built strictly from a train-only
-    graph view excluding all `target_rel_type` edges incident to `val_dst_genes`.
-
-    Also returns exact delta_eta shifts evaluated via the frozen SignedHGTScorer on
-    bounded 2-hop ego-subgraphs (zero full-graph re-encoding, zero oracle leakage).
-    When tissue_matched_neg=True, samples unobserved non-edges per observed tissue
-    proportional to that tissue's observed positive frequency, preventing tissue-density
-    prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
-    When forbidden_genes is provided, raises ValueError if allowed_dst_genes overlaps
-    forbidden_genes. Train/val splits are grouped deterministically by destination gene.
-    """
-    allowed_dst_genes = validate_allowed_genes(
-        allowed_dst_genes, forbidden_genes, context="build_masked_edge_replay_data"
+    verify_disjoint_splits(
+        {"pos_tr": pos_tr, "pos_va": pos_va},
+        require_non_empty=False,
+        context="build_masked_edge_replay_data.pos",
     )
-    rng = np.random.default_rng(seed)
-    unique_allowed = np.unique(np.asarray(allowed_dst_genes, dtype=np.int64))
-    perm_genes = rng.permutation(unique_allowed)
-    n_genes = len(perm_genes)
-    if n_genes > 1 and val_frac > 0.0:
-        n_val_genes = max(1, int(round(n_genes * val_frac)))
-        n_val_genes = min(n_val_genes, n_genes - 1)
+    verify_disjoint_splits(
+        {"neg_tr": neg_tr, "neg_va": neg_va},
+        require_non_empty=False,
+        context="build_masked_edge_replay_data.neg",
+    )
+    if include_counterfactual_flips and n_pos > 0:
+        flip_is_val = np.array([int(d) in val_gene_set for d in f_dsts], dtype=bool)
+        flip_tr = rng.permutation(np.where(~flip_is_val)[0])
+        flip_va = rng.permutation(np.where(flip_is_val)[0])
     else:
         n_val_genes = 0
 

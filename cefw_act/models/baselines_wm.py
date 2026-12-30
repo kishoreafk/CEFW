@@ -18,13 +18,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import spearmanr
 
-from cefw_act.models.amp_utils import (
-    PaddedSequential,
-    align_dim_8,
-    amp_autocast,
-    create_grad_scaler,
-    fp32_autocast,
-)
+from cefw_act.data.split_verifier import verify_disjoint_splits, verify_replay_split_data
+
 from cefw_act.models.edit_world_model import (
     compute_effective_rank,
     compute_retrieval_recall_at_k,
@@ -123,8 +118,20 @@ def train_ema_jepa_baseline(
     device: torch.device,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[EMAGraphJEPA, dict]:
     """Train EMA Graph-JEPA strictly via latent MSE (no VICReg, no logit-shift anchor)."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_ema_jepa_baseline",
+    )
     model = model.to(device)
     enc_params = (
         list(model.encoder.parameters())
@@ -460,8 +467,22 @@ def train_go_cbed_proxy(
     device: torch.device,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> VariationalEIGProxy:
-    """Train variational EIG proxy (GO-CBED) jointly on viability, outcome, and post-edit posterior."""
+    """Train variational EIG proxy (GO-CBED) jointly on viability + outcome prediction."""
+    if len(train_gene_ego) == 0 or len(train_gene_ego) != len(train_gene_y):
+        raise AssertionError(
+            f"[train_go_cbed_proxy] invalid train gene arrays: "
+            f"ego={len(train_gene_ego)}, y={len(train_gene_y)}"
+        )
+    if train_genes is not None and forbidden_genes is not None:
+        verify_disjoint_splits(
+            {"train_genes": train_genes, "forbidden_genes": forbidden_genes},
+            require_non_empty=True,
+            context="train_go_cbed_proxy",
+        )
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries

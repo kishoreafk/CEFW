@@ -31,12 +31,10 @@ from cefw_act.data.proxy_replay_v3 import (
     _hash_cache_key,
     load_gtex_v10_matrix,
 )
-from cefw_act.data.split_transforms import (
-    fit_apply_pca_zscore,
-    fit_apply_quantile_threshold,
-    fit_apply_zscore,
-    fit_tissue_pca_zscore,
-    split_gene_indices,
+from cefw_act.data.split_verifier import (
+    assert_unique_keys,
+    deduplicate_by_key,
+    verify_oracle_integrity,
 )
 from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
@@ -236,7 +234,13 @@ class RealADPrimeKGReplayOracle:
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
 
     def _build(self, primekg_cache=None, gtex_cache=None) -> None:
-        ot = pl.read_parquet(self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet")
+        ot = deduplicate_by_key(
+            pl.read_parquet(self.ad_overlay_dir / "ot_ad_2609_2612_merged.parquet"),
+            "targetId",
+            sort_by=["targetId", "score_2609"],
+            descending=[False, True],
+            name="ot_ad",
+        )
         eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
         gn = pl.read_parquet(self.gnomad_path)
         joined = select_inductive_gene_universe(
@@ -252,9 +256,10 @@ class RealADPrimeKGReplayOracle:
             pan=None,
             min_gnomad_genes=2500,
         )
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        joined = universe.joined
+        assert_unique_keys(joined, "targetId", name="joined_ad")
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
@@ -489,10 +494,7 @@ class RealADPrimeKGReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        obs_keys = set(zip(self.obs_edges.src.tolist(), self.obs_edges.dst.tolist(), self.obs_edges.rel_type.tolist(), self.obs_edges.ancestry.tolist()))
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in AD replay: {key}"
+        verify_oracle_integrity(self, context="RealADPrimeKGReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -506,8 +508,10 @@ class RealADPrimeKGReplayOracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch.")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs = self._oracle_outcome[query_ids]
         betas = self._oracle_beta[query_ids]
@@ -520,6 +524,7 @@ class RealADPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)), "num_revealed_non_null": int(nn.sum()),
             "num_null": int((~nn).sum()), "num_flip_witnesses": int(wits.sum()),

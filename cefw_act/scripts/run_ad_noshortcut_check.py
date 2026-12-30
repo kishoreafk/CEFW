@@ -28,7 +28,7 @@ if str(ROOT) not in sys.path:
 from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.calibration import fit_loto_outcome_temp
@@ -76,7 +76,13 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+        tr_rng = np.random.default_rng(seed + 101)
+        tr_perm = tr_rng.permutation(oracle.train_genes)
+        n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_ad_noshortcut_check:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,

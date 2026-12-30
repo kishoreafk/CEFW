@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from scipy.special import erf
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_disjoint_splits, verify_query_targets_in_candidates
 from cefw_act.data.synthetic_oracle import QueryPoolMetadata
 from cefw_act.models.amp_utils import amp_autocast
 from cefw_act.models.baselines_wm import EMAGraphJEPA, VariationalEIGProxy
@@ -112,9 +113,23 @@ def score_cefw_act_queries(
     delta_res_std: float,
     device: torch.device,
     batch_size: int = 1024,
-    use_amp: bool = True,
+    *,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Batched 3-outcome world-model rollout computing Expected Conformal Ambiguity Reduction."""
+    if forbidden_genes is not None:
+        verify_query_targets_in_candidates(
+            queries,
+            cand_genes,
+            forbidden_genes=forbidden_genes,
+            context="score_cefw_act_queries",
+        )
+    else:
+        verify_disjoint_splits(
+            {"cand_genes": cand_genes},
+            require_non_empty=False,
+            context="score_cefw_act_queries",
+        )
     wm.eval()
     m = len(queries)
     if m == 0:
@@ -222,8 +237,16 @@ def score_entropy_queries(
     queries: QueryPoolMetadata,
     cand_genes: np.ndarray,
     cand_logits: np.ndarray,
+    *,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Node-level binary predictive entropy H(f_hat(v)) on incident candidate gene."""
+    verify_query_targets_in_candidates(
+        queries,
+        cand_genes,
+        forbidden_genes=forbidden_genes,
+        context="score_entropy_queries",
+    )
     gene_to_pos = {int(g): i for i, g in enumerate(cand_genes)}
     probs = 1.0 / (1.0 + np.exp(-np.clip(cand_logits, -30.0, 30.0)))
     probs = np.clip(probs, 1e-6, 1.0 - 1e-6)
@@ -240,8 +263,16 @@ def score_bald_queries(
     queries: QueryPoolMetadata,
     cand_genes: np.ndarray,
     mc_probs: np.ndarray,
+    *,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """BALD mutual information score I(y; w | x) = H(E[p]) - E[H(p)] from MC-dropout samples [S, N_cand]."""
+    verify_query_targets_in_candidates(
+        queries,
+        cand_genes,
+        forbidden_genes=forbidden_genes,
+        context="score_bald_queries",
+    )
     p_bar = np.clip(mc_probs.mean(axis=0), 1e-6, 1.0 - 1e-6)
     h_mean = -(p_bar * np.log(p_bar) + (1.0 - p_bar) * np.log(1.0 - p_bar))
     pc = np.clip(mc_probs, 1e-6, 1.0 - 1e-6)
@@ -458,6 +489,11 @@ def score_ecsc_queries(
     edges U_t(v)\\{e}. When use_rem_var_only=True, adds only sigma_rem^2(v) into the
     denominator of Phi (zero mean shift, zero extra parameters).
     """
+    verify_query_targets_in_candidates(
+        queries,
+        cand_genes,
+        context="score_ecsc_queries",
+    )
     m = len(queries)
     if m == 0:
         return np.zeros(0, dtype=np.float32), {}

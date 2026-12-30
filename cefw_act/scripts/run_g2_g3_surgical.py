@@ -61,7 +61,7 @@ from cefw_act.multi_gpu import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES, load_esm2_lookup
-from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
@@ -76,6 +76,12 @@ from cefw_act.models.edit_world_model import (
     compute_vicreg_reg,
     outcome_val_to_idx,
     train_cefw_ensemble,
+)
+from cefw_act.models.calibration import (
+    _sigmoid_np,
+    _softmax_np,
+    compute_3class_cal_metrics,
+    fit_loto_outcome_temp,
 )
 from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
@@ -158,7 +164,6 @@ def fit_scorer_temperature(
     }
 
 
-@torch.no_grad()
 def audit_u0_per_study(
     ens_wm: CEFWProbabilisticEnsemble,
     ego_0,
@@ -772,7 +777,13 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+        tr_rng = np.random.default_rng(seed + 101)
+        tr_perm = tr_rng.permutation(oracle.train_genes)
+        n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_g2_g3_surgical:{disease}:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
@@ -785,14 +796,14 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
         allowed = oracle.train_genes
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-        tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
+        tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
+            node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            target_rel_types=CAUSAL_REL_TYPES,
             forbidden_genes=forbidden_genes,
         )
         # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0

@@ -118,6 +118,13 @@ def _atomic_write_npz(cache_path: Path, **arrays: np.ndarray) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
+
+from cefw_act.data.split_verifier import (
+    assert_unique_keys,
+    deduplicate_by_key,
+    verify_oracle_integrity,
+)
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -396,9 +403,19 @@ class RealT2DPrimeKGReplayOracle:
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
 
     def _build(self, primekg_cache=None, gtex_cache=None) -> None:
-        ot = pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet")
+        ot = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
+            "targetId",
+            sort_by=["targetId", "score_2609"],
+            descending=[False, True],
+            name="ot_t2d_v3",
+        )
         eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
-        pan = pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet")
+        pan = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
+            "gene_id",
+            name="pan_ukbb_t2d_v3",
+        )
         gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
 
         n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
@@ -419,9 +436,10 @@ class RealT2DPrimeKGReplayOracle:
             pan=pan,
             min_gnomad_genes=2500,
         )
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        joined = universe.joined
+        assert_unique_keys(joined, "targetId", name="joined_t2d_v3")
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
@@ -728,17 +746,7 @@ class RealT2DPrimeKGReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        obs_keys = set(
-            zip(
-                self.obs_edges.src.tolist(),
-                self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(),
-                self.obs_edges.ancestry.tolist(),
-            )
-        )
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in Stage 3 v3: {key}"
+        verify_oracle_integrity(self, context="RealT2DPrimeKGReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -756,8 +764,10 @@ class RealT2DPrimeKGReplayOracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch.")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs = self._oracle_outcome[query_ids]
         betas = self._oracle_beta[query_ids]
@@ -773,6 +783,7 @@ class RealT2DPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),

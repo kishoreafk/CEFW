@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import polars as pl
 import pyarrow.parquet as pq
 
+from cefw_act.data.split_verifier import assert_unique_keys, deduplicate_by_key
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "cache" / "ad_overlays"
 OUT.mkdir(parents=True, exist_ok=True)
@@ -264,6 +266,39 @@ def fetch_ot_2612_graphql_metadata(expected_release: str = EXPECTED_OT_RELEASE) 
     return df
 
 
+def merge_ot_2609_2612(df_2612: pl.DataFrame, df_2609: pl.DataFrame) -> pl.DataFrame:
+    """Deterministically deduplicate df_2612 and df_2609 on targetId, assert uniqueness, and join."""
+    df_2612_clean = deduplicate_by_key(
+        df_2612,
+        "targetId",
+        sort_by=["targetId", "score_2612"],
+        descending=[False, True],
+        name="df_2612",
+    )
+    df_2609_clean = deduplicate_by_key(
+        df_2609,
+        "targetId",
+        sort_by=["targetId", "score_2609"],
+        descending=[False, True],
+        name="df_2609",
+    )
+    assert_unique_keys(df_2612_clean, "targetId", name="df_2612")
+    assert_unique_keys(df_2609_clean, "targetId", name="df_2609")
+    merged = df_2612_clean.join(df_2609_clean, on="targetId", how="full", coalesce=True).with_columns([
+        pl.col("score_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("score_2609").fill_null(0.0).cast(pl.Float32),
+        pl.col("symbol").fill_null(""),
+        pl.col("genetic_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("clinical_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("lit_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("animal_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("gwas_cs_2612").fill_null(0.0).cast(pl.Float32),
+        pl.col("chembl_2612").fill_null(0.0).cast(pl.Float32),
+    ]).with_columns((pl.col("score_2612") - pl.col("score_2609")).alias("delta"))
+    assert_unique_keys(merged, "targetId", name="ot_ad_merged")
+    return merged
+
+
 def download_ot_ad() -> pl.DataFrame:
     out_p = OUT / "ot_ad_2609_2612_merged.parquet"
     if out_p.exists():
@@ -289,20 +324,10 @@ def download_ot_ad() -> pl.DataFrame:
             rows_09.extend(part_rows)
             done += 1
             print(f"    part {done}/{len(parts_09)} -> +{len(part_rows)} AD rows", flush=True)
-    df_2609 = pl.DataFrame(rows_09).unique(subset=["targetId"], keep="first")
-    print(f"  Extracted {len(df_2609)} AD targets from OT 26.09 FTP")
+    df_2609 = pl.DataFrame(rows_09)
+    print(f"  Extracted {len(df_2609)} AD target rows from OT 26.09 FTP")
 
-    merged = df_2612.join(df_2609, on="targetId", how="full", coalesce=True).with_columns([
-        pl.col("score_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("score_2609").fill_null(0.0).cast(pl.Float32),
-        pl.col("symbol").fill_null(""),
-        pl.col("genetic_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("clinical_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("lit_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("animal_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("gwas_cs_2612").fill_null(0.0).cast(pl.Float32),
-        pl.col("chembl_2612").fill_null(0.0).cast(pl.Float32),
-    ]).with_columns((pl.col("score_2612") - pl.col("score_2609")).alias("delta"))
+    merged = merge_ot_2609_2612(df_2612, df_2609)
 
     merged.write_parquet(out_p)
     _record_verified_ot_version_in_manifest(verified_version)

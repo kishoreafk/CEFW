@@ -44,14 +44,7 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_with_eps_floor,
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.multi_gpu import (
-    add_num_gpus_arg,
-    format_device_banner,
-    gpu_telemetry_dict,
-    resolve_worker_devices,
-    run_multi_gpu_pool,
-    seed_worker_rng,
-)
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.proxy_replay_v3 import (
     RealT2DPrimeKGReplayOracle,
     load_gtex_v10_matrix,
@@ -557,26 +550,83 @@ def main() -> int:
     pkg_cache = base_probe.primekg_meta
     gtex_cache = load_gtex_v10_matrix(gtex_path, base_probe.gene_ids)
 
-    completed = [0]
+    all_seeds = {}
+    wm_audits = []
+    all_flip_events = []
+    for si, seed in enumerate(seeds):
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        oracle = base_probe if seed == seeds[0] else RealT2DPrimeKGReplayOracle(
+            overlay_dir=overlay_dir, primekg_dir=primekg_dir, gtex_path=gtex_path,
+            seed=seed, max_genes=3600, num_candidates=350, num_cal_genes=500,
+            primekg_cache=pkg_cache, gtex_cache=gtex_cache,
+        )
+        ego_0 = EgoSubgraphCache(
+            num_nodes=oracle.num_nodes,
+            node_features=oracle.node_features,
+            node_type=oracle.node_type,
+            node_ancestry=oracle.node_ancestry,
+            edges=oracle.obs_edges_0,
+            max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
+            max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+        )
+        scorer = SignedHGTScorer(
+            in_dim=oracle.feature_dim,
+            hidden_dim=cfg["base_scorer"]["hidden_dim"],
+            num_heads=cfg["base_scorer"]["num_heads"],
+            dropout=cfg["base_scorer"]["dropout"],
+        )
+        tr_rng = np.random.default_rng(seed + 101)
+        tr_perm = tr_rng.permutation(oracle.train_genes)
+        n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_v3_2_t2d_15seed:seed={seed}"
+        )
+        scorer, sm = train_base_scorer(
+            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+            tr_fit, tr_val, oracle.label_2609,
+            cfg["base_scorer"], device,
+        )
+        ref_edges = oracle.get_full_reference_edges()
+        cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
+        cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
+        j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-    def _on_seed_done(_idx: int, _seed: int, res: dict, _dev: str) -> None:
-        completed[0] += 1
-        print(f"  [{completed[0]:2d}/{len(seeds)} {res['summary_line']}", flush=True)
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+        tr_data, va_data = build_masked_edge_replay_data(
+            oracle.obs_edges_0, ego_0, scorer, allowed,
+            tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+            node_ancestry=oracle.node_ancestry,
+            device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_genes=forbidden_genes,
+        )
+        wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
+        wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+        jepa = EMAGraphJEPA(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
+        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_data, va_data, cfg["jepa_baseline"], device)
+        go_model = VariationalEIGProxy(ego_dim=ego_0.ego_dim, latent_dim=32, hidden_dim=96)
+        go_model = train_go_cbed_proxy(
+            go_model, tr_data, ego_0.get_ego_summaries(oracle.train_genes.tolist()),
+            oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+        )
+        go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
+        wm_audits.append({"seed": seed, "cefw_val": wm_val, "jepa_val": jepa_val})
 
-    pool_res = run_multi_gpu_pool(
-        seeds,
-        _run_stage3_t2d_seed,
-        shared_data={"pkg_cache": pkg_cache, "gtex_cache": gtex_cache},
-        worker_cfg={
-            "cfg": cfg,
-            "policies": policies,
-            "overlay_dir": str(overlay_dir),
-            "primekg_dir": str(primekg_dir),
-            "gtex_path": str(gtex_path),
-        },
-        num_gpus=args.num_gpus,
-        on_result=_on_seed_done,
-    )
+        seed_pol = {}
+        for pol in policies:
+            ep = run_episode(
+                pol, oracle, scorer, wm, jepa, go_init,
+                delta_res_std=max(wm_val["delta_res_std"], 0.15),
+                cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
+                record_flips=(pol == "cefw_act"),
+            )
+            if ep["flip_events"]:
+                all_flip_events.extend(ep["flip_events"])
+            ep.pop("flip_events", None)
+            seed_pol[pol] = ep
 
     all_seeds = {str(seed): r["seed_result"] for seed, r in zip(seeds, pool_res.results)}
     wm_audits = [r["wm_audit"] for r in pool_res.results]

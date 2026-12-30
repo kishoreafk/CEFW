@@ -23,7 +23,7 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-from cefw_act.data.split_transforms import fit_quantile_threshold, split_gene_indices
+from cefw_act.data.split_verifier import verify_oracle_integrity
 
 
 NODE_GENE = 0
@@ -477,18 +477,7 @@ class SyntheticConflictOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        obs_keys = set(
-            zip(
-                self.obs_edges.src.tolist(),
-                self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(),
-                self.obs_edges.ancestry.tolist(),
-            )
-        )
-        unmeasured_idx = np.where(~self._queried_mask)[0]
-        for i in unmeasured_idx:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED: edge {key} is in both G_t and U_t!"
+        verify_oracle_integrity(self, context="SyntheticConflictOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -506,8 +495,10 @@ class SyntheticConflictOracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids), "Duplicate query_ids in batch!"
-        assert not np.any(self._queried_mask[query_ids]), "Attempted to re-query already revealed edge!"
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch!")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query already revealed edge!")
 
         self._queried_mask[query_ids] = True
         outcomes = self._oracle_outcome[query_ids]
@@ -525,6 +516,7 @@ class SyntheticConflictOracle:
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
         self.round_idx += 1
+        self.assert_no_leakage()
 
         info = {
             "num_queried": int(len(query_ids)),

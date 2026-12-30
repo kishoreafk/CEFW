@@ -59,7 +59,7 @@ from cefw_act.acquisition.witness_policy import (
 from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
@@ -86,8 +86,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.factorized import compute_observed_support
-from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_g2_g3_surgical import (
+from cefw_act.models.calibration import (
     _sigmoid_np,
     _softmax_np,
     compute_3class_cal_metrics,
@@ -688,7 +687,13 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+        tr_rng = np.random.default_rng(seed + 101)
+        tr_perm = tr_rng.permutation(oracle.train_genes)
+        n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_canonical_locked:{disease}:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
@@ -700,15 +705,15 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
         allowed = oracle.train_genes
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
-        tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
+        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with multi-relation + TISSUE-MATCHED neg_null!
+        tr_raw, va_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_raw_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
+            max_pos_edges=4000, neg_null_ratio=0.30, target_rel_types=CAUSAL_REL_TYPES,
             tissue_matched_neg=True, forbidden_genes=forbidden_genes,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
