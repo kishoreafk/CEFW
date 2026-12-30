@@ -9,13 +9,15 @@
 from __future__ import annotations
 
 import copy
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import spearmanr
+
+from cefw_act.data.split_verifier import verify_disjoint_splits, verify_replay_split_data
 
 from cefw_act.models.edit_world_model import (
     compute_effective_rank,
@@ -90,8 +92,20 @@ def train_ema_jepa_baseline(
     val_data: Dict[str, np.ndarray],
     cfg: dict,
     device: torch.device,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[EMAGraphJEPA, dict]:
     """Train EMA Graph-JEPA strictly via latent MSE (no VICReg, no logit-shift anchor)."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_ema_jepa_baseline",
+    )
     model = model.to(device)
     enc_params = list(model.encoder.parameters()) + list(model.rel_emb.parameters()) + \
                  list(model.anc_emb.parameters()) + list(model.predictor.parameters())
@@ -316,8 +330,22 @@ def train_go_cbed_proxy(
     train_gene_y: np.ndarray,
     cfg: dict,
     device: torch.device,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> VariationalEIGProxy:
     """Train variational EIG proxy (GO-CBED) jointly on viability + outcome prediction."""
+    if len(train_gene_ego) == 0 or len(train_gene_ego) != len(train_gene_y):
+        raise AssertionError(
+            f"[train_go_cbed_proxy] invalid train gene arrays: "
+            f"ego={len(train_gene_ego)}, y={len(train_gene_y)}"
+        )
+    if train_genes is not None and forbidden_genes is not None:
+        verify_disjoint_splits(
+            {"train_genes": train_genes, "forbidden_genes": forbidden_genes},
+            require_non_empty=True,
+            context="train_go_cbed_proxy",
+        )
     model = model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 0.003)), weight_decay=1e-4)
     beta_kl = float(cfg.get("beta_kl", 0.05))

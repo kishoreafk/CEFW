@@ -43,6 +43,7 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_with_eps_floor,
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.proxy_replay_v3 import (
     RealT2DPrimeKGReplayOracle,
     load_gtex_v10_matrix,
@@ -465,9 +466,13 @@ def main() -> int:
         tr_rng = np.random.default_rng(seed + 101)
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_v3_2_t2d_15seed:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609,
+            tr_fit, tr_val, oracle.label_2609,
             cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
@@ -481,6 +486,7 @@ def main() -> int:
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_dst_genes=oracle.cand_genes,
         )
         wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
         wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)

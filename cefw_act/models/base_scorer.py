@@ -16,6 +16,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_disjoint_splits
 from cefw_act.data.synthetic_oracle import EdgeArray
 
 
@@ -430,6 +431,12 @@ def train_base_scorer(
     device: torch.device,
 ) -> Tuple[SignedHGTScorer, dict]:
     """Train the 2-layer Signed-HGT base scorer on observed graph G_0 and freeze it."""
+    verify_disjoint_splits(
+        {"train_genes": train_genes, "val_genes": val_genes},
+        require_non_empty=True,
+        num_items=len(node_features),
+        context="train_base_scorer",
+    )
     model = model.to(device)
     g = build_full_graph_tensors(node_features, node_type, edges, device)
     y_all = torch.from_numpy(labels.astype(np.float32)).to(device)

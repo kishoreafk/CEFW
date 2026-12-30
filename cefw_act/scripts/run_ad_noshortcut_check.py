@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
@@ -119,6 +120,9 @@ def main() -> int:
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
         tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_ad_noshortcut_check:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
@@ -135,6 +139,7 @@ def main() -> int:
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_dst_genes=oracle.cand_genes,
         )
         tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
         va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)

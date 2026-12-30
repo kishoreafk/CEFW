@@ -53,6 +53,7 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
@@ -641,6 +642,9 @@ def main() -> int:
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
         tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_canonical_locked:{disease}:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
@@ -659,6 +663,7 @@ def main() -> int:
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
             max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+            forbidden_dst_genes=oracle.cand_genes,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw

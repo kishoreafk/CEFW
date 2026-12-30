@@ -44,6 +44,7 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.proxy_replay import RealT2DProxyReplayOracle
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import (
     SignedHGTScorer,
     exact_counterfactual_logit_shifts,
@@ -374,9 +375,13 @@ def main() -> int:
             dropout=cfg["base_scorer"]["dropout"],
         )
         n_fit = int(len(oracle.train_genes) * 0.8)
+        tr_fit, tr_val = oracle.train_genes[:n_fit], oracle.train_genes[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_proxy_replay:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.label_2609,
+            tr_fit, tr_val, oracle.label_2609,
             cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
@@ -391,6 +396,7 @@ def main() -> int:
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_dst_genes=oracle.cand_genes,
         )
 
         wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)

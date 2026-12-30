@@ -48,6 +48,7 @@ from cefw_act.acquisition.witness_policy import (
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.proxy_replay_ad import load_primekg_ad_stripped_context
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix, load_primekg_stripped_context
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.proxy_replay_v4 import (
     CAUSAL_REL_TYPES,
     RealADv4Oracle,
@@ -210,6 +211,9 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
             tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+            verify_oracle_integrity(
+                oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g0:{disease}:seed={seed}"
+            )
 
             # Main G0 model: ChannelDecoupledSignedHGT + ESM-2 PCA-32
             scorer = ChannelDecoupledSignedHGT(
@@ -228,6 +232,10 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
             # Check single-seed ESM-2 ablation (without ESM-2)
             if args.esm2_pca_dim > 0:
                 oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+                verify_oracle_integrity(
+                    oracle_no_esm, train_fit_genes=tr_fit, val_genes=tr_val,
+                    context=f"run_v4_gates.g0_no_esm:{disease}:seed={seed}",
+                )
                 sc_no_esm = ChannelDecoupledSignedHGT(
                     in_dim=oracle_no_esm.feature_dim,
                     hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -254,6 +262,7 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
                 tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
                 node_ancestry=oracle.node_ancestry,
                 device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+                forbidden_dst_genes=oracle.cand_genes,
             )
             wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
             wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
@@ -326,6 +335,10 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
             tr_rng = np.random.default_rng(seed + 101)
             tr_perm = tr_rng.permutation(oracle.train_genes)
             n_fit = int(len(tr_perm) * 0.8)
+            tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+            verify_oracle_integrity(
+                oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g1:{disease}:seed={seed}"
+            )
             scorer = ChannelDecoupledSignedHGT(
                 in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
                 num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
@@ -333,7 +346,7 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
             )
             scorer, sm = train_base_scorer(
                 scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-                tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+                tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
             )
             ego_0 = make_ego_cache(oracle, cfg)
             allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
@@ -341,6 +354,7 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
                 oracle.obs_edges_0, ego_0, scorer, allowed,
                 tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
                 node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+                forbidden_dst_genes=oracle.cand_genes,
             )
 
             det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
@@ -685,9 +699,13 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
         tr_rng = np.random.default_rng(seed + 101)
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g2:{disease}:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -699,6 +717,7 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_dst_genes=oracle.cand_genes,
         )
         det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
         det_wm, det_val = train_cefw_world_model(det_wm, tr_data, va_data, cfg["world_model"], device)

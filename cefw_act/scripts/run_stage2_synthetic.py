@@ -48,6 +48,7 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_with_eps_floor,
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import SyntheticConflictOracle
 from cefw_act.models.base_scorer import (
     SignedHGTScorer,
@@ -449,9 +450,13 @@ def main() -> int:
             dropout=cfg["base_scorer"]["dropout"],
         )
         n_fit = int(len(oracle.train_genes) * 0.8)
+        tr_fit, tr_val = oracle.train_genes[:n_fit], oracle.train_genes[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage2_synthetic:seed={seed}"
+        )
         scorer, scorer_metrics = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.true_label, cfg["base_scorer"], device,
+            tr_fit, tr_val, oracle.true_label, cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(
@@ -470,6 +475,7 @@ def main() -> int:
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4500,
             neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+            forbidden_dst_genes=oracle.cand_genes,
         )
 
         # 1) CEFW-Act World Model

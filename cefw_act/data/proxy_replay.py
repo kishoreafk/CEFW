@@ -25,6 +25,11 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.split_verifier import (
+    assert_unique_keys,
+    deduplicate_by_key,
+    verify_oracle_integrity,
+)
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -89,9 +94,19 @@ class RealT2DProxyReplayOracle:
         self._build()
 
     def _build(self) -> None:
-        ot = pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet")
+        ot = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
+            "targetId",
+            sort_by=["targetId", "score_2612", "score_2609"],
+            descending=[False, True, True],
+            name="ot_t2d",
+        )
         eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
-        pan = pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet")
+        pan = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
+            "gene_id",
+            name="pan_ukbb_t2d",
+        )
         gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
 
         # Clip the 31 negative csa_missing_frac outliers to [0, 1] before z-scoring!
@@ -123,12 +138,17 @@ class RealT2DProxyReplayOracle:
         ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
             ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
         )
+        assert_unique_keys(ot_sub, "targetId", name="ot_sub_t2d")
+        assert_unique_keys(eq_counts, "gene_id", name="eq_counts_t2d")
+        assert_unique_keys(pan, "gene_id", name="pan_t2d")
+        assert_unique_keys(gn_ens, "gene_id", name="gn_ens_t2d")
         joined_meta = (
             ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
             .join(pan, left_on="targetId", right_on="gene_id", how="inner")
             .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
             .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
         )
+        assert_unique_keys(joined_meta, "targetId", name="joined_meta_t2d")
         if len(joined_meta) > self.max_genes:
             # Take mix: top multi-tissue genes + stratified sample of newly added 26.12 targets
             new_2612 = joined_meta.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
@@ -429,17 +449,7 @@ class RealT2DProxyReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        obs_keys = set(
-            zip(
-                self.obs_edges.src.tolist(),
-                self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(),
-                self.obs_edges.ancestry.tolist(),
-            )
-        )
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in Stage 3: {key}"
+        verify_oracle_integrity(self, context="RealT2DProxyReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -457,8 +467,10 @@ class RealT2DProxyReplayOracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch!")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query already revealed edge!")
         self._queried_mask[query_ids] = True
         outs = self._oracle_outcome[query_ids]
         betas = self._oracle_beta[query_ids]
@@ -474,6 +486,7 @@ class RealT2DProxyReplayOracle:
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),

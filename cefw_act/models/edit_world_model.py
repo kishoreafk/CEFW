@@ -12,13 +12,15 @@ and non-null existence / driver magnitude via |b| and b^2 without memorizing nod
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from scipy.stats import spearmanr
+
+from cefw_act.data.split_verifier import verify_replay_split_data
 
 
 def compute_vicreg_reg(
@@ -216,8 +218,20 @@ def train_cefw_world_model(
     val_data: Dict[str, np.ndarray],
     cfg: dict,
     device: torch.device,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[CEFWWorldModel, dict]:
     """Train CEFWWorldModel offline on exact masked-edge replay tuples from frozen base scorer."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_cefw_world_model",
+    )
     model = model.to(device)
     opt = torch.optim.AdamW(
         model.parameters(),
@@ -764,8 +778,20 @@ def train_cefw_ensemble(
     device: torch.device,
     base_seed: int = 42,
     beta_nll: float = 0.5,
+    *,
+    train_genes: Optional[np.ndarray] = None,
+    val_genes: Optional[np.ndarray] = None,
+    forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[CEFWProbabilisticEnsemble, dict]:
     """Train M-member heteroscedastic beta-NLL ensemble and audit epistemic calibration."""
+    verify_replay_split_data(
+        train_data,
+        val_data,
+        train_genes=train_genes,
+        val_genes=val_genes,
+        forbidden_genes=forbidden_genes,
+        context="train_cefw_ensemble",
+    )
     member_logs = []
     for mi, m in enumerate(ensemble.members):
         trained_m, ml = _train_prob_member(

@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_disjoint_splits
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
 
@@ -32,6 +33,7 @@ def build_masked_edge_replay_data(
     target_rel_type: int = REL_GENE_TISSUE,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
+    forbidden_dst_genes: Optional[np.ndarray] = None,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Build exact masked-edge replay train/val splits strictly from observed G_0.
 
@@ -41,6 +43,14 @@ def build_masked_edge_replay_data(
     proportional to that tissue's observed positive frequency, preventing tissue-density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
     """
+    dst_splits = {"allowed_dst_genes": allowed_dst_genes}
+    if forbidden_dst_genes is not None:
+        dst_splits["forbidden_dst_genes"] = forbidden_dst_genes
+    verify_disjoint_splits(
+        dst_splits,
+        require_non_empty=True,
+        context="build_masked_edge_replay_data",
+    )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
 
@@ -158,6 +168,16 @@ def build_masked_edge_replay_data(
 
     pos_tr, pos_va = split_idx(n_pos)
     neg_tr, neg_va = split_idx(len(neg_srcs))
+    verify_disjoint_splits(
+        {"pos_tr": pos_tr, "pos_va": pos_va},
+        require_non_empty=False,
+        context="build_masked_edge_replay_data.pos",
+    )
+    verify_disjoint_splits(
+        {"neg_tr": neg_tr, "neg_va": neg_va},
+        require_non_empty=False,
+        context="build_masked_edge_replay_data.neg",
+    )
     # Keep flip validation strictly aligned with validation edges (no edge leakage between train/val!)
     val_dst_src_set = set(zip(srcs[pos_va].tolist(), dsts[pos_va].tolist()))
     if include_counterfactual_flips and n_pos > 0:
