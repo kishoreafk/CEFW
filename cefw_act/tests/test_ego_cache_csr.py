@@ -105,19 +105,23 @@ class ReferencePythonEgoSubgraphCache:
             self._summary_cache.pop(n, None)
         return sorted(affected)
 
-    def _cap_h1(self, nbrs):
-        if len(nbrs) <= self.max_h1:
+    def _cap_neighbors(self, nbrs, limit):
+        if limit is None or len(nbrs) <= limit:
             return nbrs
+        sort_key = lambda x: (-abs(x[4]), x[0], x[1], x[2])
         if self.causal_rel_types is not None:
             causal = [e for e in nbrs if e[1] in self.causal_rel_types]
             struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
-            causal.sort(key=lambda x: -abs(x[4]))
-            if len(causal) >= self.max_h1:
-                return causal[: self.max_h1]
-            rem = self.max_h1 - len(causal)
-            struct.sort(key=lambda x: -abs(x[4]))
+            causal.sort(key=sort_key)
+            if len(causal) >= limit:
+                return causal[:limit]
+            rem = limit - len(causal)
+            struct.sort(key=sort_key)
             return causal + struct[:rem]
-        return sorted(nbrs, key=lambda x: -abs(x[4]))[: self.max_h1]
+        return sorted(nbrs, key=sort_key)[:limit]
+
+    def _cap_h1(self, nbrs):
+        return self._cap_neighbors(nbrs, self.max_h1)
 
     def _compute_node_summary(self, node_id, extra_edge=None, skip_edge=None):
         nbrs = self.in_adj[node_id]
@@ -155,28 +159,29 @@ class ReferencePythonEgoSubgraphCache:
             signed_b = sg * bt
             out[offset_stats + slot + 3] += signed_b
 
-            if self.causal_rel_types is not None and r not in self.causal_rel_types:
-                continue
-            causal_count += 1
-            if sg >= 0:
-                pos_total += bt
-            else:
-                neg_total += bt
-            if a == 1:
-                sas_net += signed_b
-            else:
-                eur_net += signed_b
-            nbr_acc += signed_b * self.node_features[s]
-            nbr_w_sum += abs(bt)
+            if self.causal_rel_types is None or r in self.causal_rel_types:
+                causal_count += 1
+                if sg >= 0:
+                    pos_total += bt
+                else:
+                    neg_total += bt
+                if a == 1:
+                    sas_net += signed_b
+                else:
+                    eur_net += signed_b
+                nbr_acc += signed_b * self.node_features[s]
+                nbr_w_sum += abs(bt)
 
             h2_nbrs = self.in_adj[s]
-            if len(h2_nbrs) > self.max_h2:
-                h2_nbrs = h2_nbrs[: self.max_h2]
-            for _, r2, _, sg2, bt2 in h2_nbrs:
-                if self.causal_rel_types is not None and r2 not in self.causal_rel_types:
-                    continue
-                h2_signed_sum += sg * sg2 * bt2 * 0.25
-                h2_count += 1.0
+            if self.causal_rel_types is not None:
+                h2_nbrs = [e for e in h2_nbrs if e[1] in self.causal_rel_types]
+            if h2_nbrs:
+                h2_nbrs = sorted(h2_nbrs, key=lambda x: (-abs(x[4]), x[0], x[1], x[2]))
+                if self.max_h2 is not None and len(h2_nbrs) > self.max_h2:
+                    h2_nbrs = h2_nbrs[: self.max_h2]
+                for _, _, _, sg2, bt2 in h2_nbrs:
+                    h2_signed_sum += sg * sg2 * bt2 * 0.25
+                    h2_count += 1.0
 
         for idx in range(self.num_rel_types * 2):
             base = offset_stats + idx * 5
@@ -214,7 +219,9 @@ class ReferencePythonEgoSubgraphCache:
     def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
         return self._compute_node_summary(dst_node, extra_edge=(src_node, rel_type, ancestry, sign, beta))
 
-    def extract_local_2hop_tensors(self, center_nodes, extra_edges=None, skip_edges=None, device=torch.device("cpu")):
+    def extract_local_2hop_tensors(self, center_nodes, extra_edges=None, skip_edges=None, device=torch.device("cpu"), max_h1=-1, max_h2=-1):
+        eff_max_h1 = self.max_h1 if max_h1 == -1 else max_h1
+        eff_max_h2 = self.max_h2 if max_h2 == -1 else max_h2
         node_x_list, node_type_list = [], []
         edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta = [], [], [], [], [], []
         center_local_idx = []
@@ -242,9 +249,9 @@ class ReferencePythonEgoSubgraphCache:
                 h1 = [e for e in h1 if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])]
             if ex is not None:
                 h1 = list(h1) + [ex]
-            h1 = self._cap_h1(h1)
+            h1 = self._cap_neighbors(h1, eff_max_h1)
 
-            h1_nodes_seen = set()
+            h1_nodes_seen = {c}
             for s, r, a, sg, bt in h1:
                 sl = get_local(s)
                 edge_src.append(sl); edge_dst.append(c_local)
@@ -252,9 +259,7 @@ class ReferencePythonEgoSubgraphCache:
                 edge_sign.append(sg); edge_beta.append(bt)
                 if s not in h1_nodes_seen:
                     h1_nodes_seen.add(s)
-                    h2 = self.in_adj[s]
-                    if len(h2) > self.max_h2:
-                        h2 = sorted(h2, key=lambda x: -abs(x[4]))[: self.max_h2]
+                    h2 = self._cap_neighbors(self.in_adj[s], eff_max_h2)
                     for s2, r2, a2, sg2, bt2 in h2:
                         s2l = get_local(s2)
                         edge_src.append(s2l); edge_dst.append(sl)
@@ -301,8 +306,8 @@ def ref_exact_counterfactual_logit_shifts(model, ref_cache, dst_nodes, extra_edg
         chunk_dst = dst_nodes[start:end]
         sk = skip_edges[start:end] if skip_edges is not None else None
         ex = extra_edges[start:end] if extra_edges is not None else None
-        b_in = ref_cache.extract_local_2hop_tensors(chunk_dst, device=device)
-        p_in = ref_cache.extract_local_2hop_tensors(chunk_dst, extra_edges=ex, skip_edges=sk, device=device)
+        b_in = ref_cache.extract_local_2hop_tensors(chunk_dst, device=device, max_h1=None, max_h2=None)
+        p_in = ref_cache.extract_local_2hop_tensors(chunk_dst, extra_edges=ex, skip_edges=sk, device=device, max_h1=None, max_h2=None)
         bl, _ = model.forward_subgraph(**b_in)
         pl, _ = model.forward_subgraph(**p_in)
         deltas[start:end] = (pl - bl).cpu().numpy()

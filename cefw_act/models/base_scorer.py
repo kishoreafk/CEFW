@@ -1410,7 +1410,8 @@ def exact_counterfactual_logit_shifts(
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
     batch_size: int = 512,
-    use_amp: bool = True,
+    max_h1: Optional[int] = None,
+    max_h2: Optional[int] = None,
 ) -> np.ndarray:
     """Compute exact full-graph delta_eta = eta(G_t + edit) - eta(G_t) without neighbor capping."""
     model.eval()
@@ -1438,10 +1439,11 @@ def exact_counterfactual_logit_shifts(
     base_logits_uniq = torch.empty(len(uniq_dst), dtype=torch.float32, device=target_device)
     for start in range(0, len(uniq_dst), batch_size):
         end = min(start + batch_size, len(uniq_dst))
-        base_batch = ego_cache.extract_local_2hop_tensors(uniq_dst[start:end], device=target_device)
-        with amp_autocast(target_device, use_amp=use_amp):
-            bl, _ = model.forward_subgraph(**base_batch)
-        base_logits_uniq[start:end] = bl.float()
+        base_batch = ego_cache.extract_local_2hop_tensors(
+            uniq_dst[start:end], device=target_device, max_h1=max_h1, max_h2=max_h2
+        )
+        bl, _ = model.forward_subgraph(**base_batch)
+        base_logits_uniq[start:end] = bl
 
     inv_t = torch.from_numpy(inv_idx)
     if target_device.type == "cuda":
@@ -1467,7 +1469,12 @@ def exact_counterfactual_logit_shifts(
         ex_chunk = [extra_edges[i] for i in chunk_pos] if extra_edges is not None else None
 
         pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=target_device
+            chunk_dst,
+            extra_edges=ex_chunk,
+            skip_edges=sk_chunk,
+            device=target_device,
+            max_h1=max_h1,
+            max_h2=max_h2,
         )
         with amp_autocast(target_device, use_amp=use_amp):
             pert_logits, _ = model.forward_subgraph(**pert_batch)
