@@ -143,14 +143,26 @@ def test_eval_g3_conformal_sweep_marks_locked_t2d_fail(tmp_path):
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     assert proc.returncode == 0
     verdict = json.loads(out_verdict.read_text())
+    sweep = json.loads(out_sweep.read_text())
     assert verdict["g3_gate_metric"] == "mean_per_seed_worst_stratum_cov"
-    assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8735, abs=1e-4)
-    assert verdict["primary_t2d"]["worst_stratum_final_cov"] == pytest.approx(0.8995, abs=1e-4)
+    assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8361, abs=1e-4)
+    assert verdict["primary_t2d"]["worst_stratum_final_cov"] == pytest.approx(0.8825, abs=1e-4)
+    assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] < verdict["primary_t2d"]["worst_stratum_final_cov"]
     assert verdict["primary_t2d"]["g3_pass"] is False
     assert verdict["primary_t2d_verdict"] == "FAIL"
-    assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8417, abs=1e-4)
+    assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8415, abs=1e-4)
+    assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] < verdict["primary_ad"]["worst_stratum_final_cov"]
     assert verdict["primary_ad_verdict"] == "FAIL"
     assert verdict["verdict"] == "FAIL"
+    # Verify unbiased gate rejects rows where legacy worst_stratum_final_cov >= 0.895
+    # but mean_per_seed_worst_stratum_cov < 0.895
+    t2d_rows = sweep["diseases"]["t2d"]["grid_by_policy"]["cefw_canonical"]
+    legacy_pass_unbiased_fail = [
+        r for r in t2d_rows
+        if r["worst_stratum_final_cov"] >= 0.895 and r["mean_per_seed_worst_stratum_cov"] < 0.895
+    ]
+    assert len(legacy_pass_unbiased_fail) > 0
+    assert all(r["g3_pass"] is False for r in legacy_pass_unbiased_fail)
 
 
 def test_merge_chunks_deduplicates_overlapping_seeds_and_ddof1(tmp_path):
@@ -284,8 +296,8 @@ def test_proxy_replay_v4_u0_null_fraction_30_percent():
 
     # Also verify stale ~40% comment in synthetic_oracle.py is updated to ~30%
     syn_text = (ROOT / "cefw_act/data/synthetic_oracle.py").read_text()
-    assert "~40% of train/cal force-hidden" not in syn_text
-    assert "~30% of train/cal force-hidden" in syn_text
+    assert "~40% of train" not in syn_text
+    assert "~30% of train force-hidden" in syn_text
 
 
 def test_fit_loto_outcome_temp_matched_ensemble_and_default_90_epochs():
