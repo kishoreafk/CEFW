@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
 from cefw_act.acquisition.conformal_shortlist import (
     ConformalShortlistTracker,
     compute_density_ratio_weights,
+    fit_degree_threshold,
     make_group_ids,
 )
 from cefw_act.acquisition.witness_policy import (
@@ -38,6 +39,7 @@ from cefw_act.acquisition.witness_policy import (
     select_batch_with_eps_floor,
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.proxy_replay_v3 import (
     RealT2DPrimeKGReplayOracle,
     load_gtex_v10_matrix,
@@ -62,6 +64,7 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 
 
 def jaccard_topk(a: np.ndarray, b: np.ndarray, k: int = 50) -> float:
@@ -90,7 +93,7 @@ def run_episode(
     seed: int,
 ) -> dict:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
@@ -114,11 +117,12 @@ def run_episode(
     cp.reset(len(oracle.cal_genes))
 
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
     cal_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes))
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes))
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
     )
     g_names = {
         0: "CSA_depleted_high_deg",
@@ -177,11 +181,14 @@ def run_episode(
 
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-    dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-        round_idx=0, group_names=g_names, cand_shift_weights=dr_w,
+        round_idx=0, group_names=g_names, cand_shift_weights=None,
     )
     log_r(0, snap, cand_logits)
 
@@ -201,7 +208,10 @@ def run_episode(
             sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "bald":
-            mc_p = predict_mc_dropout_probs(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device, mc_samples=8)
+            mc_p = predict_mc_dropout_probs(
+                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes,
+                device, mc_samples=8, seed=derive_seed(seed, policy_name, t),
+            )
             sc = score_bald_queries(queries, oracle.cand_genes, mc_p)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "jepa":
@@ -248,20 +258,27 @@ def run_episode(
         )
 
         if policy_name == "go_cbed":
+            post_xv = ego_cache.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
-                steps=8, device=device,
+                steps=8, device=device, post_xv=post_xv,
             )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-        dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-            round_idx=t, group_names=g_names, cand_shift_weights=dr_w,
+            round_idx=t, group_names=g_names, cand_shift_weights=None,
         )
         log_r(t, snap, cand_logits, surr_corr=surr_corr)
 
@@ -293,7 +310,109 @@ def run_episode(
     }
 
 
+def _run_stage3_v3_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg: dict) -> dict:
+    seed_worker_rng(seed, device)
+    cfg = worker_cfg["cfg"]
+    policies = worker_cfg["policies"]
+    overlay_dir = Path(worker_cfg["overlay_dir"])
+    primekg_dir = Path(worker_cfg["primekg_dir"])
+    gtex_path = Path(worker_cfg["gtex_path"])
+    pkg_cache = shared_data["pkg_cache"]
+    gtex_cache = shared_data["gtex_cache"]
+
+    oracle = RealT2DPrimeKGReplayOracle(
+        overlay_dir=overlay_dir, primekg_dir=primekg_dir, gtex_path=gtex_path,
+        seed=seed, max_genes=3600, num_candidates=350, num_cal_genes=500,
+        primekg_cache=pkg_cache, gtex_cache=gtex_cache,
+    )
+    logs = [f"\n=== Seed {seed} (dev={device}) ===", f"  Oracle: {oracle.summary()}"]
+
+    ego_0 = EgoSubgraphCache(
+        num_nodes=oracle.num_nodes,
+        node_features=oracle.node_features,
+        node_type=oracle.node_type,
+        node_ancestry=oracle.node_ancestry,
+        edges=oracle.obs_edges_0,
+        max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
+        max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+    )
+
+    # Train frozen Signed-HGT base scorer strictly on 26.09 labels (ZERO score_2609 feature!)
+    scorer = SignedHGTScorer(
+        in_dim=oracle.feature_dim,
+        hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"],
+        dropout=cfg["base_scorer"]["dropout"],
+    )
+    tr_rng = np.random.default_rng(seed + 101)
+    tr_perm = tr_rng.permutation(oracle.train_genes)
+    n_fit = int(len(tr_perm) * 0.8)
+    scorer, sm = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609,
+        cfg["base_scorer"], device,
+    )
+    ref_edges = oracle.get_full_reference_edges()
+    cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
+    cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
+    logs.append(f"  Scorer 26.09 val (NO score_2609 leak): {sm} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}")
+
+    # Offline masked-edge replay strictly on G_0 OBSERVED tissues (NO heldout_tissue==null shortcut!)
+    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    tr_data, va_data = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+        node_ancestry=oracle.node_ancestry,
+        device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+    )
+
+    wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
+    wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+
+    jepa = EMAGraphJEPA(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
+    jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_data, va_data, cfg["jepa_baseline"], device)
+
+    go_model = VariationalEIGProxy(ego_dim=ego_0.ego_dim, latent_dim=32, hidden_dim=96)
+    go_model = train_go_cbed_proxy(
+        go_model, tr_data, ego_0.get_ego_summaries(oracle.train_genes.tolist()),
+        oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
+    )
+    go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
+    wm_audit = {"seed": seed, "cefw_val": wm_val, "jepa_val": jepa_val}
+    logs.append(
+        f"  WM Val | CEFW: R@10={wm_val['recall_at_10']} eRank={wm_val['effective_rank']} rho={wm_val['spearman_rho']} "
+        f"acc={wm_val['outcome_acc']} signAUC={wm_val['sign_auc']} nnAUC={wm_val['nonnull_auc']} "
+        f"| JEPA: R@10={jepa_val['recall_at_10']} rho={jepa_val['spearman_rho']} eRank={jepa_val['effective_rank']}"
+    )
+
+    seed_pol = {}
+    for pol in policies:
+        ep = run_episode(
+            pol, oracle, scorer, wm, jepa, go_init,
+            delta_res_std=max(wm_val["delta_res_std"], 0.15),
+            cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
+        )
+        seed_pol[pol] = ep
+        logs.append(
+            f"  [{pol:8s}] AUSSC_J50={ep['aussc_jaccard50']:.3f} finJ50={ep['final_jaccard50']:.3f} "
+            f"j80={ep['assays_to_j80']} auprc2612={ep['final_auprc_2612']:.3f} "
+            f"witPrec={ep['final_witness_precision']:.3f} t50Wit={ep['final_top50_witness_precision']:.3f} "
+            f"cov=[{ep['min_coverage']:.3f},{ep['max_coverage']:.3f}] naiveMin={ep['min_naive_coverage']:.3f} wGap={ep['mean_worst_group_gap']:.3f}"
+        )
+    return {
+        "wm_audit": wm_audit,
+        "logs": logs,
+        "seed_result": {"oracle_summary": oracle.summary(), "scorer_metrics": sm, "policies": seed_pol},
+    }
+
+
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seeds", type=str, default=None)
+    add_num_gpus_arg(ap)
+    args = ap.parse_args()
+
     cfg_path = ROOT / "cefw_act" / "configs" / "proxy_replay.yaml"
     with open(cfg_path) as f:
         cfg = yaml.safe_load(f)
@@ -301,14 +420,17 @@ def main() -> int:
     overlay_dir = Path(os.environ["CEFW_OVERLAY_DIR"])
     primekg_dir = Path(os.environ["CEFW_PRIMEKG_DIR"])
     gtex_path = Path(os.environ["CEFW_GTEX_PATH"])
-    seeds = cfg.get("seeds", [42, 123, 2026])
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.seeds:
+        seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    else:
+        seeds = cfg.get("seeds", [42, 123, 2026])
+    devices = resolve_worker_devices(len(seeds), num_gpus=args.num_gpus)
     policies = ["random", "entropy", "bald", "jepa", "go_cbed", "cefw_act"]
 
-    print(f"[Stage 3 v3] Zero-Leakage PrimeKG + GTEx v10 T2D Replay | device={device} | seeds={seeds}")
+    print(f"[Stage 3 v3] Zero-Leakage PrimeKG + GTEx v10 T2D Replay | {format_device_banner(devices)} | seeds={seeds}")
     t0 = time.perf_counter()
 
-    # Load PrimeKG & GTEx v10 ONCE across all 3 seeds (huge speedup; zero leakage — splits happen inside!)
+    # Load PrimeKG & GTEx v10 ONCE across all seeds (zero leakage — splits happen inside!)
     base_probe = RealT2DPrimeKGReplayOracle(
         overlay_dir=overlay_dir, primekg_dir=primekg_dir, gtex_path=gtex_path,
         seed=seeds[0], max_genes=3600, num_candidates=350, num_cal_genes=500,
@@ -320,8 +442,7 @@ def main() -> int:
     wm_audits = []
     for seed in seeds:
         print(f"\n=== Seed {seed} ===")
-        np.random.seed(seed)
-        torch.manual_seed(seed)
+        seed_all(seed)
 
         if seed == seeds[0]:
             oracle = base_probe
@@ -353,9 +474,13 @@ def main() -> int:
         tr_rng = np.random.default_rng(seed + 101)
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
+        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_v3_primekg:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609,
+            tr_fit, tr_val, oracle.label_2609,
             cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
@@ -364,12 +489,15 @@ def main() -> int:
         print(f"  Scorer 26.09 val (NO score_2609 leak): {sm} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}")
 
         # Offline masked-edge replay strictly on G_0 OBSERVED tissues (NO heldout_tissue==null shortcut!)
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry,
             device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_genes=forbidden_genes,
         )
 
         wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128)
@@ -391,21 +519,8 @@ def main() -> int:
             f"| JEPA: R@10={jepa_val['recall_at_10']} rho={jepa_val['spearman_rho']} eRank={jepa_val['effective_rank']}"
         )
 
-        seed_pol = {}
-        for pol in policies:
-            ep = run_episode(
-                pol, oracle, scorer, wm, jepa, go_init,
-                delta_res_std=max(wm_val["delta_res_std"], 0.15),
-                cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
-            )
-            seed_pol[pol] = ep
-            print(
-                f"  [{pol:8s}] AUSSC_J50={ep['aussc_jaccard50']:.3f} finJ50={ep['final_jaccard50']:.3f} "
-                f"j80={ep['assays_to_j80']} auprc2612={ep['final_auprc_2612']:.3f} "
-                f"witPrec={ep['final_witness_precision']:.3f} t50Wit={ep['final_top50_witness_precision']:.3f} "
-                f"cov=[{ep['min_coverage']:.3f},{ep['max_coverage']:.3f}] naiveMin={ep['min_naive_coverage']:.3f} wGap={ep['mean_worst_group_gap']:.3f}"
-            )
-        all_seeds[str(seed)] = {"oracle_summary": oracle.summary(), "scorer_metrics": sm, "policies": seed_pol}
+    all_seeds = {str(seed): r["seed_result"] for seed, r in zip(seeds, pool_res.results)}
+    wm_audits = [r["wm_audit"] for r in pool_res.results]
 
     T = int(cfg["acquisition"]["rounds"])
     agg = {}
@@ -463,8 +578,9 @@ def main() -> int:
 
     elapsed = time.perf_counter() - t0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
-    vram_gb = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
-    dev_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU-only"
+    telemetry = gpu_telemetry_dict(pool_res)
+    vram_gb = telemetry["peak_vram_gb"]
+    dev_name = telemetry["device"]
 
     c_aussc = agg["cefw_act"]["aussc_jaccard50_mean"]
     r_aussc = agg["random"]["aussc_jaccard50_mean"]
@@ -502,10 +618,9 @@ def main() -> int:
 
     res = {
         "stage": "3_v3_primekg_gtex",
-        "device": dev_name,
         "elapsed_sec": round(elapsed, 2),
-        "peak_vram_gb": round(vram_gb, 4),
         "peak_rss_gb": round(rss_gb, 4),
+        **telemetry,
         "world_model_audit": wm_audits,
         "aggregate_by_policy": agg,
         "per_seed_results": all_seeds,

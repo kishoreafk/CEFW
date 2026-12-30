@@ -26,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import SyntheticConflictOracle
 from cefw_act.models.base_scorer import SignedHGTScorer, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import (
@@ -35,7 +36,9 @@ from cefw_act.models.edit_world_model import (
     train_cefw_world_model,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.acquisition.witness_policy import score_cefw_act_queries
+from cefw_act.reproducibility import split_train_val_genes
 
 
 def get_mem_stats() -> dict:
@@ -70,6 +73,7 @@ def main() -> int:
 
     # 1. Build synthetic oracle and verify zero leakage
     oracle = SyntheticConflictOracle(cfg["oracle"], seed=seed)
+    verify_oracle_integrity(oracle, context="run_stage1_sanity")
     oracle.assert_no_leakage()
     queries = oracle.get_unmeasured_queries()
     # Explicitly verify zero key overlap again externally
@@ -116,9 +120,13 @@ def main() -> int:
         dropout=cfg["base_scorer"]["dropout"],
     )
     n_fit = int(len(oracle.train_genes) * 0.8)
+    tr_fit, tr_val = oracle.train_genes[:n_fit], oracle.train_genes[n_fit:]
+    verify_oracle_integrity(
+        oracle, train_fit_genes=tr_fit, val_genes=tr_val, context="run_stage1_sanity"
+    )
     scorer, scorer_metrics = train_base_scorer(
         scorer, oracle.node_features, oracle.node_type, oracle.obs_edges,
-        oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.true_label, cfg["base_scorer"], device,
+        tr_fit, tr_val, oracle.true_label, cfg["base_scorer"], device,
     )
     print(f"[Stage 1] Frozen Signed-HGT metrics: {scorer_metrics}")
 
@@ -138,8 +146,10 @@ def main() -> int:
     local_diff = float(np.max(np.abs(full_logits - local_logits.cpu().numpy())))
     print(f"[Stage 1] Local 2-hop vs full-graph max logit diff: {local_diff:.5f}")
 
-    # 4. Build offline masked-edge replay dataset from G_0 (strictly train+cal genes)
-    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    # 4. Build offline masked-edge replay dataset from G_0 (strictly train genes)
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.train_genes
+    forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     t_replay = time.perf_counter()
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges, ego_cache, scorer, allowed,
@@ -147,6 +157,7 @@ def main() -> int:
         node_ancestry=oracle.node_ancestry,
         device=device, seed=seed, max_pos_edges=2200,
         neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+        forbidden_genes=forbidden_genes,
     )
     replay_sec = time.perf_counter() - t_replay
     print(f"[Stage 1] Replay dataset built in {replay_sec:.2f}s (train_tr={len(tr_data['tr_delta_eta'])}, val_tr={len(va_data['tr_delta_eta'])})")

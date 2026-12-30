@@ -39,18 +39,31 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from cefw_act.acquisition.conformal_shortlist import ConformalShortlistTracker, make_group_ids
+from cefw_act.acquisition.conformal_shortlist import (
+    ConformalShortlistTracker,
+    fit_degree_threshold,
+    make_group_ids,
+)
 from cefw_act.acquisition.witness_policy import (
     score_ecsc_queries,
     score_entropy_queries,
     select_batch_greedy_diverse,
     select_batch_with_eps_floor,
 )
+from cefw_act.multi_gpu import (
+    add_num_gpus_arg,
+    format_device_banner,
+    gpu_telemetry_dict,
+    resolve_worker_devices,
+    run_multi_gpu_pool,
+    seed_worker_rng,
+)
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES, load_esm2_lookup
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
+    filter_inductive_edges,
     predict_logits,
     train_base_scorer,
 )
@@ -67,6 +80,7 @@ from cefw_act.models.loto_calibration import (
     fit_loto_ensemble_outcome_temp,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import (
     jaccard_topk,
     kendall_topk,
@@ -91,22 +105,40 @@ _ens_probs_from_member_logits = ensemble_probs_from_member_logits_np
 def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.device) -> Tuple[float, dict]:
     """Fit single scalar T_scorer minimizing BCE NLL on train_val (strictly inside train_genes)."""
     va_logits, _ = predict_logits(
-        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_val, device
+        scorer, oracle.node_features, oracle.node_type, cal_edges, tr_temp_cal, device
     )
-    y_va = oracle.label_2609[tr_val].astype(np.float64)
+    y_va = oracle.label_2609[tr_temp_cal].astype(np.float64)
 
-    def nll(log_t: float) -> float:
+    def cal_nll(log_t: float) -> float:
         t = float(np.exp(log_t))
-        p = np.clip(_sigmoid_np(va_logits / t), 1e-7, 1.0 - 1e-7)
-        return float(-np.mean(y_va * np.log(p) + (1.0 - y_va) * np.log(1.0 - p)))
+        p = np.clip(_sigmoid_np(cal_logits / t), 1e-7, 1.0 - 1e-7)
+        return float(-np.mean(y_cal * np.log(p) + (1.0 - y_cal) * np.log(1.0 - p)))
 
-    res = minimize_scalar(nll, bounds=(np.log(0.3), np.log(5.0)), method="bounded")
+    res = minimize_scalar(cal_nll, bounds=(np.log(0.3), np.log(5.0)), method="bounded")
     t_opt = float(np.exp(res.x))
-    p_bef = _sigmoid_np(va_logits)
-    p_aft = _sigmoid_np(va_logits / t_opt)
+
+    eval_logits, _ = predict_logits(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_eval, device
+    )
+    y_eval = oracle.label_2609[tr_eval].astype(np.float64)
+
+    def _bce(logits_arr: np.ndarray, y_arr: np.ndarray, t: float) -> float:
+        p = np.clip(_sigmoid_np(logits_arr / t), 1e-7, 1.0 - 1e-7)
+        return float(-np.mean(y_arr * np.log(p) + (1.0 - y_arr) * np.log(1.0 - p)))
+
+    p_cal_bef = _sigmoid_np(cal_logits)
+    p_cal_aft = _sigmoid_np(cal_logits / t_opt)
+    p_eval_bef = _sigmoid_np(eval_logits)
+    p_eval_aft = _sigmoid_np(eval_logits / t_opt)
+    auroc_eval = (
+        round(float(roc_auc_score(y_eval, p_eval_bef)), 4)
+        if len(np.unique(y_eval)) == 2
+        else None
+    )
     return t_opt, {
         "T_scorer": round(t_opt, 4),
-        "n_train_val": int(len(tr_val)),
+        "n_train_val": int(len(tr_temp_cal)),
+        "n_temp_cal": int(len(tr_temp_cal)),
         "nll_before": round(nll(0.0), 4),
         "nll_after": round(float(res.fun), 4),
         "ece_before": compute_ece(p_bef, y_va),
@@ -169,7 +201,7 @@ def audit_u0_per_study(
         for i in range(m)
     ]
     d_true = exact_counterfactual_logit_shifts(
-        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=128
+        scorer, ego_0, queries.dst.tolist(), extra_edges=extra, device=device, batch_size=512
     )
     e_mu_raw = (p_raw_np * mu_np).sum(axis=1)
     e_mu_cal = (p_cal_np * mu_np).sum(axis=1)
@@ -249,7 +281,7 @@ def run_surgical_episode(
     save_trace: bool = False,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = np.random.default_rng(derive_seed(seed, policy_name))
     ego_cache = make_ego_cache(oracle, cfg)
 
     alpha = float(cfg["conformal"]["alpha"])
@@ -260,8 +292,13 @@ def run_surgical_episode(
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
+    cal_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+    )
+    cand_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+    )
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -281,10 +318,17 @@ def run_surgical_episode(
     new_m = oracle.is_new_2612[oracle.cand_genes]
     clin_m = oracle.has_clinical_2612[oracle.cand_genes]
 
+    t_scale = max(float(t_scorer), 1e-6)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
     init_ranks = _compute_ranks_1idx(cand_logits)
 
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, y_2612, cand_groups,
@@ -295,6 +339,7 @@ def run_surgical_episode(
     if save_trace:
         trace = {
             "T_scorer": round(float(t_scorer), 5),
+            "tv_gamma": round(float(cfg["conformal"]["tv_gamma"]), 5),
             "cal_gene_ids": oracle.cal_genes.astype(int).tolist(),
             "cal_y": oracle.label_2609[oracle.cal_genes].astype(int).tolist(),
             "cand_y": y_2612.astype(int).tolist(),
@@ -305,6 +350,11 @@ def run_surgical_episode(
                     "round": 0,
                     "cal_logits": [round(float(x), 5) for x in cal_logits],
                     "cand_logits": [round(float(x), 5) for x in cand_logits],
+                    "cal_groups": cal_groups.astype(int).tolist(),
+                    "cand_groups": cand_groups.astype(int).tolist(),
+                    "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                    "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                    "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                     "queried_dst_genes": [],
                     "pi_sel": [],
                 }
@@ -330,6 +380,12 @@ def run_surgical_episode(
         ndcg50 = ndcg_at_k(cl, s_2612, k=stab_k)
         top_idx = np.argsort(-cl)[:stab_k]
         p_c = _sigmoid_np(cl)
+        p_c_cal = _sigmoid_np(cl / t_scale)
+        y_f = y_2612.astype(np.float64)
+        p_raw_clip = np.clip(p_c, 1e-7, 1.0 - 1e-7)
+        p_cal_clip = np.clip(p_c_cal, 1e-7, 1.0 - 1e-7)
+        cand_nll_raw = float(-np.mean(y_f * np.log(p_raw_clip) + (1.0 - y_f) * np.log(1.0 - p_raw_clip)))
+        cand_nll_cal = float(-np.mean(y_f * np.log(p_cal_clip) + (1.0 - y_f) * np.log(1.0 - p_cal_clip)))
         target = 1.0 - alpha
         ws_cov = min(snap_cur.group_coverages.values()) if snap_cur.group_coverages else snap_cur.empirical_coverage
         logs.append({
@@ -347,8 +403,12 @@ def run_surgical_episode(
             "ndcg_at_50_2612": round(ndcg50, 4),
             "new_2612_hits_at_50": int(new_m[top_idx].sum()),
             "clinical_hits_at_50": int(clin_m[top_idx].sum()),
-            "auprc_2612": round(float(average_precision_score(y_2612, p_c)), 4),
-            "auroc_2612": round(float(roc_auc_score(y_2612, p_c)), 4),
+            "auprc_2612": round(float(average_precision_score(y_2612, p_c_cal)), 4),
+            "auroc_2612": round(float(roc_auc_score(y_2612, p_c_cal)), 4),
+            "cand_nll_raw": round(cand_nll_raw, 4),
+            "cand_nll_cal": round(cand_nll_cal, 4),
+            "cand_ece_raw": compute_ece(p_c, y_f),
+            "cand_ece_cal": compute_ece(p_c_cal, y_f),
             "empirical_coverage": snap_cur.empirical_coverage,
             "under_coverage": round(max(0.0, target - snap_cur.empirical_coverage), 4),
             "worst_stratum_coverage": round(ws_cov, 4),
@@ -373,7 +433,7 @@ def run_surgical_episode(
 
         aux = {}
         if pol_cfg["kind"] == "entropy":
-            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits)
+            sc = score_entropy_queries(queries, oracle.cand_genes, cand_logits / t_scale)
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
             tau_k_0 = float(np.sort(cand_logits)[-min(stab_k, len(cand_logits))])
             tau_audit.append({
@@ -394,6 +454,7 @@ def run_surgical_episode(
                 outcome_temp=float(pol_cfg.get("outcome_temp", 1.0)),
                 uniform_nonnull=bool(pol_cfg.get("uniform_nonnull", False)),
                 use_rem_var_only=bool(pol_cfg.get("use_rem_var_only", False)),
+                tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=div_rho
@@ -454,9 +515,18 @@ def run_surgical_episode(
             if w and int(d) in top50_full_set
         )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, y_2612, cand_groups,
@@ -469,6 +539,11 @@ def run_surgical_episode(
                 "round": t,
                 "cal_logits": [round(float(x), 5) for x in cal_logits],
                 "cand_logits": [round(float(x), 5) for x in cand_logits],
+                "cal_groups": cal_groups.astype(int).tolist(),
+                "cand_groups": cand_groups.astype(int).tolist(),
+                "cal_degrees": obs_deg[oracle.cal_genes].astype(int).tolist(),
+                "cand_degrees": obs_deg[oracle.cand_genes].astype(int).tolist(),
+                "cal_weights": [round(float(x), 6) for x in cp.cal_weights],
                 "queried_dst_genes": [int(x) for x in info["dst_genes"]],
                 "pi_sel": [round(float(x), 6) for x in pi_sel],
             })
@@ -526,6 +601,129 @@ def run_surgical_episode(
     return ep, trace
 
 
+def _run_surgical_seed(
+    seed: int,
+    device: torch.device,
+    shared_data: dict,
+    worker_cfg: dict,
+) -> dict:
+    """Execute one surgical G2/G3 seed on ``device`` with isolated RNG state."""
+    ts = time.perf_counter()
+    seed_worker_rng(seed, device)
+
+    disease = worker_cfg["disease"]
+    cfg = worker_cfg["cfg"]
+    esm2_pca_dim = worker_cfg["esm2_pca_dim"]
+    beta_nll = worker_cfg["beta_nll"]
+    diversity_rho = worker_cfg["diversity_rho"]
+    loto_epochs = worker_cfg["loto_epochs"]
+
+    esm2_map = shared_data["esm2_map"]
+    pkg_c = shared_data["pkg_c"]
+    gtex_c = shared_data["gtex_c"]
+
+    oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c)
+    ego_0 = make_ego_cache(oracle, cfg)
+
+    scorer = ChannelDecoupledSignedHGT(
+        in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
+        causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
+    )
+    tr_rng = np.random.default_rng(seed + 101)
+    tr_perm = tr_rng.permutation(oracle.train_genes)
+    n_fit = int(len(tr_perm) * 0.8)
+    tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+    scorer, sm = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+    )
+    # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on train_val NLL
+    t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+
+    ref_edges = oracle.get_full_reference_edges()
+    cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
+    cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
+    j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
+
+    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    tr_data, va_data = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+        node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+    )
+    # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
+    t_out_loto, loto_audit = fit_loto_outcome_temp(
+        oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=loto_epochs
+    )
+    # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
+    ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=beta_nll)
+
+    # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_data
+    u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_data, t_out_loto, device)
+
+    if disease == "ad":
+        pol_specs = {
+            "entropy": {"kind": "entropy"},
+            "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
+            "ecsc_raw_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
+            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
+            "ecsc_Tout_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
+            "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": diversity_rho},
+            "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+        }
+        trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
+    else:
+        pol_specs = {
+            "entropy": {"kind": "entropy"},
+            "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
+            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
+            "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": diversity_rho},
+            "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+        }
+        trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
+
+    pol_res, traces = {}, {}
+    for pn, pcfg in pol_specs.items():
+        ep, tr = run_surgical_episode(
+            pn, pcfg, oracle, scorer, ens_wm,
+            delta_res_std=max(ens_val["delta_res_std"], 0.15),
+            cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
+            device=device, seed=seed, t_scorer=t_scorer,
+            save_trace=(pn in trace_pols),
+        )
+        pol_res[pn] = ep
+        if tr is not None:
+            traces[pn] = tr
+
+    summary_line = (
+        f"s={seed:4d} {time.perf_counter()-ts:.1f}s dev={device}] "
+        f"valAUC={sm['val_auroc']:.3f} T_sc={t_scorer:.3f} T_out={t_out_loto:.3f} "
+        f"u0_ECE(raw/cal/anc0)={u0_audit['u0_all_raw']['ece_nn']:.3f}/{u0_audit['u0_all_Tout']['ece_nn']:.3f}/{u0_audit['u0_all_diag_anc0_raw']['ece_nn']:.3f} | "
+        f"ent={pol_res['entropy']['aussc_jaccard50']:.3f} raw={pol_res['ecsc_raw_taucal']['aussc_jaccard50']:.3f} "
+        f"Tout={pol_res['ecsc_Tout_taucal']['aussc_jaccard50']:.3f} remV={pol_res['ecsc_remvar_taucal']['aussc_jaccard50']:.3f} "
+        f"T+rV={pol_res['ecsc_Tout_remvar_taucal']['aussc_jaccard50']:.3f} pF={pol_res['ecsc_pflat_taucal']['aussc_jaccard50']:.3f}"
+    )
+    return {
+        "seed": seed,
+        "summary_line": summary_line,
+        "seed_result": {
+            "scorer_metrics": sm,
+            "t_scorer_info": t_scorer_info,
+            "j50_0": round(float(j50_0), 4),
+            "ens_val": ens_val,
+            "loto_audit": loto_audit,
+            "u0_audit": u0_audit,
+            "policies": pol_res,
+            "conformal_traces": traces,
+        },
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--disease", choices=["ad", "t2d"], required=True)
@@ -541,22 +739,24 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     esm2_map = load_esm2_lookup(os.environ["CEFW_ESM2_DIR"]) if args.esm2_pca_dim > 0 else None
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     disease = args.disease
+    devices = resolve_worker_devices(len(seeds), num_gpus=args.num_gpus)
 
-    print(f"\n=== [SURGICAL G2/G3] disease={disease.upper()} seeds={seeds} device={device} ===", flush=True)
+    print(f"\n=== [SURGICAL G2/G3] disease={disease.upper()} seeds={seeds} {format_device_banner(devices)} ===", flush=True)
     t0 = time.perf_counter()
 
+    seed_all(seeds[0])
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     per_seed = {}
     for si, seed in enumerate(seeds):
         ts = time.perf_counter()
-        np.random.seed(seed); torch.manual_seed(seed)
+        seed_all(seed)
         oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
         ego_0 = make_ego_cache(oracle, cfg)
 
@@ -569,23 +769,30 @@ def main() -> int:
         tr_perm = tr_rng.permutation(oracle.train_genes)
         n_fit = int(len(tr_perm) * 0.8)
         tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        verify_oracle_integrity(
+            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_g2_g3_surgical:{disease}:seed={seed}"
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
         )
-        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on train_val NLL
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on disjoint tr_temp_cal NLL
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
 
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            target_rel_types=CAUSAL_REL_TYPES,
+            forbidden_genes=forbidden_genes,
         )
         # Step 2 (G2): Matched multi-task ensemble LOTO temperature T_out strictly inside G_0
         t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
@@ -601,10 +808,13 @@ def main() -> int:
         )
         # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_data, va_sel_data, cfg["world_model"], device,
+            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_data,
+        )
 
-        # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_data
-        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_data, t_out_loto, device)
+        # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_cal_data
+        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device)
 
         if disease == "ad":
             pol_specs = {
@@ -653,6 +863,13 @@ def main() -> int:
             flush=True,
         )
         per_seed[str(seed)] = {
+            "split_summary": {
+                "n_train_total": int(len(oracle.train_genes)),
+                "n_tr_fit": int(len(tr_fit)),
+                "n_tr_es": int(len(tr_es)),
+                "n_tr_cal": int(len(tr_cal)),
+                "n_tr_eval": int(len(tr_eval)),
+            },
             "scorer_metrics": sm,
             "t_scorer_info": t_scorer_info,
             "j50_0": round(float(j50_0), 4),
@@ -664,8 +881,8 @@ def main() -> int:
         }
 
     elapsed = time.perf_counter() - t0
-    vram_gb = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
+    telemetry = gpu_telemetry_dict(pool_res)
     out = {
         "experiment": "surgical_g2_g3",
         "disease": disease,
@@ -677,15 +894,18 @@ def main() -> int:
         "loto_nll_weighting": args.loto_nll_weighting,
         "loto_class_prior_bias": args.loto_class_prior_bias,
         "elapsed_sec": round(elapsed, 2),
-        "peak_vram_gb": round(vram_gb, 4),
         "peak_rss_gb": round(rss_gb, 4),
-        "device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU-only",
+        **telemetry,
         "per_seed": per_seed,
     }
     out_path = ROOT / "cefw_act/reports" / args.out_name
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(out))
-    print(f"Saved {out_path} ({out_path.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | VRAM={vram_gb:.4f} GB", flush=True)
+    print(
+        f"Saved {out_path} ({out_path.stat().st_size / 1024:.1f} KB) in {elapsed:.1f}s | "
+        f"VRAM={telemetry['peak_vram_gb']:.4f} GB | per_gpu={telemetry['per_gpu_peak_vram_gb']}",
+        flush=True,
+    )
     return 0
 
 

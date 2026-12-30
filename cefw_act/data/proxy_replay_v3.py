@@ -22,13 +22,108 @@ All 31 negative csa_missing_frac outliers clipped to [0, 1] before z-scoring.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import os
+import pickle
+import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import polars as pl
-from sklearn.decomposition import PCA
 
+from cefw_act.data.split_transforms import (
+    fit_apply_median_threshold,
+    fit_apply_pca_zscore,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    fit_tissue_pca_zscore,
+    split_gene_indices,
+)
+from cefw_act.data.universe_selection import select_temporal_gene_universe
+
+DEFAULT_CACHE_DIR = Path("cache/proxy_replay")
+
+
+def resolve_cache_dir(
+    cache_dir: Optional[str | Path] = None,
+    cfg: Optional[dict] = None,
+) -> Path:
+    """Resolve portable cache directory: explicit arg > CEFW_CACHE_DIR env > cfg > default."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if cfg is not None:
+        cfg_dir = cfg.get("data", {}).get("cache_dir") if isinstance(cfg, dict) else None
+        if cfg_dir is not None and str(cfg_dir).strip():
+            return Path(cfg_dir)
+    return DEFAULT_CACHE_DIR
+
+
+def _active_disk_cache_dir(cache_dir: Optional[str | Path] = None) -> Optional[Path]:
+    """Return disk cache dir when explicitly passed or when CEFW_CACHE_DIR is set."""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get("CEFW_CACHE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return None
+
+
+def _hash_cache_key(parts: Sequence[object]) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        if isinstance(p, (list, tuple)):
+            h.update(f"len={len(p)}:".encode("utf-8"))
+            for item in p:
+                h.update(str(item).encode("utf-8"))
+                h.update(b"\x00")
+        else:
+            h.update(str(p).encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()[:16]
+
+
+def _atomic_write_pickle(cache_path: Path, payload: object) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _atomic_write_npz(cache_path: Path, **arrays: np.ndarray) -> None:
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cache_path.parent / f".{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez(fh, **arrays)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, cache_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+from cefw_act.data.split_verifier import (
+    assert_unique_keys,
+    deduplicate_by_key,
+    verify_oracle_integrity,
+)
 from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
@@ -71,37 +166,58 @@ EQTL_TO_GTEX_V10 = {
 }
 
 
-def _zscore_cols(x: np.ndarray) -> np.ndarray:
-    x = np.nan_to_num(x.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    mu = x.mean(axis=0, keepdims=True)
-    sd = x.std(axis=0, keepdims=True)
-    sd = np.where(sd < 1e-6, 1.0, sd)
-    return np.clip((x - mu) / sd, -6.0, 6.0).astype(np.float32)
-
-
 def load_gtex_v10_matrix(
-    gtex_path: Path, target_ensg_ids: List[str]
+    gtex_path: Path,
+    target_ensg_ids: List[str],
+    cache_dir: Optional[str | Path] = None,
 ) -> Tuple[np.ndarray, List[str], Dict[str, int]]:
     """Stream GTEx v10 median TPM .gct.gz and extract log1p(TPM) matrix [G, T_all]."""
+    gtex_path = Path(gtex_path)
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st = gtex_path.stat()
+        key = _hash_cache_key(["gtex_v10", gtex_path.name, st.st_size, st.st_mtime_ns, target_ensg_ids])
+        cache_path = disk_cache / f"gtex_v10_{key}.npz"
+        if cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as z:
+                    t_mat = np.array(z["t_mat"], dtype=np.float32)
+                    tissues = [str(t) for t in z["tissues"].tolist()]
+                tissue_to_col = {t: i for i, t in enumerate(tissues)}
+                return t_mat, tissues, tissue_to_col
+            except Exception:
+                pass
+
     id_to_row = {g: i for i, g in enumerate(target_ensg_ids)}
     with gzip.open(gtex_path, "rt") as f:
         _v = f.readline()
         _dims = f.readline()
-        hdr = f.readline().rstrip("\n").split("\t")
+        hdr = f.readline().rstrip("\r\n").split("\t")
         tissues = hdr[2:]
         t_mat = np.zeros((len(target_ensg_ids), len(tissues)), dtype=np.float32)
         filled = 0
         for line in f:
-            parts = line.rstrip("\n").split("\t")
-            ensg = parts[0].split(".")[0]
+            tab_idx = line.find("\t")
+            if tab_idx <= 0:
+                continue
+            first = line[:tab_idx]
+            dot_idx = first.find(".")
+            ensg = first[:dot_idx] if dot_idx != -1 else first
             r_idx = id_to_row.get(ensg)
             if r_idx is None:
                 continue
+            parts = line.rstrip("\r\n").split("\t")
             vals = np.array([float(x) if x else 0.0 for x in parts[2:]], dtype=np.float32)
             t_mat[r_idx] = np.log1p(np.maximum(vals, 0.0))
             filled += 1
     tissue_to_col = {t: i for i, t in enumerate(tissues)}
     print(f"  [GTEx v10] Matched {filled}/{len(target_ensg_ids)} genes across {len(tissues)} tissues")
+    if cache_path is not None:
+        try:
+            _atomic_write_npz(cache_path, t_mat=t_mat, tissues=np.asarray(tissues))
+        except OSError:
+            pass
     return t_mat, tissues, tissue_to_col
 
 
@@ -111,18 +227,17 @@ def load_primekg_stripped_context(
     max_context_nodes: int = 450,
     max_ppi_edges: int = 45000,
     max_ctx_edges: int = 22000,
+    cache_dir: Optional[str | Path] = None,
 ) -> dict:
-    """Load PrimeKG nodes.csv + edges.csv and strip ALL direct T2D disease edges."""
+    """Load PrimeKG nodes.csv + edges.csv and strip T2D disease families and 2-hop drugs."""
     nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
-    # Identify ALL direct T2D disease nodes (MONDO:0005148, 5408, 5443 + regex guard)
-    t2d_nodes_df = nodes.filter(
-        (pl.col("node_type") == "disease")
-        & pl.col("node_name").str.to_lowercase().str.contains(
-            r"type 2 diabetes|type ii diabetes|diabetes mellitus.*type 2|t2d"
-        )
+    # Identify ALL T2D disease-family nodes via MONDO/MONDO_grouped IDs + phenotype regex
+    t2d_node_idx, t2d_names = match_disease_nodes(
+        nodes,
+        mondo_ids=T2D_MONDO_IDS,
+        name_regex=T2D_NAME_REGEX,
+        exclude_regex=T2D_EXCLUDE_REGEX,
     )
-    t2d_node_idx = set(t2d_nodes_df["node_index"].to_list())
-    t2d_names = t2d_nodes_df["node_name"].to_list()
 
     # Map PrimeKG gene/protein symbols -> node_index
     pkg_genes = nodes.filter(pl.col("node_type") == "gene/protein")
@@ -141,24 +256,25 @@ def load_primekg_stripped_context(
     node_type_map = dict(zip(nodes["node_index"].to_list(), nodes["node_type"].to_list()))
 
     # Read edges.csv (columns: relation, display_relation, x_index, y_index)
-    edges = pl.read_csv(primekg_dir / "edges.csv", infer_schema=False)
+    edges = pl.read_csv(edges_path, infer_schema=False)
     ecols = edges.columns
     x_col = "x_index" if "x_index" in ecols else ecols[2]
     y_col = "y_index" if "y_index" in ecols else ecols[3]
     r_col = "relation" if "relation" in ecols else ecols[0]
 
     n_raw = len(edges)
-    # Strip EVERY edge touching a direct T2D node
-    edges_clean = edges.filter(
-        (~pl.col(x_col).is_in(list(t2d_node_idx))) & (~pl.col(y_col).is_in(list(t2d_node_idx)))
+    # Strip EVERY edge touching a T2D disease-family node or a 2-hop T2D-linked drug node
+    edges_clean, stripped_drug_idx, n_stripped, n_stripped_drug_edges = (
+        strip_disease_and_2hop_drugs(
+            edges,
+            nodes,
+            t2d_node_idx,
+            x_col=x_col,
+            y_col=y_col,
+            disease_label="T2D",
+        )
     )
-    n_stripped = n_raw - len(edges_clean)
-
-    # Double-check zero direct T2D edges remain
-    rem_t2d = edges_clean.filter(
-        pl.col(x_col).is_in(list(t2d_node_idx)) | pl.col(y_col).is_in(list(t2d_node_idx))
-    )
-    assert len(rem_t2d) == 0, f"LEAKAGE: {len(rem_t2d)} direct T2D edges remained in PrimeKG!"
+    stripped_all = t2d_node_idx | stripped_drug_idx
 
     # Compute T2D-stripped PrimeKG structural degree features per gene:
     # [ppi, disease_non_t2d, pathway, drug, biological_process, anatomy]
@@ -170,11 +286,13 @@ def load_primekg_stripped_context(
     ctx_adj: Dict[str, List[int]] = {}
     ctx_type: Dict[str, str] = {}
 
-    for rel, x_id, y_id in edges_clean.select([r_col, x_col, y_col]).iter_rows():
+    universe_pkg_list = list(universe_pkg_set)
+    edges_rel = edges_clean.filter(
+        pl.col(x_col).is_in(universe_pkg_list) | pl.col(y_col).is_in(universe_pkg_list)
+    )
+    for rel, x_id, y_id in edges_rel.select([r_col, x_col, y_col]).iter_rows():
         in_x = x_id in universe_pkg_set
         in_y = y_id in universe_pkg_set
-        if not (in_x or in_y):
-            continue
         if in_x:
             gx = universe_pkg_to_gid[x_id]
             ty = node_type_map.get(y_id, "")
@@ -206,10 +324,16 @@ def load_primekg_stripped_context(
                 else:
                     lst.append(gy)
 
+    # Verify zero stripped disease or 2-hop drug nodes leaked into ctx_adj
+    leaked_ctx = set(ctx_adj.keys()) & stripped_all
+    assert len(leaked_ctx) == 0, (
+        f"LEAKAGE: {len(leaked_ctx)} stripped T2D disease/drug nodes remained in ctx_adj!"
+    )
+
     # Select top non-T2D context nodes (balanced across disease / pathway / drug, deg >= 4)
     ranked_ctx = sorted(
         [(k, v) for k, v in ctx_adj.items() if len(v) >= 4],
-        key=lambda kv: -len(kv[1]),
+        key=lambda kv: (-len(kv[1]), kv[0]),
     )[:max_context_nodes]
 
     # Cap PPI deterministically if huge (prefer keeping all up to max_ppi_edges)
@@ -219,29 +343,31 @@ def load_primekg_stripped_context(
         step = len(ppi_list) / float(max_ppi_edges)
         ppi_list = [ppi_list[int(i * step)] for i in range(max_ppi_edges)]
 
-    ctx_edges_out = []
-    for c_idx, (c_pkg, g_list) in enumerate(ranked_ctx):
-        for g in sorted(set(g_list)):
-            ctx_edges_out.append((c_idx, g, ctx_type[c_pkg]))
-            if len(ctx_edges_out) >= max_ctx_edges:
-                break
-        if len(ctx_edges_out) >= max_ctx_edges:
-            break
+    ctx_edges_out = cap_primekg_context_edges(ranked_ctx, ctx_type, max_ctx_edges)
 
     print(
-        f"  [PrimeKG] Stripped {n_stripped} direct T2D edges across {len(t2d_node_idx)} T2D nodes ({t2d_names}); "
+        f"  [PrimeKG] Stripped {n_stripped} edges across {len(t2d_node_idx)} T2D disease nodes "
+        f"({t2d_names[:6]}) and {len(stripped_drug_idx)} 2-hop drug nodes ({n_stripped_drug_edges} drug edges); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-T2D ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
-    return {
+    result = {
         "n_raw_edges": n_raw,
         "n_stripped_t2d_edges": n_stripped,
         "t2d_nodes_stripped": t2d_names,
+        "n_stripped_drug_nodes": len(stripped_drug_idx),
+        "n_stripped_drug_edges": n_stripped_drug_edges,
         "genes_matched_primekg": len(universe_pkg_to_gid),
         "pkg_deg_feats": np.log1p(pkg_deg_feats),
         "ppi_pairs": ppi_list,
         "num_ctx_nodes": len(ranked_ctx),
         "ctx_edges": ctx_edges_out,
     }
+    if cache_path is not None:
+        try:
+            _atomic_write_pickle(cache_path, result)
+        except OSError:
+            pass
+    return result
 
 
 class RealT2DPrimeKGReplayOracle:
@@ -256,6 +382,7 @@ class RealT2DPrimeKGReplayOracle:
         max_genes: int = 3600,
         num_candidates: int = 350,
         num_cal_genes: int = 500,
+        val_frac: float = 0.2,
         obs_tissues: Optional[List[str]] = None,
         heldout_tissues: Optional[List[str]] = None,
         primekg_cache: Optional[dict] = None,
@@ -271,13 +398,24 @@ class RealT2DPrimeKGReplayOracle:
         self.all_tissues = self.obs_tissues + self.heldout_tissues
         self.num_candidates = int(num_candidates)
         self.num_cal_genes = int(num_cal_genes)
+        self.val_frac = float(val_frac)
         self.max_genes = int(max_genes)
         self._build(primekg_cache=primekg_cache, gtex_cache=gtex_cache)
 
     def _build(self, primekg_cache=None, gtex_cache=None) -> None:
-        ot = pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet")
+        ot = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "ot_t2d_2609_2612_merged.parquet"),
+            "targetId",
+            sort_by=["targetId", "score_2609"],
+            descending=[False, True],
+            name="ot_t2d_v3",
+        )
         eq = pl.read_parquet(self.overlay_dir / "eqtl_r8_highpip_edges.parquet")
-        pan = pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet")
+        pan = deduplicate_by_key(
+            pl.read_parquet(self.overlay_dir / "pan_ukbb_t2d_gene_eur_csa.parquet"),
+            "gene_id",
+            name="pan_ukbb_t2d_v3",
+        )
         gn = pl.read_parquet(self.overlay_dir / "gnomad_v41_primekg_genes.parquet")
 
         n_neg_csa = int((pan["csa_missing_frac"] < 0).sum())
@@ -285,31 +423,41 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        universe = select_temporal_gene_universe(
+        joined = select_inductive_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
-            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
+            max_genes=self.max_genes,
             pan=pan,
             min_gnomad_genes=2500,
         )
         joined = universe.joined
+        assert_unique_keys(joined, "targetId", name="joined_t2d_v3")
         self.gene_ids = universe.gene_ids
         self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
         self.gene_to_idx = universe.gene_to_idx
         gene_to_idx = self.gene_to_idx
 
-        # Random symmetric train / cal / cand split FIRST (so GTEx PCA-16 fits strictly on train_genes!)
-        g_perm = self.rng.permutation(self.num_genes)
-        self.cand_genes = np.sort(g_perm[:self.num_candidates].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_candidates:self.num_candidates + self.num_cal_genes].astype(np.int64))
-        self.train_genes = np.sort(g_perm[self.num_candidates + self.num_cal_genes:].astype(np.int64))
+        # Deterministic disjoint 4-way split FIRST (so all transforms fit strictly on tr_fit!)
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=True,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
         cand_set = set(int(g) for g in self.cand_genes)
 
         # Load (or reuse cached) T2D-stripped PrimeKG context
@@ -325,28 +473,24 @@ class RealT2DPrimeKGReplayOracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Fit PCA-16 across all 68 GTEx tissues using ONLY train_genes (ZERO cal/cand leakage!)
-        # X_tissues: [68, len(train_genes)]
-        X_t_train = gtex_mat[self.train_genes, :].T
-        X_t_mu = X_t_train.mean(axis=0, keepdims=True)
-        X_t_c = X_t_train - X_t_mu
-        n_comp = min(16, X_t_c.shape[0] - 1, X_t_c.shape[1])
-        pca_t = PCA(n_components=n_comp, random_state=self.seed)
-        tissue_pca_all = pca_t.fit_transform(X_t_c).astype(np.float32)  # [68, 16]
-        # Standardize PCA-16 tissue coords for balanced bilinear scale
-        tissue_pca_all = _zscore_cols(tissue_pca_all)
+        # Fit PCA-16 across all 68 GTEx tissues using ONLY tr_fit (ZERO tr_val/cal/cand leakage!)
+        tissue_pca_all, self.tissue_pca_params = fit_tissue_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
+        )
 
-        # Also compute 8-dim gene expression PCA fit on train_genes ONLY (for SignedHGTScorer biological signal!)
-        pca_g = PCA(n_components=8, random_state=self.seed)
-        pca_g.fit(gtex_mat[self.train_genes, :])
-        gene_expr_pca8 = _zscore_cols(pca_g.transform(gtex_mat).astype(np.float32))  # [G, 8]
+        # Also compute 8-dim gene expression PCA fit on tr_fit ONLY (for SignedHGTScorer biological signal!)
+        gene_expr_pca8, self.gene_pca8_params = fit_apply_pca_zscore(
+            gtex_mat, self.tr_fit, n_components=8, seed=self.seed, center=False
+        )
 
         # Build expression-weighted GTEx tissue PCA-16 coordinate for each gene (zero eQTL/GWAS leak!)
         # Lets bilinear compatibility (z_v^T M z_u) know which genes are highly expressed in which tissues!
         expr_probs = np.maximum(gtex_mat, 0.0)
         expr_denom = expr_probs.sum(axis=1, keepdims=True)
         expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16 = _zscore_cols((expr_w @ tissue_pca_all).astype(np.float32))  # [G, 16]
+        gene_t_pca16, self.gene_t_pca16_zscore_params = fit_apply_zscore(
+            (expr_w @ tissue_pca_all).astype(np.float32), self.tr_fit
+        )
 
         # Node layout: [genes | 8 eQTL r8 tissues | EUR_panel, CSA_panel | PrimeKG non-T2D ctx nodes]
         self.num_tissues = len(self.all_tissues)
@@ -364,10 +508,12 @@ class RealT2DPrimeKGReplayOracle:
         self.node_type[self.tissue_offset:self.disease_offset] = NODE_TISSUE
         self.node_type[self.disease_offset:] = NODE_DISEASE
 
-        # Observable ancestry tag (median split on clipped csa_missing_frac for MVCP group audit)
+        # Observable ancestry tag (median split on clipped csa_missing_frac fitted strictly on tr_fit)
         csa_miss = np.clip(np.nan_to_num(joined["csa_missing_frac"].to_numpy().astype(np.float32), nan=1.0), 0.0, 1.0)
+        csa_med = train_only_median_threshold(csa_miss, self.train_genes)
         self.node_ancestry = np.zeros(self.num_nodes, dtype=np.int64)
-        self.node_ancestry[:self.num_genes] = (csa_miss <= float(np.median(csa_miss))).astype(np.int64)
+        gene_anc, self.csa_miss_threshold = fit_apply_median_threshold(csa_miss, self.tr_fit, op="<=")
+        self.node_ancestry[:self.num_genes] = gene_anc
         self.node_ancestry[self.csa_panel_id] = ANC_SAS
         for t in self.heldout_tissues:
             if "islet" in t or "pancreas" in t:
@@ -382,10 +528,8 @@ class RealT2DPrimeKGReplayOracle:
         self.has_chembl_2612 = np.nan_to_num(joined["chembl_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
         self.has_gwas_cs_2612 = np.nan_to_num(joined["gwas_cs_2612"].to_numpy().astype(np.float32), nan=0.0) > 0.0
 
-        thr_2612 = float(np.quantile(score_2612, 0.65))
-        thr_2609 = float(np.quantile(score_2609, 0.65))
-        self.true_label = (score_2612 >= thr_2612).astype(np.int64)
-        self.label_2609 = (score_2609 >= thr_2609).astype(np.int64)
+        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(score_2612, self.tr_fit, 0.65, op=">=")
+        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(score_2609, self.tr_fit, 0.65, op=">=")
 
         # Assemble strictly ZERO-LEAKAGE node features:
         # [gnomAD (9) | Pan-UKBB EUR + clipped csa_missing_frac (8) | PrimeKG T2D-stripped degs (6) |
@@ -393,8 +537,8 @@ class RealT2DPrimeKGReplayOracle:
         gn_cols = ["lof.oe", "lof.pLI", "lof.pNull", "lof.pRec", "lof.oe_ci.upper", "lof.z_score", "mis.oe", "mis.oe_ci.upper", "mis.z_score"]
         eur_cols = ["n_vars_eur", "csa_missing_frac", "max_nlp_eur", "mean_nlp_eur", "n_sig_eur_1e3", "eur_lead_beta", "eur_lead_se", "eur_lead_af_case"]
         feat_base = np.column_stack([joined[c].to_numpy().astype(np.float32) for c in (gn_cols + eur_cols)])
-        feat_base_z = _zscore_cols(feat_base)                      # 17
-        pkg_deg_z = _zscore_cols(pkg["pkg_deg_feats"])             # 6
+        feat_base_z, self.feat_base_zscore_params = fit_apply_zscore(feat_base, self.tr_fit)               # 17
+        pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)        # 6
 
         core_dim = 17 + 6 + 8 + 16  # 47
         self.feature_dim = core_dim + 5  # 52
@@ -430,7 +574,7 @@ class RealT2DPrimeKGReplayOracle:
             pl.col("se").mean().alias("mean_se"),
             pl.col("pip").max().alias("max_pip"),
             pl.len().alias("n_cs"),
-        ])
+        ]).sort(["gene_id", "tissue"])
 
         obs_src, obs_dst, obs_rel, obs_anc, obs_sign, obs_beta = [], [], [], [], [], []
         hid_src, hid_dst, hid_rel, hid_anc, hid_sign, hid_beta = [], [], [], [], [], []
@@ -526,13 +670,14 @@ class RealT2DPrimeKGReplayOracle:
             if m_t.sum() > 0:
                 self.node_features[nid, :23] = self.node_features[self.obs_edges_0.dst[m_t], :23].mean(axis=0)
         # Held-out tissues also have clean mean gene baseline in [:23] (zero held-out info!) + EXACT GTEx v10 PCA-16 in [31:47]!
-        train_mean_23 = self.node_features[self.train_genes, :23].mean(axis=0)
+        train_mean_23 = self.node_features[self.tr_fit, :23].mean(axis=0)
         for t_name in self.heldout_tissues:
             nid = tissue_to_nid[t_name]
             self.node_features[nid, :23] = train_mean_23
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         # Build candidate-incident real hidden oracle pool U_0
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
@@ -601,17 +746,7 @@ class RealT2DPrimeKGReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        obs_keys = set(
-            zip(
-                self.obs_edges.src.tolist(),
-                self.obs_edges.dst.tolist(),
-                self.obs_edges.rel_type.tolist(),
-                self.obs_edges.ancestry.tolist(),
-            )
-        )
-        for i in np.where(~self._queried_mask)[0]:
-            key = (int(self._q_src[i]), int(self._q_dst[i]), int(self._q_rel[i]), int(self._q_anc[i]))
-            assert key not in obs_keys, f"LEAKAGE DETECTED in Stage 3 v3: {key}"
+        verify_oracle_integrity(self, context="RealT2DPrimeKGReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]
@@ -629,8 +764,10 @@ class RealT2DPrimeKGReplayOracle:
 
     def query(self, query_ids: np.ndarray) -> Tuple[EdgeArray, dict]:
         query_ids = np.asarray(query_ids, dtype=np.int64)
-        assert len(np.unique(query_ids)) == len(query_ids)
-        assert not np.any(self._queried_mask[query_ids])
+        if len(np.unique(query_ids)) != len(query_ids):
+            raise AssertionError("Duplicate query_ids in batch.")
+        if np.any(self._queried_mask[query_ids]):
+            raise AssertionError("Attempted to re-query an already measured edge.")
         self._queried_mask[query_ids] = True
         outs = self._oracle_outcome[query_ids]
         betas = self._oracle_beta[query_ids]
@@ -646,6 +783,7 @@ class RealT2DPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges.concat(new_edges)
         self.round_idx += 1
+        self.assert_no_leakage()
         return new_edges, {
             "num_queried": int(len(query_ids)),
             "num_revealed_non_null": int(nn.sum()),
