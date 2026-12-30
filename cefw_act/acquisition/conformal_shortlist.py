@@ -412,54 +412,34 @@ def compute_density_ratio_weights(
             mc = (cal_g == g) & (cal_bin == b)
             if not np.any(mc):
                 continue
-            mt = (cand_g == g) & (cand_bin == b)
-            p_cand = (float(mt.sum()) + 0.5) / (n_cand + 0.5 * n_cells)
-            p_cal = (float(mc.sum()) + 0.5) / (n_cal + 0.5 * n_cells)
-            w[mc] = p_cand / p_cal
+            p_cand = (mt.sum() + 0.5) / (n_cand + 0.5 * len(groups) * (len(edges) + 1))
+            p_cal = (mc.sum() + 0.5) / (n_cal + 0.5 * len(groups) * (len(edges) + 1))
+            w[mc] = np.clip(p_cand / p_cal, 0.25, 4.0)
+    return w
 
-    # Incorporate conditional observed-degree shift p_cand(deg_bin | g) / p_cal(deg_bin | g)
-    if cal_degrees is not None and cand_degrees is not None:
-        cal_d = np.log1p(np.maximum(np.asarray(cal_degrees, dtype=np.float64), 0.0))
-        cand_d = np.log1p(np.maximum(np.asarray(cand_degrees, dtype=np.float64), 0.0))
-        pooled_d = np.concatenate([cal_d, cand_d])
-        d_edges = np.unique(np.quantile(pooled_d, [0.25, 0.5, 0.75]))
-        if len(d_edges) > 0 and float(pooled_d.max() - pooled_d.min()) > 1e-12:
-            cal_dbin = np.digitize(cal_d, d_edges)
-            cand_dbin = np.digitize(cand_d, d_edges)
-            n_d_bins = len(d_edges) + 1
-            for g in groups:
-                mg_cal = cal_g == g
-                mg_cand = cand_g == g
-                ng_cal = float(mg_cal.sum())
-                ng_cand = float(mg_cand.sum())
-                if ng_cal <= 0 or ng_cand <= 0:
-                    continue
-                for db in range(n_d_bins):
-                    mc = mg_cal & (cal_dbin == db)
-                    if not np.any(mc):
-                        continue
-                    mt = mg_cand & (cand_dbin == db)
-                    p_d_cand = (float(mt.sum()) + 0.5) / (ng_cand + 0.5 * n_d_bins)
-                    p_d_cal = (float(mc.sum()) + 0.5) / (ng_cal + 0.5 * n_d_bins)
-                    w[mc] *= p_d_cand / p_d_cal
 
-    lo, hi = float(clip_bounds[0]), float(clip_bounds[1])
-    return np.clip(w, lo, hi)
+def fit_degree_threshold(obs_degree: np.ndarray) -> float:
+    """Fit a single frozen degree threshold (median) on non-candidate genes."""
+    deg = np.asarray(obs_degree, dtype=np.float64)
+    if deg.size == 0:
+        return 0.0
+    return float(np.median(deg))
 
 
 def make_group_ids(
     node_ancestry: np.ndarray,
     obs_degree: np.ndarray,
-    deg_threshold: Optional[float] = None,
+    is_conflict_obs: np.ndarray,
+    deg_threshold: float,
 ) -> Tuple[np.ndarray, Dict[int, str]]:
-    """Create interpretable multivalid strata from observable metadata only (zero leakage!)."""
+    """Create interpretable multivalid strata from observable metadata using a frozen degree threshold."""
     if deg_threshold is None:
-        deg_med = float(np.median(obs_degree)) if len(obs_degree) > 0 else 0.0
-    else:
-        deg_med = float(deg_threshold)
-    low_deg = (obs_degree <= deg_med).astype(np.int64)
+        raise ValueError(
+            "deg_threshold must be explicitly provided (fit via fit_degree_threshold on non-candidate genes)."
+        )
+    low_deg = (np.asarray(obs_degree) <= float(deg_threshold)).astype(np.int64)
     # 4 groups: (ancestry in {EUR=0, SAS=1}) x (degree in {high=0, low=1})
-    groups = node_ancestry.astype(np.int64) * 2 + low_deg
+    groups = np.asarray(node_ancestry, dtype=np.int64) * 2 + low_deg
     names = {
         0: "EUR_high_deg",
         1: "EUR_low_deg",

@@ -182,8 +182,9 @@ def fit_loto_outcome_temp(
     all_anc = np.concatenate([ancs, na])
     all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
 
-    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from train_genes
-    train_mean_16 = oracle.node_features[oracle.train_genes, :16].mean(axis=0)
+    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from tr_fit (or train_genes fallback)
+    fit_idx = getattr(oracle, "tr_fit", oracle.train_genes)
+    train_mean_16 = oracle.node_features[fit_idx, :16].mean(axis=0)
     all_xu_masked16 = all_xu.copy()
     if all_xu_masked16.shape[1] >= 16:
         all_xu_masked16[:, :16] = train_mean_16[None, :]

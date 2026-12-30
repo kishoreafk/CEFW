@@ -46,6 +46,7 @@ from cefw_act.multi_gpu import (
 from cefw_act.acquisition.conformal_shortlist import (
     ConformalShortlistTracker,
     compute_density_ratio_weights,
+    fit_degree_threshold,
     make_group_ids,
 )
 from cefw_act.reproducibility import make_policy_rng, split_train_val_genes
@@ -235,13 +236,13 @@ def run_policy_episode(
     )
     cp_tracker.reset(len(oracle.cal_genes))
 
-    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
     cal_groups, group_names = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
     )
 
     rounds = int(cfg["acquisition"]["rounds"])

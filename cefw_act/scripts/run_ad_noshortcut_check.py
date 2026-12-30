@@ -76,12 +76,7 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed + 101,
-        )
-        assert_disjoint_splits(
-            tr_fit=tr_fit, tr_val_select=tr_val_select, tr_temp_cal=tr_temp_cal,
-        )
+        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
             tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,

@@ -31,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from cefw_act.acquisition.conformal_shortlist import (
     ConformalShortlistTracker,
+    fit_degree_threshold,
     make_group_ids,
 )
 from cefw_act.acquisition.witness_policy import (
@@ -156,10 +157,14 @@ def run_episode(
     )
     cp.reset(len(oracle.cal_genes))
 
-    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
+    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
+    cal_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
+    )
+    cand_groups, _ = make_group_ids(
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
+    )
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
