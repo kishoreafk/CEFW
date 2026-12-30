@@ -25,6 +25,6 @@
 
 ## 3. Minimal Targeted Fix for Gate G0b (Do NOT Advance to G1 Until Checked)
 
-1. Decouple `EgoSubgraphCache._compute_node_summary` so that when `causal_rel_types` is set, `pos_total`, `neg_total`, `nbr_acc / nbr_w_sum`, `sas_net`, `eur_net`, `h2_signed_sum`, and global degree summarize **causal signed edges only** (structural PPI/ctx remain strictly in their dedicated `rel_stat_dim` slots `0` and `3`).
+1. Decouple `EgoSubgraphCache._compute_node_summary` so that when `causal_rel_types` is set, `pos_total`, `neg_total`, `nbr_acc / nbr_w_sum`, `sas_net`, `eur_net`, `h2_signed_sum`, and global degree summarize **causal signed edges only** (structural PPI/ctx remain strictly in their dedicated `rel_stat_dim` slots `2` and `3`).
 2. Drop overfitting `ESM-2 PCA-32` and run **G0b** (`3` seeds `[42, 123, 2026]`, T2D + AD) testing `esm2_pca_dim=0` (`noESM`, lean `ego_dim`) vs. `esm2_pca_dim=8` (compact protein prior) — keeping whichever strictly maximizes `valAUC` and `T2D ΔR@10`.
 3. Per the Gate G0 fallback specification ("run LightGBM probe to verify whether `valAUC` ceiling is purely label-intrinsic; keep decoupled HGT if `ΔR@10 >= 0.75`"), proceed to Gate G1 once `T2D ΔR@10 >= 0.75` (while keeping `LightGBM` ceiling numbers reported transparently).

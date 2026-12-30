@@ -77,6 +77,7 @@ from cefw_act.models.edit_world_model import (
 )
 from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 
 SEEDS_15 = [42, 123, 2026, 7, 99, 1, 2, 3, 5, 11, 13, 17, 19, 23, 29]
 
@@ -122,7 +123,15 @@ def strata_names_for(disease: str) -> dict:
     }
 
 
-def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache, gtex_cache):
+def make_oracle(
+    disease: str,
+    seed: int,
+    esm2_map,
+    esm2_pca_dim: int,
+    pkg_cache,
+    gtex_cache,
+    overlay_cache=None,
+):
     if disease == "t2d":
         return RealT2Dv4Oracle(
             overlay_dir=os.environ["CEFW_OVERLAY_DIR"],
@@ -136,6 +145,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
             num_cal_genes=500,
             primekg_cache=pkg_cache,
             gtex_cache=gtex_cache,
+            overlay_cache=overlay_cache,
         )
     return RealADv4Oracle(
         ad_overlay_dir=os.environ["CEFW_AD_OVERLAY_DIR"],
@@ -150,6 +160,7 @@ def make_oracle(disease: str, seed: int, esm2_map, esm2_pca_dim: int, pkg_cache,
         num_cal_genes=500,
         primekg_cache=pkg_cache,
         gtex_cache=gtex_cache,
+        overlay_cache=overlay_cache,
     )
 
 
@@ -178,7 +189,7 @@ def run_tabular_probe(oracle, tr_fit, tr_val) -> dict:
     }
 
 
-def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
+def make_ego_cache(oracle, cfg: dict, device: Optional[torch.device] = None) -> EgoSubgraphCache:
     return EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
         node_features=oracle.node_features,
@@ -189,6 +200,7 @@ def make_ego_cache(oracle, cfg: dict) -> EgoSubgraphCache:
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
         causal_rel_types=CAUSAL_REL_TYPES,
+        device=device,
     )
 
 
@@ -202,7 +214,8 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
         seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         rows = []
         for si, seed in enumerate(seeds):
@@ -229,7 +242,7 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
 
             # Check single-seed ESM-2 ablation (without ESM-2)
             if args.esm2_pca_dim > 0:
-                oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+                oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c, ov_c)
                 sc_no_esm = ChannelDecoupledSignedHGT(
                     in_dim=oracle_no_esm.feature_dim,
                     hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -250,12 +263,15 @@ def run_g0(args, cfg: dict, device: torch.device) -> dict:
 
             # Measure delta_R@10 on masked-edge replay with ChannelDecoupledSignedHGT
             ego_0 = make_ego_cache(oracle, cfg)
-            allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+            validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+            allowed = oracle.train_genes
+            forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,
                 tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
                 node_ancestry=oracle.node_ancestry,
                 device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+                forbidden_genes=forbidden_genes,
             )
             wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
             wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
@@ -320,7 +336,8 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
         seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
 
         d_rows = []
         for seed in seeds:
@@ -339,11 +356,14 @@ def run_g1(args, cfg: dict, device: torch.device) -> dict:
                 tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609, cfg["base_scorer"], device,
             )
             ego_0 = make_ego_cache(oracle, cfg)
-            allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+            validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+            allowed = oracle.train_genes
+            forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,
                 tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
                 node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+                forbidden_genes=forbidden_genes,
             )
 
             det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
@@ -683,7 +703,8 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
     seed_all(seeds[0])
     base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
     pkg_c = base_o.primekg_meta
-    gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
 
     all_seeds = {}
     wm_audits = []
@@ -708,11 +729,14 @@ def run_g2(args, cfg: dict, device: torch.device) -> dict:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+        allowed = oracle.train_genes
+        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            forbidden_genes=forbidden_genes,
         )
         det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
         det_wm, det_val = train_cefw_world_model(det_wm, tr_data, va_data, cfg["world_model"], device)

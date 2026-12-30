@@ -51,7 +51,8 @@ def main() -> int:
         seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], None, 0, None, None)
         pkg_c = base_o.primekg_meta
-        gtex_c = load_gtex_v10_matrix(Path(os.environ["CEFW_GTEX_PATH"]), base_o.gene_ids)
+        gtex_c = base_o.gtex_cache
+        ov_c = base_o.overlay_cache
         pol_scores = {p: [] for p in policies}
         pol_r1 = {p: [] for p in policies}
         pol_t50w = {p: [] for p in policies}
@@ -80,11 +81,14 @@ def main() -> int:
             p_50_0 = float(1.0 / (1.0 + np.exp(-tau_0)))
             print(f"  [s={seed}] valAUC={sm['val_auroc']:.3f} tau_50_0={tau_0:.3f} (p={p_50_0:.3f}) -> tau_50_full={tau_full:.3f} (dTau={tau_full-tau_0:+.3f}) J50_0={jaccard_topk(c_0, c_full, 50):.3f}", flush=True)
 
-            allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+            validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+            allowed = oracle.train_genes
+            forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,
                 tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
                 node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+                forbidden_genes=forbidden_genes,
             )
             ens = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
             ens, _ = train_cefw_ensemble(ens, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=0.3)
