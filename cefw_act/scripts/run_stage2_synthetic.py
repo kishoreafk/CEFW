@@ -154,15 +154,16 @@ def eval_oracle_posthoc_world_models(
         # JEPA
         jzv = jepa.encode(xvt); jzu = jepa.encode(xut); jzf = jepa.target_encoder(xvft)
         jzm_tgt = jepa.target_encoder(xvt)
-        jzp = jepa.predict_latent(jzv, jzu, rt, at)
-        jdh = jepa.probe_delta(jzp - jzv).squeeze(-1).cpu().numpy()
+        jzp = jepa.predict_latent(jzv, jzu, rt, at, ot)
+        jdz = jzp - jzm_tgt
+        jdh = jepa.probe_delta(jdz).squeeze(-1).cpu().numpy()
         jfeat = torch.cat([jzv, jzu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
         jacc = float(((jepa.probe_outcome(jfeat).argmax(dim=-1).cpu().numpy() - 1) == outs).mean())
         j_rho = float(spearmanr(jdh, d_true).statistic) if np.std(jdh) > 1e-8 else 0.0
         if np.isnan(j_rho):
             j_rho = 0.0
         j_r10 = compute_retrieval_recall_at_k(
-            (jzp - jzv).cpu().numpy()[nn_m][:300],
+            jdz.cpu().numpy()[nn_m][:300],
             (jzf - jzm_tgt).cpu().numpy()[nn_m][:300],
             k=10,
         )

@@ -125,16 +125,26 @@ def compute_retrieval_recall_at_k(
     z_true: np.ndarray,
     k: int = 10,
 ) -> float:
-    """Cosine retrieval Recall@k: fraction of queries retrieving their true match in top-k."""
-    if len(z_pred) == 0:
+    """Tie-aware cosine retrieval Recall@k (Musgrave et al. 2020)."""
+    z_pred = np.asarray(z_pred, dtype=np.float64)
+    z_true = np.asarray(z_true, dtype=np.float64)
+    if z_pred.ndim != 2 or z_true.ndim != 2 or len(z_pred) == 0 or len(z_true) == 0:
+        return 0.0
+    if not (np.all(np.isfinite(z_pred)) and np.all(np.isfinite(z_true))):
         return 0.0
     zp = z_pred / np.maximum(np.linalg.norm(z_pred, axis=1, keepdims=True), 1e-8)
     zt = z_true / np.maximum(np.linalg.norm(z_true, axis=1, keepdims=True), 1e-8)
     sim = zp @ zt.T
     k_eff = min(k, sim.shape[1])
+    if k_eff <= 0:
+        return 0.0
     diag = np.diag(sim)[:, None]
-    ranks = (sim > diag).sum(axis=1) + 1
-    return float((ranks <= k_eff).mean())
+    eps = 1e-7
+    strict = (sim > diag + eps).sum(axis=1)
+    ties = (np.abs(sim - diag) <= eps).sum(axis=1)
+    rem = np.clip(k_eff - strict, 0, ties)
+    recall_per_query = rem / np.maximum(ties, 1)
+    return float(recall_per_query.mean())
 
 
 class CEFWWorldModel(nn.Module):
