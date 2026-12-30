@@ -15,6 +15,8 @@ import torch
 
 from cefw_act.data.synthetic_oracle import EdgeArray
 
+_UNSET = object()
+
 
 class EgoSubgraphCache:
     """Maintains incoming adjacency lists and cached 2-hop ego descriptors for G_t."""
@@ -91,22 +93,30 @@ class EgoSubgraphCache:
             self._summary_cache.pop(n, None)
         return sorted(affected)
 
+    def _cap_neighbors(
+        self,
+        nbrs: List[Tuple[int, int, int, float, float]],
+        limit: Optional[int],
+    ) -> List[Tuple[int, int, int, float, float]]:
+        if limit is None or len(nbrs) <= limit:
+            return nbrs
+        sort_key = lambda x: (-abs(x[4]), x[0], x[1], x[2])
+        if self.causal_rel_types is not None:
+            causal = [e for e in nbrs if e[1] in self.causal_rel_types]
+            struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
+            causal.sort(key=sort_key)
+            if len(causal) >= limit:
+                return causal[:limit]
+            rem = limit - len(causal)
+            struct.sort(key=sort_key)
+            return causal + struct[:rem]
+        return sorted(nbrs, key=sort_key)[:limit]
+
     def _cap_h1(
         self,
         nbrs: List[Tuple[int, int, int, float, float]],
     ) -> List[Tuple[int, int, int, float, float]]:
-        if len(nbrs) <= self.max_h1:
-            return nbrs
-        if self.causal_rel_types is not None:
-            causal = [e for e in nbrs if e[1] in self.causal_rel_types]
-            struct = [e for e in nbrs if e[1] not in self.causal_rel_types]
-            causal.sort(key=lambda x: -abs(x[4]))
-            if len(causal) >= self.max_h1:
-                return causal[:self.max_h1]
-            rem = self.max_h1 - len(causal)
-            struct.sort(key=lambda x: -abs(x[4]))
-            return causal + struct[:rem]
-        return sorted(nbrs, key=lambda x: -abs(x[4]))[:self.max_h1]
+        return self._cap_neighbors(nbrs, self.max_h1)
 
     def _compute_node_summary(
         self,
@@ -154,31 +164,32 @@ class EgoSubgraphCache:
             signed_b = sg * bt
             out[offset_stats + slot + 3] += signed_b
 
-            # When causal_rel_types is enabled, keep global causal balance & neighbor
+            # When causal_rel_types is enabled, keep global 1-hop causal balance & neighbor
             # mean strictly un-diluted by unsigned PrimeKG PPI / context edges!
-            if self.causal_rel_types is not None and r not in self.causal_rel_types:
-                continue
-            causal_count += 1
-            if sg >= 0:
-                pos_total += bt
-            else:
-                neg_total += bt
-            if a == 1:
-                sas_net += signed_b
-            else:
-                eur_net += signed_b
-            nbr_acc += signed_b * self.node_features[s]
-            nbr_w_sum += abs(bt)
+            if self.causal_rel_types is None or r in self.causal_rel_types:
+                causal_count += 1
+                if sg >= 0:
+                    pos_total += bt
+                else:
+                    neg_total += bt
+                if a == 1:
+                    sas_net += signed_b
+                else:
+                    eur_net += signed_b
+                nbr_acc += signed_b * self.node_features[s]
+                nbr_w_sum += abs(bt)
 
-            # Bounded 2-hop aggregate signal
+            # Bounded 2-hop aggregate causal signal (traverse all 1-hop neighbors, including PPI bridges)
             h2_nbrs = self.in_adj[s]
-            if len(h2_nbrs) > self.max_h2:
-                h2_nbrs = h2_nbrs[:self.max_h2]
-            for _, r2, _, sg2, bt2 in h2_nbrs:
-                if self.causal_rel_types is not None and r2 not in self.causal_rel_types:
-                    continue
-                h2_signed_sum += sg * sg2 * bt2 * 0.25
-                h2_count += 1.0
+            if self.causal_rel_types is not None:
+                h2_nbrs = [e for e in h2_nbrs if e[1] in self.causal_rel_types]
+            if h2_nbrs:
+                h2_nbrs = sorted(h2_nbrs, key=lambda x: (-abs(x[4]), x[0], x[1], x[2]))
+                if self.max_h2 is not None and len(h2_nbrs) > self.max_h2:
+                    h2_nbrs = h2_nbrs[:self.max_h2]
+                for _, _, _, sg2, bt2 in h2_nbrs:
+                    h2_signed_sum += sg * sg2 * bt2 * 0.25
+                    h2_count += 1.0
 
         # Per-(rel, anc) conflict index = 2*min(pos, neg)/(pos+neg+eps)
         for idx in range(self.num_rel_types * 2):
@@ -228,13 +239,19 @@ class EgoSubgraphCache:
         extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
         skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
         device: torch.device = torch.device("cpu"),
+        max_h1: Optional[int] = _UNSET,  # type: ignore[assignment]
+        max_h2: Optional[int] = _UNSET,  # type: ignore[assignment]
     ) -> dict:
         """Extract a batched disjoint union of local 2-hop ego-subgraphs for exact scorer eval.
 
         Guarantees that a 2-layer SignedHGT forward pass on this batch produces the
-        exact same logits for `center_nodes` as running on the full bounded graph,
-        without ever re-encoding unrelated nodes!
+        exact same logits for `center_nodes` as running on the full graph (when
+        `max_h1=None, max_h2=None`) or bounded graph, without ever re-encoding
+        unrelated nodes!
         """
+        eff_max_h1: Optional[int] = self.max_h1 if max_h1 is _UNSET else max_h1
+        eff_max_h2: Optional[int] = self.max_h2 if max_h2 is _UNSET else max_h2
+
         node_x_list: List[np.ndarray] = []
         node_type_list: List[int] = []
         edge_src: List[int] = []
@@ -269,9 +286,9 @@ class EgoSubgraphCache:
                 h1 = [e for e in h1 if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])]
             if ex is not None:
                 h1 = list(h1) + [ex]
-            h1 = self._cap_h1(h1)
+            h1 = self._cap_neighbors(h1, eff_max_h1)
 
-            h1_nodes_seen = set()
+            h1_nodes_seen = {c}
             for s, r, a, sg, bt in h1:
                 sl = get_local(s)
                 edge_src.append(sl); edge_dst.append(c_local)
@@ -279,9 +296,7 @@ class EgoSubgraphCache:
                 edge_sign.append(sg); edge_beta.append(bt)
                 if s not in h1_nodes_seen:
                     h1_nodes_seen.add(s)
-                    h2 = self.in_adj[s]
-                    if len(h2) > self.max_h2:
-                        h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
+                    h2 = self._cap_neighbors(self.in_adj[s], eff_max_h2)
                     for s2, r2, a2, sg2, bt2 in h2:
                         s2l = get_local(s2)
                         edge_src.append(s2l); edge_dst.append(sl)

@@ -78,7 +78,8 @@ class SignedHGTLayer(nn.Module):
     ) -> torch.Tensor:
         N = h.shape[0]
         if edge_src.numel() == 0:
-            return self.norm2(h + self.dropout(self.ffn(h)))
+            h1 = self.norm1(h + self.dropout(self.out_proj(torch.zeros_like(h))))
+            return self.norm2(h1 + self.dropout(self.ffn(h1)))
 
         h_typed = h + self.node_type_bias(node_type)
         Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
@@ -548,6 +549,8 @@ def exact_counterfactual_logit_shifts(
     skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
     device: torch.device = torch.device("cpu"),
     batch_size: int = 128,
+    max_h1: Optional[int] = None,
+    max_h2: Optional[int] = None,
 ) -> np.ndarray:
     """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
     model.eval()
@@ -559,9 +562,16 @@ def exact_counterfactual_logit_shifts(
         sk_chunk = skip_edges[start:end] if skip_edges is not None else None
         ex_chunk = extra_edges[start:end] if extra_edges is not None else None
 
-        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
+        base_batch = ego_cache.extract_local_2hop_tensors(
+            chunk_dst, device=device, max_h1=max_h1, max_h2=max_h2
+        )
         pert_batch = ego_cache.extract_local_2hop_tensors(
-            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
+            chunk_dst,
+            extra_edges=ex_chunk,
+            skip_edges=sk_chunk,
+            device=device,
+            max_h1=max_h1,
+            max_h2=max_h2,
         )
         base_logits, _ = model.forward_subgraph(**base_batch)
         pert_logits, _ = model.forward_subgraph(**pert_batch)
