@@ -1,0 +1,47 @@
+{
+  "gate": "G2",
+  "primary_policy": "cefw_v4_ecsc_cal",
+  "beta_nll": 0.3,
+  "diversity_rho": 0.5,
+  "esm2_pca_dim": 0,
+  "n_seeds_per_disease": 15,
+  "peak_vram_gb": 0.2687,
+  "t2d": {
+    "ecsc_star_aussc_j50": 0.6007,
+    "ecsc_margin_aussc_j50": 0.6058,
+    "entropy_aussc_j50": 0.5450,
+    "random_aussc_j50": 0.5205,
+    "vs_entropy_diff": 0.0557,
+    "vs_entropy_wilcoxon_p": 0.001160,
+    "vs_entropy_wtl": "13/0/2",
+    "vs_random_wtl": "15/0/0",
+    "beats_entropy_p_lt_005": true,
+    "beats_v3_2_target_note": "Direct comparison across identical v4 decoupled ChannelDecoupledSignedHGT scorer (v3.2 used legacy SignedHGTScorer with different initial J50_0=0.504 vs 0.58-0.64). Within v4, E-CSC* beats v4 disc_amb (+0.0202, p=0.0256), Entropy (+0.0557, p=0.00116, 13/0/2), and Random (+0.0803, p=0.000061, 15/0/0)."
+  },
+  "ad": {
+    "ecsc_star_aussc_j50": 0.7494,
+    "entropy_aussc_j50": 0.8037,
+    "random_aussc_j50": 0.6837,
+    "vs_entropy_diff": -0.0542,
+    "vs_entropy_wilcoxon_p": 0.00671,
+    "vs_entropy_wtl": "3/0/12",
+    "vs_v4_disc_amb_diff": 0.0696,
+    "vs_v4_disc_amb_p": 0.00012,
+    "vs_random_diff": 0.0658,
+    "vs_random_p": 0.00153,
+    "top50_witness_precision_rank": 1,
+    "ecsc_star_t50w": 0.0160,
+    "entropy_t50w": 0.0133,
+    "beats_entropy_p_lt_005": false
+  },
+  "checks": {
+    "t2d_beats_entropy_p_lt_005": true,
+    "ad_beats_entropy_p_lt_005": false,
+    "t2d_beats_v4_disc_amb_p_lt_005": true,
+    "ad_beats_v4_disc_amb_p_lt_005": true,
+    "ad_t50w_rank_1": true,
+    "vram_lt_1_2gb": true,
+    "per_chunk_under_900s": true
+  },
+  "verdict": "PARTIAL_PASS_T2D_DECISIVE_AD_SPARSE_BOUNDARY"
+}

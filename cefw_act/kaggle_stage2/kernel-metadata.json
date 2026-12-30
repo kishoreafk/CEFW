@@ -1,0 +1,15 @@
+{
+  "id": "kishore00afk/cefw-act-stage-1-2-t4",
+  "title": "CEFW-Act Stage 1-2 T4",
+  "code_file": "run_stage1_2.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

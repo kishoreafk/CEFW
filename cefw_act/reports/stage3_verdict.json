@@ -1,0 +1,55 @@
+{
+  "stage": 3,
+  "status": "FAIL",
+  "elapsed_sec": 125.37,
+  "peak_vram_gb": 0.0902,
+  "peak_rss_gb": 1.7789,
+  "device": "Tesla T4",
+  "checks": {
+    "aussc_gain_ge_15pct_vs_rnd_and_ent": false,
+    "witness_gain_ge_15pct_vs_rnd_and_ent": false,
+    "coverage_ge_086_band_086_096_one_sided": true,
+    "time_lt_2h_and_vram_lt_12gb": true
+  },
+  "summary_metrics": {
+    "cefw_aussc_j50": 0.4884,
+    "random_aussc_j50": 0.4487,
+    "entropy_aussc_j50": 0.524,
+    "jepa_aussc_j50": 0.4657,
+    "go_cbed_aussc_j50": 0.4469,
+    "bald_aussc_j50": 0.4519,
+    "gain_aussc_vs_random_pct": 8.85,
+    "gain_aussc_vs_entropy_pct": -6.79,
+    "cefw_witness_precision": 0.2311,
+    "random_witness_precision": 0.1978,
+    "entropy_witness_precision": 0.22,
+    "gain_wit_vs_random_pct": 16.84,
+    "gain_wit_vs_entropy_pct": 5.05,
+    "witness_lift_vs_random": 1.168,
+    "witness_lift_vs_entropy": 1.05,
+    "cefw_top50_witness_precision": 0.0511,
+    "random_top50_witness_precision": 0.0422,
+    "entropy_top50_witness_precision": 0.0644,
+    "top50_witness_lift_vs_random": 1.211,
+    "top50_witness_lift_vs_entropy": 0.793,
+    "cefw_final_auprc_2612": 0.4529,
+    "assays_to_j80_cefw": null,
+    "assays_to_j80_random": null,
+    "assays_to_j80_entropy": null,
+    "assays_saved_to_j80_vs_random": "N/A (not reached)",
+    "assays_saved_to_j80_vs_entropy": "N/A (not reached)",
+    "cefw_cov_band_mean": [
+      0.8991,
+      0.9076
+    ],
+    "cefw_cov_all_seeds": [
+      0.8686,
+      0.9229
+    ],
+    "cefw_mean_under_coverage": 0.0084,
+    "cefw_max_under_coverage": 0.0314,
+    "naive_min_cov_all_seeds": 0.8514,
+    "naive_mean_under_coverage": 0.0141,
+    "cefw_worst_group_gap": 0.0487
+  }
+}

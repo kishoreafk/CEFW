@@ -1,0 +1,80 @@
+{
+  "status": "COMPLETED",
+  "ad_best_ecsc": "ecsc_pflat_taucal",
+  "ad_best_ecsc_aussc": 0.8157,
+  "ad_entropy_aussc": 0.818,
+  "ad_best_vs_entropy": {
+    "aussc_j50": {
+      "mean_diff": -0.0023,
+      "ci95_lo": -0.0191,
+      "ci95_hi": 0.0143,
+      "wtl": "6/0/9",
+      "wilcoxon_p": 0.842398
+    },
+    "final_j50": {
+      "mean_diff": -0.0189,
+      "ci95_lo": -0.0353,
+      "ci95_hi": -0.005,
+      "wtl": "0/10/5",
+      "wilcoxon_p": 0.043114
+    },
+    "t50w": {
+      "mean_diff": 0.0013,
+      "ci95_lo": -0.0004,
+      "ci95_hi": 0.0031,
+      "wtl": "4/10/1",
+      "wilcoxon_p": 0.257899
+    }
+  },
+  "ad_best_vs_raw": {
+    "aussc_j50": {
+      "mean_diff": 0.0437,
+      "ci95_lo": 0.0194,
+      "ci95_hi": 0.0693,
+      "wtl": "13/0/2",
+      "wilcoxon_p": 0.004272
+    },
+    "final_j50": {
+      "mean_diff": 0.0298,
+      "ci95_lo": -0.001,
+      "ci95_hi": 0.0636,
+      "wtl": "6/6/3",
+      "wilcoxon_p": 0.085556
+    },
+    "t50w": {
+      "mean_diff": -0.0004,
+      "ci95_lo": -0.0013,
+      "ci95_hi": 0.0,
+      "wtl": "0/14/1",
+      "wilcoxon_p": 0.317311
+    }
+  },
+  "ad_beats_entropy": false,
+  "t2d_best_ecsc": "ecsc_raw_taucal",
+  "t2d_best_ecsc_aussc": 0.6014,
+  "t2d_entropy_aussc": 0.5463,
+  "t2d_best_vs_entropy": {
+    "aussc_j50": {
+      "mean_diff": 0.055,
+      "ci95_lo": 0.0318,
+      "ci95_hi": 0.0767,
+      "wtl": "13/0/2",
+      "wilcoxon_p": 0.00116
+    },
+    "final_j50": {
+      "mean_diff": 0.081,
+      "ci95_lo": 0.0398,
+      "ci95_hi": 0.1199,
+      "wtl": "11/0/4",
+      "wilcoxon_p": 0.002625
+    },
+    "t50w": {
+      "mean_diff": 0.0324,
+      "ci95_lo": 0.0142,
+      "ci95_hi": 0.0493,
+      "wtl": "13/0/2",
+      "wilcoxon_p": 0.008201
+    }
+  },
+  "t2d_beats_entropy": true
+}

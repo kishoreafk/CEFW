@@ -1,0 +1,389 @@
+"""Baseline World Models for CEFW-Act Falsification:
+1. EMA Graph-JEPA (explicit collapse check): same ego encoder backbone, EMA target
+   encoder, pure latent MSE WITHOUT edit-anchored logit-shift supervision or VICReg floor.
+2. Variational EIG (GO-CBED proxy, explicit surrogate-gaming check): jointly trained
+   variational posterior q(y | z_v, e, o) that updates its own surrogate beliefs online
+   without a frozen-scorer anchor.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Dict, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from scipy.stats import spearmanr
+
+from cefw_act.models.edit_world_model import (
+    compute_effective_rank,
+    compute_retrieval_recall_at_k,
+    outcome_val_to_idx,
+)
+
+
+class EMAGraphJEPA(nn.Module):
+    """Graph-JEPA baseline using an EMA target encoder and NO edit-anchor / NO VICReg."""
+
+    def __init__(
+        self,
+        ego_dim: int,
+        embed_dim: int = 64,
+        hidden_dim: int = 128,
+        num_rel_types: int = 3,
+        num_ancestries: int = 2,
+        ema_momentum: float = 0.996,
+    ):
+        super().__init__()
+        self.ema_momentum = ema_momentum
+        self.embed_dim = embed_dim
+        self.encoder = nn.Sequential(
+            nn.Linear(ego_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embed_dim),
+        )
+        # EMA target encoder (stop-grad)
+        self.target_encoder = copy.deepcopy(self.encoder)
+        for p in self.target_encoder.parameters():
+            p.requires_grad = False
+
+        self.rel_emb = nn.Embedding(num_rel_types, 16)
+        self.anc_emb = nn.Embedding(num_ancestries, 8)
+        self.predictor = nn.Sequential(
+            nn.Linear(embed_dim * 2 + 16 + 8, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, embed_dim),
+        )
+        # Frozen linear readout probes (fit post-hoc on frozen JEPA embeddings)
+        self.probe_delta = nn.Linear(embed_dim, 1)
+        self.probe_outcome = nn.Linear(embed_dim * 2 + 16 + 8, 3)
+
+    @torch.no_grad()
+    def update_ema(self) -> None:
+        m = self.ema_momentum
+        for p_q, p_k in zip(self.encoder.parameters(), self.target_encoder.parameters()):
+            p_k.data.mul_(m).add_(p_q.data, alpha=1.0 - m)
+
+    def encode(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder(x)
+
+    def predict_latent(
+        self,
+        z_v: torch.Tensor,
+        z_u: torch.Tensor,
+        rel_type: torch.Tensor,
+        ancestry: torch.Tensor,
+    ) -> torch.Tensor:
+        inp = torch.cat([z_v, z_u, self.rel_emb(rel_type), self.anc_emb(ancestry)], dim=-1)
+        return self.predictor(inp)
+
+
+def train_ema_jepa_baseline(
+    model: EMAGraphJEPA,
+    train_data: Dict[str, np.ndarray],
+    val_data: Dict[str, np.ndarray],
+    cfg: dict,
+    device: torch.device,
+) -> Tuple[EMAGraphJEPA, dict]:
+    """Train EMA Graph-JEPA strictly via latent MSE (no VICReg, no logit-shift anchor)."""
+    model = model.to(device)
+    enc_params = list(model.encoder.parameters()) + list(model.rel_emb.parameters()) + \
+                 list(model.anc_emb.parameters()) + list(model.predictor.parameters())
+    opt = torch.optim.AdamW(enc_params, lr=float(cfg.get("lr", 0.002)), weight_decay=1e-4)
+
+    txv = torch.from_numpy(train_data["tr_xv"]).to(device)
+    txv_full = torch.from_numpy(train_data["tr_xv_full"]).to(device)
+    txu = torch.from_numpy(train_data["tr_xu"]).to(device)
+    trel = torch.from_numpy(train_data["tr_rel"]).to(device)
+    tanc = torch.from_numpy(train_data["tr_anc"]).to(device)
+
+    epochs = int(cfg.get("epochs", 35))
+    bs = int(cfg.get("batch_size", 256))
+    n = txv.shape[0]
+    steps = max(1, n // bs)
+
+    for _ in range(epochs):
+        model.train()
+        for _ in range(steps):
+            it = torch.randint(0, n, (min(bs, n),), device=device)
+            opt.zero_grad()
+            zv = model.encode(txv[it])
+            zu = model.encode(txu[it])
+            z_pred = model.predict_latent(zv, zu, trel[it], tanc[it])
+            with torch.no_grad():
+                z_tgt = model.target_encoder(txv_full[it])
+            loss = F.mse_loss(z_pred, z_tgt)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(enc_params, 2.0)
+            opt.step()
+            model.update_ema()
+
+    # Fit linear readout probes post-hoc on FROZEN JEPA representation
+    for p in enc_params:
+        p.requires_grad = False
+    probe_opt = torch.optim.Adam(
+        list(model.probe_delta.parameters()) + list(model.probe_outcome.parameters()), lr=0.01
+    )
+    cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
+    cls_xu = torch.from_numpy(train_data["cls_xu"]).to(device)
+    cls_rel = torch.from_numpy(train_data["cls_rel"]).to(device)
+    cls_anc = torch.from_numpy(train_data["cls_anc"]).to(device)
+    cls_y = torch.from_numpy(outcome_val_to_idx(train_data["cls_outcome"])).to(device)
+    tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
+
+    with torch.no_grad():
+        zv_tr = model.encode(txv)
+        zu_tr = model.encode(txu)
+        zp_tr = model.predict_latent(zv_tr, zu_tr, trel, tanc)
+        dz_tr = zp_tr - zv_tr
+        zv_c = model.encode(cls_xv)
+        zu_c = model.encode(cls_xu)
+        feat_c = torch.cat([zv_c, zu_c, model.rel_emb(cls_rel), model.anc_emb(cls_anc)], dim=-1)
+
+    for _ in range(120):
+        probe_opt.zero_grad()
+        l1 = F.mse_loss(model.probe_delta(dz_tr).squeeze(-1), tr_delta)
+        l2 = F.cross_entropy(model.probe_outcome(feat_c), cls_y)
+        (l1 + l2).backward()
+        probe_opt.step()
+
+    model.eval()
+    metrics = evaluate_ema_jepa(model, val_data, device)
+    return model, metrics
+
+
+@torch.no_grad()
+def evaluate_ema_jepa(
+    model: EMAGraphJEPA,
+    val_data: Dict[str, np.ndarray],
+    device: torch.device,
+) -> dict:
+    model.eval()
+    vxv = torch.from_numpy(val_data["cls_xv"]).to(device)
+    vxu = torch.from_numpy(val_data["cls_xu"]).to(device)
+    vrel = torch.from_numpy(val_data["cls_rel"]).to(device)
+    vanc = torch.from_numpy(val_data["cls_anc"]).to(device)
+    y_cls = val_data["cls_outcome"]
+
+    zv = model.encode(vxv)
+    zu = model.encode(vxu)
+    feat_c = torch.cat([zv, zu, model.rel_emb(vrel), model.anc_emb(vanc)], dim=-1)
+    o_pred = model.probe_outcome(feat_c).argmax(dim=-1).cpu().numpy() - 1
+    acc = float((o_pred == y_cls).mean())
+
+    txv = torch.from_numpy(val_data["tr_xv"]).to(device)
+    txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)
+    txu = torch.from_numpy(val_data["tr_xu"]).to(device)
+    trel = torch.from_numpy(val_data["tr_rel"]).to(device)
+    tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
+    tdelta_true = val_data["tr_delta_eta"]
+
+    ztv = model.encode(txv)
+    ztu = model.encode(txu)
+    zt_pred = model.predict_latent(ztv, ztu, trel, tanc)
+    zt_full = model.target_encoder(txv_full)
+    dh = model.probe_delta(zt_pred - ztv).squeeze(-1).cpu().numpy()
+
+    rho = float(spearmanr(dh, tdelta_true).statistic) if np.std(dh) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
+    if np.isnan(rho):
+        rho = 0.0
+    nn_mask = val_data["tr_outcome"] != 0
+    zt_masked_tgt = model.target_encoder(txv)
+    dz_pred_np = (zt_pred - ztv).cpu().numpy()[nn_mask][:300]
+    dz_true_np = (zt_full - zt_masked_tgt).cpu().numpy()[nn_mask][:300]
+    delta_r10 = compute_retrieval_recall_at_k(dz_pred_np, dz_true_np, k=10)
+    state_r10 = compute_retrieval_recall_at_k(
+        zt_pred.cpu().numpy()[nn_mask][:300],
+        zt_full.cpu().numpy()[nn_mask][:300],
+        k=10,
+    )
+    z_eval = np.concatenate([zv.cpu().numpy(), zu.cpu().numpy()], axis=0)
+    erank, num_rank, std_mean = compute_effective_rank(z_eval)
+    return {
+        "outcome_acc": round(acc, 4),
+        "spearman_rho": round(rho, 4),
+        "recall_at_10": round(delta_r10, 4),
+        "state_recall_at_10": round(state_r10, 4),
+        "effective_rank": round(erank, 2),
+        "numerical_rank": num_rank,
+        "embed_std_mean": round(std_mean, 4),
+    }
+
+
+class VariationalEIGProxy(nn.Module):
+    """GO-CBED proxy: variational latent posterior + EIG surrogate (NO frozen-scorer anchor)."""
+
+    def __init__(
+        self,
+        ego_dim: int,
+        latent_dim: int = 32,
+        hidden_dim: int = 96,
+        num_rel_types: int = 3,
+        num_ancestries: int = 2,
+    ):
+        super().__init__()
+        self.latent_dim = latent_dim
+        self.enc_mu = nn.Sequential(
+            nn.Linear(ego_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim),
+        )
+        self.enc_logvar = nn.Sequential(
+            nn.Linear(ego_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim),
+        )
+        self.rel_emb = nn.Embedding(num_rel_types, 8)
+        self.anc_emb = nn.Embedding(num_ancestries, 4)
+        self.out_emb = nn.Embedding(3, 8)
+
+        # Variational posterior update conditioned on edge + outcome
+        self.post_delta = nn.Sequential(
+            nn.Linear(latent_dim * 2 + 8 + 4 + 8, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, latent_dim * 2),
+        )
+        self.outcome_head = nn.Sequential(
+            nn.Linear(latent_dim * 2 + 8 + 4, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, 3),
+        )
+        self.y_head = nn.Linear(latent_dim, 1)
+
+    def encode_params(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        mu = self.enc_mu(x)
+        logvar = self.enc_logvar(x).clamp(-5.0, 2.5)
+        return mu, logvar
+
+    def binary_entropy_from_gauss(self, mu_y: torch.Tensor, var_y: torch.Tensor) -> torch.Tensor:
+        # Probit approximation to expected Bernoulli entropy under Gaussian logit
+        denom = torch.sqrt(1.0 + (np.pi / 8.0) * var_y.clamp(min=1e-5))
+        p = torch.sigmoid(mu_y / denom).clamp(1e-6, 1.0 - 1e-6)
+        return -(p * torch.log(p) + (1.0 - p) * torch.log(1.0 - p))
+
+    @torch.no_grad()
+    def compute_eig_scores(
+        self,
+        xv: torch.Tensor,
+        xu: torch.Tensor,
+        rel: torch.Tensor,
+        anc: torch.Tensor,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Compute variational EIG scores for candidate queries.
+
+        Returns (eig_scores, predicted_outcome_probs).
+        """
+        self.eval()
+        mu_v, lv_v = self.encode_params(xv)
+        mu_u, _ = self.encode_params(xu)
+        var_v = torch.exp(lv_v)
+
+        w_norm_sq = (self.y_head.weight.squeeze(0) ** 2)
+        mu_y0 = self.y_head(mu_v).squeeze(-1)
+        var_y0 = (var_v * w_norm_sq).sum(dim=-1)
+        h0 = self.binary_entropy_from_gauss(mu_y0, var_y0)
+
+        r_e = self.rel_emb(rel)
+        a_e = self.anc_emb(anc)
+        p_o = F.softmax(self.outcome_head(torch.cat([mu_v, mu_u, r_e, a_e], dim=-1)), dim=-1)
+
+        exp_h1 = torch.zeros_like(h0)
+        for k_idx in range(3):
+            o_e = self.out_emb(torch.full_like(rel, k_idx))
+            upd = self.post_delta(torch.cat([mu_v, mu_u, r_e, a_e, o_e], dim=-1))
+            d_mu, d_lv = upd.chunk(2, dim=-1)
+            mu1 = mu_v + 0.5 * d_mu
+            var1 = torch.exp((lv_v + 0.3 * d_lv).clamp(-5.0, 2.5))
+            mu_y1 = self.y_head(mu1).squeeze(-1)
+            var_y1 = (var1 * w_norm_sq).sum(dim=-1)
+            h1_k = self.binary_entropy_from_gauss(mu_y1, var_y1)
+            exp_h1 += p_o[:, k_idx] * h1_k
+
+        eig = (h0 - exp_h1).cpu().numpy()
+        return eig, p_o.cpu().numpy()
+
+
+def train_go_cbed_proxy(
+    model: VariationalEIGProxy,
+    train_data: Dict[str, np.ndarray],
+    train_gene_ego: np.ndarray,
+    train_gene_y: np.ndarray,
+    cfg: dict,
+    device: torch.device,
+) -> VariationalEIGProxy:
+    """Train variational EIG proxy (GO-CBED) jointly on viability + outcome prediction."""
+    model = model.to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=float(cfg.get("lr", 0.003)), weight_decay=1e-4)
+    beta_kl = float(cfg.get("beta_kl", 0.05))
+    epochs = int(cfg.get("epochs", 30))
+
+    gx = torch.from_numpy(train_gene_ego.astype(np.float32)).to(device)
+    gy = torch.from_numpy(train_gene_y.astype(np.float32)).to(device)
+
+    cxv = torch.from_numpy(train_data["cls_xv"]).to(device)
+    cxu = torch.from_numpy(train_data["cls_xu"]).to(device)
+    crel = torch.from_numpy(train_data["cls_rel"]).to(device)
+    canc = torch.from_numpy(train_data["cls_anc"]).to(device)
+    cy = torch.from_numpy(outcome_val_to_idx(train_data["cls_outcome"])).to(device)
+
+    for _ in range(epochs):
+        model.train()
+        opt.zero_grad()
+        mu_g, lv_g = model.encode_params(gx)
+        z_g = mu_g + torch.exp(0.5 * lv_g) * torch.randn_like(mu_g)
+        y_loss = F.binary_cross_entropy_with_logits(model.y_head(z_g).squeeze(-1), gy)
+        kl = -0.5 * (1.0 + lv_g - mu_g.pow(2) - lv_g.exp()).sum(dim=-1).mean()
+
+        ic = torch.randint(0, cxv.shape[0], (min(256, cxv.shape[0]),), device=device)
+        mu_v, _ = model.encode_params(cxv[ic])
+        mu_u, _ = model.encode_params(cxu[ic])
+        o_logits = model.outcome_head(
+            torch.cat([mu_v, mu_u, model.rel_emb(crel[ic]), model.anc_emb(canc[ic])], dim=-1)
+        )
+        o_loss = F.cross_entropy(o_logits, cy[ic])
+
+        loss = y_loss + beta_kl * kl + 0.5 * o_loss
+        loss.backward()
+        opt.step()
+
+    model.eval()
+    return model
+
+
+def online_update_go_cbed(
+    model: VariationalEIGProxy,
+    xv_obs: np.ndarray,
+    xu_obs: np.ndarray,
+    rel_obs: np.ndarray,
+    anc_obs: np.ndarray,
+    outcome_obs: np.ndarray,
+    steps: int = 8,
+    device: torch.device = torch.device("cpu"),
+) -> None:
+    """Simulate GO-CBED joint online variational self-update on revealed edges (surrogate drift)."""
+    if len(outcome_obs) == 0:
+        return
+    model.train()
+    opt = torch.optim.Adam(model.parameters(), lr=0.002)
+    txv = torch.from_numpy(xv_obs.astype(np.float32)).to(device)
+    txu = torch.from_numpy(xu_obs.astype(np.float32)).to(device)
+    trel = torch.from_numpy(rel_obs.astype(np.int64)).to(device)
+    tanc = torch.from_numpy(anc_obs.astype(np.int64)).to(device)
+    ty = torch.from_numpy(outcome_val_to_idx(outcome_obs)).to(device)
+    for _ in range(steps):
+        opt.zero_grad()
+        mu_v, _ = model.encode_params(txv)
+        mu_u, _ = model.encode_params(txu)
+        logits = model.outcome_head(
+            torch.cat([mu_v, mu_u, model.rel_emb(trel), model.anc_emb(tanc)], dim=-1)
+        )
+        loss = F.cross_entropy(logits, ty)
+        loss.backward()
+        opt.step()
+    model.eval()

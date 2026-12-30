@@ -1,0 +1,57 @@
+{
+  "stage": 1,
+  "status": "PASS",
+  "checks": {
+    "peak_vram_or_rss_lt_10gb": true,
+    "rollout_2000_lt_5s": true,
+    "zero_oracle_leakage": true,
+    "base_scorer_frozen": true,
+    "vicreg_effective_rank_gt_16": true
+  },
+  "metrics": {
+    "rollout_2000_cold_sec": 0.2626,
+    "rollout_2000_warm_sec": 0.2126,
+    "replay_build_sec": 2.4613,
+    "total_stage1_sec": 25.9489,
+    "edge_leak_count": 0,
+    "split_overlap_count": 0,
+    "local_vs_full_max_logit_diff": 0.03531,
+    "val_effective_rank": 60.51,
+    "val_numerical_rank": 96,
+    "cand_effective_rank": 46.35,
+    "cand_numerical_rank": 90,
+    "cand_embed_std_mean": 0.702,
+    "wm_val_recall_at_10": 0.5033,
+    "wm_val_spearman_rho": 0.8141,
+    "wm_val_outcome_acc": 0.5982,
+    "scorer_metrics": {
+      "val_bce": 0.3628,
+      "val_auprc": 0.9242,
+      "val_auroc": 0.9286,
+      "val_acc": 0.85,
+      "train_auroc": 0.909
+    },
+    "device": "Tesla T4",
+    "peak_rss_gb": 1.6305,
+    "peak_vram_gb": 0.1843,
+    "cuda_available": true
+  },
+  "oracle_summary": {
+    "seed": 42,
+    "num_nodes": 4000,
+    "num_genes": 2000,
+    "num_tissues": 1000,
+    "num_diseases": 1000,
+    "num_full_edges": 40000,
+    "num_obs_edges_0": 29624,
+    "num_oracle_pool_0": 1403,
+    "num_oracle_non_null": 912,
+    "num_oracle_null": 491,
+    "num_flip_witnesses": 69,
+    "num_conflict_genes_cand": 69,
+    "hidden_fraction_sas_tissue": 0.4647,
+    "viability_prevalence": 0.42,
+    "candidate_viability_prevalence": 0.415,
+    "cal_viability_prevalence": 0.4325
+  }
+}

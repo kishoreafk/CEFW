@@ -1,0 +1,3090 @@
+{
+  "ad": {
+    "disease": "ad",
+    "num_seeds": 15,
+    "elapsed_sec": 964.92,
+    "peak_vram_gb": 0.2519,
+    "loto_summary": {
+      "T_out_loto_mean": 2.5114,
+      "T_out_loto_std": 0.1108,
+      "T_out_loto_min": 2.2816,
+      "T_out_loto_max": 2.7123,
+      "T_out_masked16_mean": 2.4026,
+      "plain_before": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.7049,
+        "mean_pred_pmax": 0.8991,
+        "acc_3c": 0.7446,
+        "nll_3c": 0.7189,
+        "brier_nn": 0.0123,
+        "ece_nn": 0.0091,
+        "ece_3c": 0.1548,
+        "nonnull_auc": 0.9976,
+        "sign_auc": 0.7141
+      },
+      "plain_after": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.693,
+        "mean_pred_pmax": 0.7779,
+        "acc_3c": 0.7446,
+        "nll_3c": 0.5134,
+        "brier_nn": 0.013,
+        "ece_nn": 0.0297,
+        "ece_3c": 0.0412,
+        "nonnull_auc": 0.9979,
+        "sign_auc": 0.7141
+      },
+      "masked16_before": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.7072,
+        "mean_pred_pmax": 0.8925,
+        "acc_3c": 0.7427,
+        "nll_3c": 0.7012,
+        "brier_nn": 0.0133,
+        "ece_nn": 0.0104,
+        "ece_3c": 0.1502,
+        "nonnull_auc": 0.9972,
+        "sign_auc": 0.7147
+      },
+      "masked16_after": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.6969,
+        "mean_pred_pmax": 0.7749,
+        "acc_3c": 0.7427,
+        "nll_3c": 0.5177,
+        "brier_nn": 0.0145,
+        "ece_nn": 0.0315,
+        "ece_3c": 0.0384,
+        "nonnull_auc": 0.9976,
+        "sign_auc": 0.7147
+      },
+      "obs_tissue_names": [
+        "QTD000171_GTEx_brain_cortex",
+        "QTD000176_GTEx_brain_frontal_cortex",
+        "QTD000166_GTEx_brain_cerebellum",
+        "QTD000356_GTEx_blood"
+      ],
+      "per_obs_tissue_plain_raw": {
+        "QTD000171_GTEx_brain_cortex": {
+          "n": 997.4,
+          "n_nonnull": 606.0667,
+          "emp_nonnull_rate": 0.6077,
+          "mean_pred_pnn": 0.6056,
+          "mean_pred_pmax": 0.9329,
+          "acc_3c": 0.8432,
+          "nll_3c": 0.447,
+          "brier_nn": 0.0055,
+          "ece_nn": 0.0063,
+          "ece_3c": 0.0916,
+          "nonnull_auc": 0.9996,
+          "sign_auc": 0.8249
+        },
+        "QTD000176_GTEx_brain_frontal_cortex": {
+          "n": 820.7333,
+          "n_nonnull": 400.5333,
+          "emp_nonnull_rate": 0.4881,
+          "mean_pred_pnn": 0.5,
+          "mean_pred_pmax": 0.9564,
+          "acc_3c": 0.8945,
+          "nll_3c": 0.3444,
+          "brier_nn": 0.0144,
+          "ece_nn": 0.0154,
+          "ece_3c": 0.0638,
+          "nonnull_auc": 0.9988,
+          "sign_auc": 0.8809
+        },
+        "QTD000166_GTEx_brain_cerebellum": {
+          "n": 1319.2667,
+          "n_nonnull": 1029.5333,
+          "emp_nonnull_rate": 0.7805,
+          "mean_pred_pnn": 0.7762,
+          "mean_pred_pmax": 0.8736,
+          "acc_3c": 0.7004,
+          "nll_3c": 0.8197,
+          "brier_nn": 0.0102,
+          "ece_nn": 0.0101,
+          "ece_3c": 0.174,
+          "nonnull_auc": 0.9984,
+          "sign_auc": 0.6839
+        },
+        "QTD000356_GTEx_blood": {
+          "n": 1433.6,
+          "n_nonnull": 1163.8667,
+          "emp_nonnull_rate": 0.8119,
+          "mean_pred_pnn": 0.826,
+          "mean_pred_pmax": 0.866,
+          "acc_3c": 0.6308,
+          "nll_3c": 1.0298,
+          "brier_nn": 0.0177,
+          "ece_nn": 0.0177,
+          "ece_3c": 0.2362,
+          "nonnull_auc": 0.9943,
+          "sign_auc": 0.6004
+        }
+      },
+      "shortcut_diag": {
+        "xv_pos_neg_mean_l2_mean": 1.4704,
+        "xv_mask_effect_l2_mean": 4.9981,
+        "pos_t_dist_mean": {
+          "QTD000171_GTEx_brain_cortex": 606.1,
+          "QTD000176_GTEx_brain_frontal_cortex": 400.5,
+          "QTD000166_GTEx_brain_cerebellum": 1029.5,
+          "QTD000356_GTEx_blood": 1163.9
+        },
+        "neg_t_dist_mean": {
+          "QTD000171_GTEx_brain_cortex": 391.3,
+          "QTD000176_GTEx_brain_frontal_cortex": 420.2,
+          "QTD000166_GTEx_brain_cerebellum": 289.7,
+          "QTD000356_GTEx_blood": 269.7
+        },
+        "sample_s42_top_xv_nn_corrs": [
+          {
+            "dim": 9,
+            "r": 0.492
+          },
+          {
+            "dim": 43,
+            "r": -0.4158
+          },
+          {
+            "dim": 5,
+            "r": -0.0938
+          },
+          {
+            "dim": 44,
+            "r": 0.0897
+          },
+          {
+            "dim": 47,
+            "r": 0.0815
+          }
+        ]
+      }
+    },
+    "u0_calibration_audit": {
+      "obs_val_raw": {
+        "n": 1143.0,
+        "n_nonnull": 800.0,
+        "emp_nonnull_rate": 0.6999,
+        "mean_pred_pnn": 0.7026,
+        "mean_pred_pmax": 0.8302,
+        "acc_3c": 0.7721,
+        "nll_3c": 0.4381,
+        "brier_nn": 0.002,
+        "ece_nn": 0.0039,
+        "ece_3c": 0.0602,
+        "nonnull_auc": 1.0,
+        "sign_auc": 0.7557
+      },
+      "obs_val_Tout": {
+        "n": 1143.0,
+        "n_nonnull": 800.0,
+        "emp_nonnull_rate": 0.6999,
+        "mean_pred_pnn": 0.6975,
+        "mean_pred_pmax": 0.7406,
+        "acc_3c": 0.772,
+        "nll_3c": 0.4351,
+        "brier_nn": 0.0028,
+        "ece_nn": 0.019,
+        "ece_3c": 0.0383,
+        "nonnull_auc": 1.0,
+        "sign_auc": 0.7513
+      },
+      "u0_all_raw": {
+        "n": 341.6667,
+        "n_nonnull": 262.8667,
+        "emp_nonnull_rate": 0.7694,
+        "mean_pred_pnn": 0.181,
+        "mean_pred_pmax": 0.9449,
+        "acc_3c": 0.361,
+        "nll_3c": 5.5589,
+        "brier_nn": 0.5852,
+        "ece_nn": 0.6032,
+        "ece_3c": 0.5856,
+        "nonnull_auc": 0.6151,
+        "sign_auc": 0.7905
+      },
+      "u0_all_Tout": {
+        "n": 341.6667,
+        "n_nonnull": 262.8667,
+        "emp_nonnull_rate": 0.7694,
+        "mean_pred_pnn": 0.207,
+        "mean_pred_pmax": 0.8796,
+        "acc_3c": 0.3586,
+        "nll_3c": 2.5567,
+        "brier_nn": 0.5381,
+        "ece_nn": 0.5681,
+        "ece_3c": 0.5276,
+        "nonnull_auc": 0.6043,
+        "sign_auc": 0.7934
+      },
+      "u0_all_diag_anc0_raw": {
+        "n": 341.6667,
+        "n_nonnull": 262.8667,
+        "emp_nonnull_rate": 0.7694,
+        "mean_pred_pnn": 0.189,
+        "mean_pred_pmax": 0.9437,
+        "acc_3c": 0.3671,
+        "nll_3c": 5.5723,
+        "brier_nn": 0.5778,
+        "ece_nn": 0.5969,
+        "ece_3c": 0.5807,
+        "nonnull_auc": 0.6185,
+        "sign_auc": 0.7918
+      },
+      "u0_spearman_emu_raw_vs_true_mean": 0.0274,
+      "per_study": {
+        "QTD000434_ROSMAP_DLPFC": {
+          "raw": {
+            "n": 193.5333,
+            "n_nonnull": 182.3333,
+            "emp_nonnull_rate": 0.9421,
+            "mean_pred_pnn": 0.1396,
+            "mean_pred_pmax": 0.9543,
+            "acc_3c": 0.167,
+            "nll_3c": 7.7132,
+            "brier_nn": 0.7791,
+            "ece_nn": 0.8034,
+            "ece_3c": 0.7898,
+            "nonnull_auc": 0.5247,
+            "sign_auc": 0.7262
+          },
+          "Tout_cal": {
+            "n": 193.5333,
+            "n_nonnull": 182.3333,
+            "emp_nonnull_rate": 0.9421,
+            "mean_pred_pnn": 0.1672,
+            "mean_pred_pmax": 0.8977,
+            "acc_3c": 0.1643,
+            "nll_3c": 3.4813,
+            "brier_nn": 0.722,
+            "ece_nn": 0.7756,
+            "ece_3c": 0.7391,
+            "nonnull_auc": 0.5212,
+            "sign_auc": 0.7267
+          },
+          "diag_anc0_raw": {
+            "n": 193.5333,
+            "n_nonnull": 182.3333,
+            "emp_nonnull_rate": 0.9421,
+            "mean_pred_pnn": 0.1468,
+            "mean_pred_pmax": 0.9524,
+            "acc_3c": 0.1736,
+            "nll_3c": 7.7244,
+            "brier_nn": 0.771,
+            "ece_nn": 0.7968,
+            "ece_3c": 0.7837,
+            "nonnull_auc": 0.5282,
+            "sign_auc": 0.7283
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": 0.0801,
+          "spearman_mu_given_o_nn": 0.3338,
+          "mean_abs_mu_pred_nn": 0.1801,
+          "mean_abs_delta_true_nn": 0.2884
+        },
+        "QTD000181_GTEx_brain_hippocampus": {
+          "raw": {
+            "n": 57.5333,
+            "n_nonnull": 37.4,
+            "emp_nonnull_rate": 0.6509,
+            "mean_pred_pnn": 0.2845,
+            "mean_pred_pmax": 0.9197,
+            "acc_3c": 0.5767,
+            "nll_3c": 2.8702,
+            "brier_nn": 0.3552,
+            "ece_nn": 0.3839,
+            "ece_3c": 0.3604,
+            "nonnull_auc": 0.7785,
+            "sign_auc": 0.9399
+          },
+          "Tout_cal": {
+            "n": 57.5333,
+            "n_nonnull": 37.4,
+            "emp_nonnull_rate": 0.6509,
+            "mean_pred_pnn": 0.3072,
+            "mean_pred_pmax": 0.8323,
+            "acc_3c": 0.5714,
+            "nll_3c": 1.4363,
+            "brier_nn": 0.3155,
+            "ece_nn": 0.3561,
+            "ece_3c": 0.3122,
+            "nonnull_auc": 0.7765,
+            "sign_auc": 0.9437
+          },
+          "diag_anc0_raw": {
+            "n": 57.5333,
+            "n_nonnull": 37.4,
+            "emp_nonnull_rate": 0.6509,
+            "mean_pred_pnn": 0.296,
+            "mean_pred_pmax": 0.9186,
+            "acc_3c": 0.5873,
+            "nll_3c": 2.8669,
+            "brier_nn": 0.3456,
+            "ece_nn": 0.376,
+            "ece_3c": 0.3519,
+            "nonnull_auc": 0.7789,
+            "sign_auc": 0.9376
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": -0.0118,
+          "spearman_mu_given_o_nn": 0.1664,
+          "mean_abs_mu_pred_nn": 0.1923,
+          "mean_abs_delta_true_nn": 0.2631
+        },
+        "QTD000146_GTEx_brain_amygdala": {
+          "raw": {
+            "n": 52.4667,
+            "n_nonnull": 28.8,
+            "emp_nonnull_rate": 0.5493,
+            "mean_pred_pnn": 0.2862,
+            "mean_pred_pmax": 0.9229,
+            "acc_3c": 0.6556,
+            "nll_3c": 2.0588,
+            "brier_nn": 0.2763,
+            "ece_nn": 0.302,
+            "ece_3c": 0.2841,
+            "nonnull_auc": 0.8185,
+            "sign_auc": 0.9467
+          },
+          "Tout_cal": {
+            "n": 52.4667,
+            "n_nonnull": 28.8,
+            "emp_nonnull_rate": 0.5493,
+            "mean_pred_pnn": 0.3089,
+            "mean_pred_pmax": 0.8351,
+            "acc_3c": 0.6564,
+            "nll_3c": 1.0816,
+            "brier_nn": 0.2433,
+            "ece_nn": 0.2732,
+            "ece_3c": 0.2176,
+            "nonnull_auc": 0.8143,
+            "sign_auc": 0.9512
+          },
+          "diag_anc0_raw": {
+            "n": 52.4667,
+            "n_nonnull": 28.8,
+            "emp_nonnull_rate": 0.5493,
+            "mean_pred_pnn": 0.2968,
+            "mean_pred_pmax": 0.9228,
+            "acc_3c": 0.6643,
+            "nll_3c": 2.0671,
+            "brier_nn": 0.2688,
+            "ece_nn": 0.2929,
+            "ece_3c": 0.2786,
+            "nonnull_auc": 0.8185,
+            "sign_auc": 0.9467
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": -0.0723,
+          "spearman_mu_given_o_nn": 0.139,
+          "mean_abs_mu_pred_nn": 0.1882,
+          "mean_abs_delta_true_nn": 0.2635
+        },
+        "QTD000609_OneK1K_CD14_Mono": {
+          "raw": {
+            "n": 38.1333,
+            "n_nonnull": 14.3333,
+            "emp_nonnull_rate": 0.3779,
+            "mean_pred_pnn": 0.0931,
+            "mean_pred_pmax": 0.9655,
+            "acc_3c": 0.6173,
+            "nll_3c": 3.5604,
+            "brier_nn": 0.3713,
+            "ece_nn": 0.3806,
+            "ece_3c": 0.3703,
+            "nonnull_auc": 0.5714,
+            "sign_auc": 0.6482
+          },
+          "Tout_cal": {
+            "n": 38.1333,
+            "n_nonnull": 14.3333,
+            "emp_nonnull_rate": 0.3779,
+            "mean_pred_pnn": 0.1195,
+            "mean_pred_pmax": 0.9197,
+            "acc_3c": 0.6173,
+            "nll_3c": 1.596,
+            "brier_nn": 0.3444,
+            "ece_nn": 0.3551,
+            "ece_3c": 0.3418,
+            "nonnull_auc": 0.5717,
+            "sign_auc": 0.6525
+          },
+          "diag_anc0_raw": {
+            "n": 38.1333,
+            "n_nonnull": 14.3333,
+            "emp_nonnull_rate": 0.3779,
+            "mean_pred_pnn": 0.0961,
+            "mean_pred_pmax": 0.9654,
+            "acc_3c": 0.6111,
+            "nll_3c": 3.622,
+            "brier_nn": 0.3711,
+            "ece_nn": 0.3797,
+            "ece_3c": 0.3716,
+            "nonnull_auc": 0.5713,
+            "sign_auc": 0.6584
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": -0.0813,
+          "spearman_mu_given_o_nn": 0.2533,
+          "mean_abs_mu_pred_nn": 0.1675,
+          "mean_abs_delta_true_nn": 0.3027
+        }
+      }
+    },
+    "policy_aggregate": {
+      "entropy": {
+        "aussc_jaccard50_mean": 0.818,
+        "aussc_jaccard50_std": 0.1041,
+        "aussc_kendall50_mean": 0.7262,
+        "final_jaccard50_mean": 0.9593,
+        "final_precision50_2612_mean": 0.5307,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0933,
+        "final_top50_witness_precision_mean": 0.0138,
+        "cum_non_null_mean": 111.93,
+        "mean_p_nn_queried": null,
+        "mean_abs_true_shift_queried": 0.2163,
+        "rank_hist_cur_mean": {
+          "1-25": 13.33,
+          "26-40": 11.67,
+          "41-50": 10.8,
+          "51-60": 12.6,
+          "61-75": 18.2,
+          "76-100": 28.13,
+          "101-150": 41.47,
+          "151+": 13.8
+        },
+        "rank_hist_full_mean": {
+          "1-25": 21.07,
+          "26-40": 12.0,
+          "41-50": 7.33,
+          "51-60": 8.53,
+          "61-75": 11.47,
+          "76-100": 17.87,
+          "101-150": 30.47,
+          "151+": 41.27
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 21.87,
+          "QTD000181_GTEx_brain_hippocampus": 21.4,
+          "QTD000434_ROSMAP_DLPFC": 86.6,
+          "QTD000609_OneK1K_CD14_Mono": 20.13
+        },
+        "multi_edge_mean": {
+          "touched_genes": 113.1333,
+          "genes_1_edge": 84.0,
+          "genes_2_edges": 22.2,
+          "genes_3plus_edges": 6.9333,
+          "mean_edges_per_touched_gene": 1.3311,
+          "mean_u_deg_queried": 1.6449,
+          "boundary_35_65_touched": 20.6,
+          "boundary_35_65_multi_edge_frac": 0.287
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0133,
+            "signed_bias_cal_mean": -0.0439,
+            "abs_err_cal_mean": 0.0674,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0235,
+            "mu_tau_cal_mean": 0.0235,
+            "signed_bias_cal_mean": -0.0337,
+            "abs_err_cal_mean": 0.0553,
+            "abs_err_cur_mean": 0.0553
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0382,
+            "mu_tau_cal_mean": 0.0382,
+            "signed_bias_cal_mean": -0.019,
+            "abs_err_cal_mean": 0.0443,
+            "abs_err_cur_mean": 0.0443
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0456,
+            "mu_tau_cal_mean": 0.0456,
+            "signed_bias_cal_mean": -0.0116,
+            "abs_err_cal_mean": 0.0384,
+            "abs_err_cur_mean": 0.0384
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0477,
+            "mu_tau_cal_mean": 0.0477,
+            "signed_bias_cal_mean": -0.0096,
+            "abs_err_cal_mean": 0.0147,
+            "abs_err_cur_mean": 0.0147
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.7157,
+          0.812,
+          0.8626,
+          0.9333,
+          0.9593
+        ]
+      },
+      "ecsc_raw_taucal": {
+        "aussc_jaccard50_mean": 0.772,
+        "aussc_jaccard50_std": 0.1182,
+        "aussc_kendall50_mean": 0.7109,
+        "final_jaccard50_mean": 0.9106,
+        "final_precision50_2612_mean": 0.5267,
+        "final_clinical_hits_at_50_mean": 3.47,
+        "final_witness_precision_mean": 0.0844,
+        "final_top50_witness_precision_mean": 0.0156,
+        "cum_non_null_mean": 114.6,
+        "mean_p_nn_queried": 0.1896,
+        "mean_abs_true_shift_queried": 0.2134,
+        "rank_hist_cur_mean": {
+          "1-25": 19.53,
+          "26-40": 11.47,
+          "41-50": 9.4,
+          "51-60": 10.87,
+          "61-75": 13.0,
+          "76-100": 19.6,
+          "101-150": 29.27,
+          "151+": 36.87
+        },
+        "rank_hist_full_mean": {
+          "1-25": 24.4,
+          "26-40": 11.13,
+          "41-50": 6.4,
+          "51-60": 7.87,
+          "61-75": 9.87,
+          "76-100": 15.67,
+          "101-150": 23.73,
+          "151+": 50.93
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 22.4,
+          "QTD000181_GTEx_brain_hippocampus": 22.47,
+          "QTD000434_ROSMAP_DLPFC": 85.73,
+          "QTD000609_OneK1K_CD14_Mono": 19.4
+        },
+        "multi_edge_mean": {
+          "touched_genes": 113.8,
+          "genes_1_edge": 86.2667,
+          "genes_2_edges": 20.0667,
+          "genes_3plus_edges": 7.4667,
+          "mean_edges_per_touched_gene": 1.322,
+          "mean_u_deg_queried": 1.6147,
+          "boundary_35_65_touched": 19.8,
+          "boundary_35_65_multi_edge_frac": 0.2655
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0316,
+            "signed_bias_cal_mean": -0.0256,
+            "abs_err_cal_mean": 0.0677,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0246,
+            "mu_tau_cal_mean": 0.0262,
+            "signed_bias_cal_mean": -0.0311,
+            "abs_err_cal_mean": 0.0646,
+            "abs_err_cur_mean": 0.065
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0285,
+            "mu_tau_cal_mean": 0.0273,
+            "signed_bias_cal_mean": -0.03,
+            "abs_err_cal_mean": 0.0565,
+            "abs_err_cur_mean": 0.0564
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0246,
+            "mu_tau_cal_mean": 0.0247,
+            "signed_bias_cal_mean": -0.0326,
+            "abs_err_cal_mean": 0.0444,
+            "abs_err_cur_mean": 0.0444
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0243,
+            "mu_tau_cal_mean": 0.0243,
+            "signed_bias_cal_mean": -0.033,
+            "abs_err_cal_mean": 0.0387,
+            "abs_err_cur_mean": 0.0386
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6789,
+          0.7406,
+          0.8099,
+          0.8666,
+          0.9106
+        ]
+      },
+      "ecsc_raw_notau": {
+        "aussc_jaccard50_mean": 0.7709,
+        "aussc_jaccard50_std": 0.1201,
+        "aussc_kendall50_mean": 0.7089,
+        "final_jaccard50_mean": 0.9062,
+        "final_precision50_2612_mean": 0.528,
+        "final_clinical_hits_at_50_mean": 3.47,
+        "final_witness_precision_mean": 0.0898,
+        "final_top50_witness_precision_mean": 0.0151,
+        "cum_non_null_mean": 115.0,
+        "mean_p_nn_queried": 0.1895,
+        "mean_abs_true_shift_queried": 0.2118,
+        "rank_hist_cur_mean": {
+          "1-25": 19.47,
+          "26-40": 11.73,
+          "41-50": 9.33,
+          "51-60": 11.13,
+          "61-75": 12.87,
+          "76-100": 19.47,
+          "101-150": 28.6,
+          "151+": 37.4
+        },
+        "rank_hist_full_mean": {
+          "1-25": 24.6,
+          "26-40": 11.13,
+          "41-50": 6.33,
+          "51-60": 7.93,
+          "61-75": 9.67,
+          "76-100": 15.53,
+          "101-150": 22.93,
+          "151+": 51.87
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 22.2,
+          "QTD000181_GTEx_brain_hippocampus": 22.27,
+          "QTD000434_ROSMAP_DLPFC": 86.13,
+          "QTD000609_OneK1K_CD14_Mono": 19.4
+        },
+        "multi_edge_mean": {
+          "touched_genes": 113.8667,
+          "genes_1_edge": 86.6,
+          "genes_2_edges": 19.6667,
+          "genes_3plus_edges": 7.6,
+          "mean_edges_per_touched_gene": 1.3213,
+          "mean_u_deg_queried": 1.6165,
+          "boundary_35_65_touched": 19.7333,
+          "boundary_35_65_multi_edge_frac": 0.2657
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0133,
+            "signed_bias_cal_mean": -0.0439,
+            "abs_err_cal_mean": 0.0674,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0246,
+            "mu_tau_cal_mean": 0.0246,
+            "signed_bias_cal_mean": -0.0327,
+            "abs_err_cal_mean": 0.065,
+            "abs_err_cur_mean": 0.065
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0288,
+            "mu_tau_cal_mean": 0.0288,
+            "signed_bias_cal_mean": -0.0284,
+            "abs_err_cal_mean": 0.056,
+            "abs_err_cur_mean": 0.056
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0239,
+            "mu_tau_cal_mean": 0.0239,
+            "signed_bias_cal_mean": -0.0334,
+            "abs_err_cal_mean": 0.0451,
+            "abs_err_cur_mean": 0.0451
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0226,
+            "mu_tau_cal_mean": 0.0226,
+            "signed_bias_cal_mean": -0.0346,
+            "abs_err_cal_mean": 0.04,
+            "abs_err_cur_mean": 0.04
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6789,
+          0.7423,
+          0.8082,
+          0.8645,
+          0.9062
+        ]
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_jaccard50_mean": 0.8009,
+        "aussc_jaccard50_std": 0.1085,
+        "aussc_kendall50_mean": 0.7477,
+        "final_jaccard50_mean": 0.9446,
+        "final_precision50_2612_mean": 0.532,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0844,
+        "final_top50_witness_precision_mean": 0.0142,
+        "cum_non_null_mean": 114.0,
+        "mean_p_nn_queried": 0.1823,
+        "mean_abs_true_shift_queried": 0.2148,
+        "rank_hist_cur_mean": {
+          "1-25": 20.27,
+          "26-40": 12.0,
+          "41-50": 10.87,
+          "51-60": 11.47,
+          "61-75": 15.73,
+          "76-100": 20.8,
+          "101-150": 30.33,
+          "151+": 28.53
+        },
+        "rank_hist_full_mean": {
+          "1-25": 25.4,
+          "26-40": 11.8,
+          "41-50": 7.0,
+          "51-60": 8.0,
+          "61-75": 10.73,
+          "76-100": 16.67,
+          "101-150": 25.53,
+          "151+": 44.87
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 21.53,
+          "QTD000181_GTEx_brain_hippocampus": 21.6,
+          "QTD000434_ROSMAP_DLPFC": 87.13,
+          "QTD000609_OneK1K_CD14_Mono": 19.73
+        },
+        "multi_edge_mean": {
+          "touched_genes": 115.4667,
+          "genes_1_edge": 88.1333,
+          "genes_2_edges": 21.0,
+          "genes_3plus_edges": 6.3333,
+          "mean_edges_per_touched_gene": 1.3019,
+          "mean_u_deg_queried": 1.5703,
+          "boundary_35_65_touched": 20.6,
+          "boundary_35_65_multi_edge_frac": 0.2712
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.028,
+            "signed_bias_cal_mean": -0.0292,
+            "abs_err_cal_mean": 0.0659,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0176,
+            "mu_tau_cal_mean": 0.0216,
+            "signed_bias_cal_mean": -0.0357,
+            "abs_err_cal_mean": 0.0593,
+            "abs_err_cur_mean": 0.0621
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0148,
+            "mu_tau_cal_mean": 0.0176,
+            "signed_bias_cal_mean": -0.0396,
+            "abs_err_cal_mean": 0.0549,
+            "abs_err_cur_mean": 0.0566
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0214,
+            "mu_tau_cal_mean": 0.0275,
+            "signed_bias_cal_mean": -0.0297,
+            "abs_err_cal_mean": 0.0336,
+            "abs_err_cur_mean": 0.0399
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0209,
+            "mu_tau_cal_mean": 0.0231,
+            "signed_bias_cal_mean": -0.0342,
+            "abs_err_cal_mean": 0.0352,
+            "abs_err_cur_mean": 0.0364
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.7032,
+          0.7759,
+          0.8539,
+          0.9031,
+          0.9446
+        ]
+      },
+      "ecsc_Tout_notau": {
+        "aussc_jaccard50_mean": 0.8017,
+        "aussc_jaccard50_std": 0.1078,
+        "aussc_kendall50_mean": 0.7476,
+        "final_jaccard50_mean": 0.9448,
+        "final_precision50_2612_mean": 0.5293,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0831,
+        "final_top50_witness_precision_mean": 0.0142,
+        "cum_non_null_mean": 113.87,
+        "mean_p_nn_queried": 0.1847,
+        "mean_abs_true_shift_queried": 0.215,
+        "rank_hist_cur_mean": {
+          "1-25": 20.53,
+          "26-40": 11.8,
+          "41-50": 11.4,
+          "51-60": 11.47,
+          "61-75": 15.27,
+          "76-100": 20.27,
+          "101-150": 30.6,
+          "151+": 28.67
+        },
+        "rank_hist_full_mean": {
+          "1-25": 25.47,
+          "26-40": 11.73,
+          "41-50": 7.2,
+          "51-60": 8.0,
+          "61-75": 10.47,
+          "76-100": 16.67,
+          "101-150": 25.47,
+          "151+": 45.0
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 21.73,
+          "QTD000181_GTEx_brain_hippocampus": 21.4,
+          "QTD000434_ROSMAP_DLPFC": 86.47,
+          "QTD000609_OneK1K_CD14_Mono": 20.4
+        },
+        "multi_edge_mean": {
+          "touched_genes": 114.6,
+          "genes_1_edge": 86.5333,
+          "genes_2_edges": 21.6667,
+          "genes_3plus_edges": 6.4,
+          "mean_edges_per_touched_gene": 1.3122,
+          "mean_u_deg_queried": 1.5735,
+          "boundary_35_65_touched": 20.5333,
+          "boundary_35_65_multi_edge_frac": 0.2687
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0133,
+            "signed_bias_cal_mean": -0.0439,
+            "abs_err_cal_mean": 0.0674,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0195,
+            "mu_tau_cal_mean": 0.0195,
+            "signed_bias_cal_mean": -0.0377,
+            "abs_err_cal_mean": 0.0629,
+            "abs_err_cur_mean": 0.0629
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0164,
+            "mu_tau_cal_mean": 0.0164,
+            "signed_bias_cal_mean": -0.0408,
+            "abs_err_cal_mean": 0.0553,
+            "abs_err_cur_mean": 0.0553
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0201,
+            "mu_tau_cal_mean": 0.0201,
+            "signed_bias_cal_mean": -0.0372,
+            "abs_err_cal_mean": 0.0401,
+            "abs_err_cur_mean": 0.0401
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0246,
+            "mu_tau_cal_mean": 0.0246,
+            "signed_bias_cal_mean": -0.0327,
+            "abs_err_cal_mean": 0.0327,
+            "abs_err_cur_mean": 0.0327
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6934,
+          0.776,
+          0.8606,
+          0.9107,
+          0.9448
+        ]
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_jaccard50_mean": 0.8157,
+        "aussc_jaccard50_std": 0.11,
+        "aussc_kendall50_mean": 0.7561,
+        "final_jaccard50_mean": 0.9404,
+        "final_precision50_2612_mean": 0.5307,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0849,
+        "final_top50_witness_precision_mean": 0.0151,
+        "cum_non_null_mean": 111.47,
+        "mean_p_nn_queried": 0.1908,
+        "mean_abs_true_shift_queried": 0.2128,
+        "rank_hist_cur_mean": {
+          "1-25": 19.6,
+          "26-40": 13.67,
+          "41-50": 11.53,
+          "51-60": 10.8,
+          "61-75": 14.6,
+          "76-100": 20.93,
+          "101-150": 32.73,
+          "151+": 26.13
+        },
+        "rank_hist_full_mean": {
+          "1-25": 24.0,
+          "26-40": 11.93,
+          "41-50": 7.2,
+          "51-60": 8.2,
+          "61-75": 11.13,
+          "76-100": 17.67,
+          "101-150": 27.13,
+          "151+": 42.73
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 20.53,
+          "QTD000181_GTEx_brain_hippocampus": 20.93,
+          "QTD000434_ROSMAP_DLPFC": 86.8,
+          "QTD000609_OneK1K_CD14_Mono": 21.73
+        },
+        "multi_edge_mean": {
+          "touched_genes": 117.6667,
+          "genes_1_edge": 90.9333,
+          "genes_2_edges": 21.7333,
+          "genes_3plus_edges": 5.0,
+          "mean_edges_per_touched_gene": 1.2773,
+          "mean_u_deg_queried": 1.4767,
+          "boundary_35_65_touched": 20.6,
+          "boundary_35_65_multi_edge_frac": 0.2751
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0203,
+            "signed_bias_cal_mean": -0.0369,
+            "abs_err_cal_mean": 0.0666,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0063,
+            "mu_tau_cal_mean": 0.0133,
+            "signed_bias_cal_mean": -0.0439,
+            "abs_err_cal_mean": 0.0611,
+            "abs_err_cur_mean": 0.0586
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0117,
+            "mu_tau_cal_mean": 0.0184,
+            "signed_bias_cal_mean": -0.0389,
+            "abs_err_cal_mean": 0.0513,
+            "abs_err_cur_mean": 0.0509
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0172,
+            "mu_tau_cal_mean": 0.0219,
+            "signed_bias_cal_mean": -0.0353,
+            "abs_err_cal_mean": 0.0425,
+            "abs_err_cur_mean": 0.0433
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0302,
+            "mu_tau_cal_mean": 0.0332,
+            "signed_bias_cal_mean": -0.024,
+            "abs_err_cal_mean": 0.0315,
+            "abs_err_cur_mean": 0.0289
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.7372,
+          0.8073,
+          0.8711,
+          0.9131,
+          0.9404
+        ]
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_jaccard50_mean": 0.7639,
+        "aussc_jaccard50_std": 0.1215,
+        "aussc_kendall50_mean": 0.7023,
+        "final_jaccard50_mean": 0.9054,
+        "final_precision50_2612_mean": 0.5267,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0831,
+        "final_top50_witness_precision_mean": 0.0147,
+        "cum_non_null_mean": 117.67,
+        "mean_p_nn_queried": 0.2496,
+        "mean_abs_true_shift_queried": 0.2174,
+        "rank_hist_cur_mean": {
+          "1-25": 19.2,
+          "26-40": 10.73,
+          "41-50": 9.47,
+          "51-60": 10.27,
+          "61-75": 12.67,
+          "76-100": 18.07,
+          "101-150": 26.4,
+          "151+": 43.2
+        },
+        "rank_hist_full_mean": {
+          "1-25": 24.87,
+          "26-40": 11.2,
+          "41-50": 6.2,
+          "51-60": 7.2,
+          "61-75": 9.47,
+          "76-100": 14.53,
+          "101-150": 21.73,
+          "151+": 54.8
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 24.93,
+          "QTD000181_GTEx_brain_hippocampus": 24.47,
+          "QTD000434_ROSMAP_DLPFC": 82.47,
+          "QTD000609_OneK1K_CD14_Mono": 18.13
+        },
+        "multi_edge_mean": {
+          "touched_genes": 109.8,
+          "genes_1_edge": 80.6,
+          "genes_2_edges": 19.6667,
+          "genes_3plus_edges": 9.5333,
+          "mean_edges_per_touched_gene": 1.3715,
+          "mean_u_deg_queried": 1.7173,
+          "boundary_35_65_touched": 19.4667,
+          "boundary_35_65_multi_edge_frac": 0.2585
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0316,
+            "signed_bias_cal_mean": -0.0256,
+            "abs_err_cal_mean": 0.0677,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0286,
+            "mu_tau_cal_mean": 0.0293,
+            "signed_bias_cal_mean": -0.0279,
+            "abs_err_cal_mean": 0.0659,
+            "abs_err_cur_mean": 0.0658
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.031,
+            "mu_tau_cal_mean": 0.031,
+            "signed_bias_cal_mean": -0.0262,
+            "abs_err_cal_mean": 0.0551,
+            "abs_err_cur_mean": 0.0559
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0291,
+            "mu_tau_cal_mean": 0.0299,
+            "signed_bias_cal_mean": -0.0274,
+            "abs_err_cal_mean": 0.0508,
+            "abs_err_cur_mean": 0.0512
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0255,
+            "mu_tau_cal_mean": 0.0256,
+            "signed_bias_cal_mean": -0.0316,
+            "abs_err_cal_mean": 0.0396,
+            "abs_err_cur_mean": 0.0397
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6764,
+          0.7325,
+          0.7877,
+          0.8565,
+          0.9054
+        ]
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_jaccard50_mean": 0.7976,
+        "aussc_jaccard50_std": 0.1117,
+        "aussc_kendall50_mean": 0.7435,
+        "final_jaccard50_mean": 0.95,
+        "final_precision50_2612_mean": 0.5267,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0773,
+        "final_top50_witness_precision_mean": 0.0142,
+        "cum_non_null_mean": 115.93,
+        "mean_p_nn_queried": 0.232,
+        "mean_abs_true_shift_queried": 0.218,
+        "rank_hist_cur_mean": {
+          "1-25": 20.87,
+          "26-40": 12.33,
+          "41-50": 10.33,
+          "51-60": 11.4,
+          "61-75": 14.6,
+          "76-100": 19.47,
+          "101-150": 26.87,
+          "151+": 34.13
+        },
+        "rank_hist_full_mean": {
+          "1-25": 26.33,
+          "26-40": 11.87,
+          "41-50": 7.07,
+          "51-60": 7.67,
+          "61-75": 10.47,
+          "76-100": 16.4,
+          "101-150": 23.13,
+          "151+": 47.07
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 23.87,
+          "QTD000181_GTEx_brain_hippocampus": 23.87,
+          "QTD000434_ROSMAP_DLPFC": 82.93,
+          "QTD000609_OneK1K_CD14_Mono": 19.33
+        },
+        "multi_edge_mean": {
+          "touched_genes": 111.0,
+          "genes_1_edge": 81.1333,
+          "genes_2_edges": 21.7333,
+          "genes_3plus_edges": 8.1333,
+          "mean_edges_per_touched_gene": 1.3551,
+          "mean_u_deg_queried": 1.6569,
+          "boundary_35_65_touched": 20.5333,
+          "boundary_35_65_multi_edge_frac": 0.266
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.028,
+            "signed_bias_cal_mean": -0.0292,
+            "abs_err_cal_mean": 0.0659,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0227,
+            "mu_tau_cal_mean": 0.0252,
+            "signed_bias_cal_mean": -0.0321,
+            "abs_err_cal_mean": 0.0625,
+            "abs_err_cur_mean": 0.0656
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.018,
+            "mu_tau_cal_mean": 0.0196,
+            "signed_bias_cal_mean": -0.0376,
+            "abs_err_cal_mean": 0.0533,
+            "abs_err_cur_mean": 0.0536
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0208,
+            "mu_tau_cal_mean": 0.0247,
+            "signed_bias_cal_mean": -0.0325,
+            "abs_err_cal_mean": 0.0409,
+            "abs_err_cur_mean": 0.0419
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0259,
+            "mu_tau_cal_mean": 0.0268,
+            "signed_bias_cal_mean": -0.0304,
+            "abs_err_cal_mean": 0.0322,
+            "abs_err_cur_mean": 0.0329
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6846,
+          0.7797,
+          0.8467,
+          0.8993,
+          0.95
+        ]
+      },
+      "ecsc_Tout_remvar_notau": {
+        "aussc_jaccard50_mean": 0.7986,
+        "aussc_jaccard50_std": 0.109,
+        "aussc_kendall50_mean": 0.7432,
+        "final_jaccard50_mean": 0.9521,
+        "final_precision50_2612_mean": 0.528,
+        "final_clinical_hits_at_50_mean": 3.53,
+        "final_witness_precision_mean": 0.0787,
+        "final_top50_witness_precision_mean": 0.0142,
+        "cum_non_null_mean": 116.07,
+        "mean_p_nn_queried": 0.2353,
+        "mean_abs_true_shift_queried": 0.2183,
+        "rank_hist_cur_mean": {
+          "1-25": 20.4,
+          "26-40": 12.53,
+          "41-50": 10.6,
+          "51-60": 11.33,
+          "61-75": 14.4,
+          "76-100": 19.8,
+          "101-150": 26.47,
+          "151+": 34.47
+        },
+        "rank_hist_full_mean": {
+          "1-25": 26.2,
+          "26-40": 11.93,
+          "41-50": 7.13,
+          "51-60": 7.6,
+          "61-75": 10.33,
+          "76-100": 16.27,
+          "101-150": 23.13,
+          "151+": 47.4
+        },
+        "queries_by_tissue_mean": {
+          "QTD000146_GTEx_brain_amygdala": 24.6,
+          "QTD000181_GTEx_brain_hippocampus": 23.87,
+          "QTD000434_ROSMAP_DLPFC": 81.87,
+          "QTD000609_OneK1K_CD14_Mono": 19.67
+        },
+        "multi_edge_mean": {
+          "touched_genes": 110.7333,
+          "genes_1_edge": 80.8,
+          "genes_2_edges": 21.6667,
+          "genes_3plus_edges": 8.2667,
+          "mean_edges_per_touched_gene": 1.3577,
+          "mean_u_deg_queried": 1.6661,
+          "boundary_35_65_touched": 20.4667,
+          "boundary_35_65_multi_edge_frac": 0.2664
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0133,
+            "mu_tau_cal_mean": 0.0133,
+            "signed_bias_cal_mean": -0.0439,
+            "abs_err_cal_mean": 0.0674,
+            "abs_err_cur_mean": 0.0674
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0257,
+            "mu_tau_cal_mean": 0.0257,
+            "signed_bias_cal_mean": -0.0315,
+            "abs_err_cal_mean": 0.0616,
+            "abs_err_cur_mean": 0.0616
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0186,
+            "mu_tau_cal_mean": 0.0186,
+            "signed_bias_cal_mean": -0.0386,
+            "abs_err_cal_mean": 0.0533,
+            "abs_err_cur_mean": 0.0533
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.0245,
+            "mu_tau_cal_mean": 0.0245,
+            "signed_bias_cal_mean": -0.0327,
+            "abs_err_cal_mean": 0.0376,
+            "abs_err_cur_mean": 0.0376
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.0572,
+            "tau_k_0_mean": 0.025,
+            "mu_tau_cal_mean": 0.025,
+            "signed_bias_cal_mean": -0.0322,
+            "abs_err_cal_mean": 0.033,
+            "abs_err_cur_mean": 0.033
+          }
+        ],
+        "round_jaccard_mean": [
+          0.625,
+          0.6884,
+          0.7725,
+          0.8526,
+          0.9008,
+          0.9521
+        ]
+      }
+    },
+    "paired_vs_entropy": {
+      "ecsc_raw_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.046,
+          "ci95_lo": -0.076,
+          "ci95_hi": -0.0169,
+          "wtl": "4/0/11",
+          "wilcoxon_p": 0.012451
+        },
+        "final_j50": {
+          "mean_diff": -0.0486,
+          "ci95_lo": -0.0817,
+          "ci95_hi": -0.0196,
+          "wtl": "0/7/8",
+          "wilcoxon_p": 0.011412
+        },
+        "t50w": {
+          "mean_diff": 0.0018,
+          "ci95_lo": -0.0004,
+          "ci95_hi": 0.004,
+          "wtl": "4/10/1",
+          "wilcoxon_p": 0.157299
+        }
+      },
+      "ecsc_raw_notau": {
+        "aussc_j50": {
+          "mean_diff": -0.0471,
+          "ci95_lo": -0.0772,
+          "ci95_hi": -0.0177,
+          "wtl": "4/0/11",
+          "wilcoxon_p": 0.012451
+        },
+        "final_j50": {
+          "mean_diff": -0.0531,
+          "ci95_lo": -0.0863,
+          "ci95_hi": -0.0224,
+          "wtl": "0/7/8",
+          "wilcoxon_p": 0.011514
+        },
+        "t50w": {
+          "mean_diff": 0.0013,
+          "ci95_lo": -0.0009,
+          "ci95_hi": 0.004,
+          "wtl": "4/9/2",
+          "wilcoxon_p": 0.195668
+        }
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0171,
+          "ci95_lo": -0.0382,
+          "ci95_hi": 0.0039,
+          "wtl": "5/0/10",
+          "wilcoxon_p": 0.187622
+        },
+        "final_j50": {
+          "mean_diff": -0.0147,
+          "ci95_lo": -0.0265,
+          "ci95_hi": -0.0022,
+          "wtl": "1/7/7",
+          "wilcoxon_p": 0.12072
+        },
+        "t50w": {
+          "mean_diff": 0.0004,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.0022,
+          "wtl": "3/10/2",
+          "wilcoxon_p": 0.654721
+        }
+      },
+      "ecsc_Tout_notau": {
+        "aussc_j50": {
+          "mean_diff": -0.0162,
+          "ci95_lo": -0.0365,
+          "ci95_hi": 0.0045,
+          "wtl": "3/2/10",
+          "wilcoxon_p": 0.132957
+        },
+        "final_j50": {
+          "mean_diff": -0.0144,
+          "ci95_lo": -0.0291,
+          "ci95_hi": 0.0004,
+          "wtl": "2/6/7",
+          "wilcoxon_p": 0.170043
+        },
+        "t50w": {
+          "mean_diff": 0.0004,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.0022,
+          "wtl": "3/10/2",
+          "wilcoxon_p": 0.654721
+        }
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0023,
+          "ci95_lo": -0.0191,
+          "ci95_hi": 0.0143,
+          "wtl": "6/0/9",
+          "wilcoxon_p": 0.842398
+        },
+        "final_j50": {
+          "mean_diff": -0.0189,
+          "ci95_lo": -0.0353,
+          "ci95_hi": -0.005,
+          "wtl": "0/10/5",
+          "wilcoxon_p": 0.043114
+        },
+        "t50w": {
+          "mean_diff": 0.0013,
+          "ci95_lo": -0.0004,
+          "ci95_hi": 0.0031,
+          "wtl": "4/10/1",
+          "wilcoxon_p": 0.257899
+        }
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0541,
+          "ci95_lo": -0.0881,
+          "ci95_hi": -0.02,
+          "wtl": "3/0/12",
+          "wilcoxon_p": 0.012451
+        },
+        "final_j50": {
+          "mean_diff": -0.0538,
+          "ci95_lo": -0.1006,
+          "ci95_hi": -0.0084,
+          "wtl": "2/5/8",
+          "wilcoxon_p": 0.059171
+        },
+        "t50w": {
+          "mean_diff": 0.0009,
+          "ci95_lo": -0.0018,
+          "ci95_hi": 0.0036,
+          "wtl": "4/8/3",
+          "wilcoxon_p": 0.263199
+        }
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0204,
+          "ci95_lo": -0.0447,
+          "ci95_hi": 0.0045,
+          "wtl": "3/2/10",
+          "wilcoxon_p": 0.132957
+        },
+        "final_j50": {
+          "mean_diff": -0.0093,
+          "ci95_lo": -0.0338,
+          "ci95_hi": 0.0155,
+          "wtl": "3/7/5",
+          "wilcoxon_p": 0.527089
+        },
+        "t50w": {
+          "mean_diff": 0.0004,
+          "ci95_lo": -0.0018,
+          "ci95_hi": 0.0027,
+          "wtl": "4/8/3",
+          "wilcoxon_p": 0.66039
+        }
+      },
+      "ecsc_Tout_remvar_notau": {
+        "aussc_j50": {
+          "mean_diff": -0.0194,
+          "ci95_lo": -0.0432,
+          "ci95_hi": 0.0045,
+          "wtl": "4/2/9",
+          "wilcoxon_p": 0.151831
+        },
+        "final_j50": {
+          "mean_diff": -0.0072,
+          "ci95_lo": -0.0317,
+          "ci95_hi": 0.0159,
+          "wtl": "5/5/5",
+          "wilcoxon_p": 0.473805
+        },
+        "t50w": {
+          "mean_diff": 0.0004,
+          "ci95_lo": -0.0018,
+          "ci95_hi": 0.0027,
+          "wtl": "4/8/3",
+          "wilcoxon_p": 0.66039
+        }
+      }
+    },
+    "paired_vs_ecsc_raw_taucal": {
+      "entropy": {
+        "aussc_j50": {
+          "mean_diff": 0.046,
+          "ci95_lo": 0.0169,
+          "ci95_hi": 0.076,
+          "wtl": "11/0/4",
+          "wilcoxon_p": 0.012451
+        },
+        "final_j50": {
+          "mean_diff": 0.0486,
+          "ci95_lo": 0.0196,
+          "ci95_hi": 0.0817,
+          "wtl": "8/7/0",
+          "wilcoxon_p": 0.011412
+        },
+        "t50w": {
+          "mean_diff": -0.0018,
+          "ci95_lo": -0.004,
+          "ci95_hi": 0.0004,
+          "wtl": "1/10/4",
+          "wilcoxon_p": 0.157299
+        }
+      },
+      "ecsc_raw_notau": {
+        "aussc_j50": {
+          "mean_diff": -0.0011,
+          "ci95_lo": -0.0033,
+          "ci95_hi": 0.0005,
+          "wtl": "1/12/2",
+          "wilcoxon_p": 0.285049
+        },
+        "final_j50": {
+          "mean_diff": -0.0044,
+          "ci95_lo": -0.0132,
+          "ci95_hi": 0.0,
+          "wtl": "0/14/1",
+          "wilcoxon_p": 0.317311
+        },
+        "t50w": {
+          "mean_diff": -0.0004,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.0,
+          "wtl": "0/14/1",
+          "wilcoxon_p": 0.317311
+        }
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0289,
+          "ci95_lo": 0.0151,
+          "ci95_hi": 0.0433,
+          "wtl": "14/0/1",
+          "wilcoxon_p": 0.000854
+        },
+        "final_j50": {
+          "mean_diff": 0.0339,
+          "ci95_lo": 0.0074,
+          "ci95_hi": 0.064,
+          "wtl": "5/9/1",
+          "wilcoxon_p": 0.046399
+        },
+        "t50w": {
+          "mean_diff": -0.0013,
+          "ci95_lo": -0.0035,
+          "ci95_hi": 0.0,
+          "wtl": "0/13/2",
+          "wilcoxon_p": 0.179712
+        }
+      },
+      "ecsc_Tout_notau": {
+        "aussc_j50": {
+          "mean_diff": 0.0298,
+          "ci95_lo": 0.0153,
+          "ci95_hi": 0.0459,
+          "wtl": "14/0/1",
+          "wilcoxon_p": 0.000854
+        },
+        "final_j50": {
+          "mean_diff": 0.0342,
+          "ci95_lo": 0.0058,
+          "ci95_hi": 0.065,
+          "wtl": "6/7/2",
+          "wilcoxon_p": 0.035692
+        },
+        "t50w": {
+          "mean_diff": -0.0013,
+          "ci95_lo": -0.0035,
+          "ci95_hi": 0.0,
+          "wtl": "0/13/2",
+          "wilcoxon_p": 0.179712
+        }
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0437,
+          "ci95_lo": 0.0194,
+          "ci95_hi": 0.0693,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.004272
+        },
+        "final_j50": {
+          "mean_diff": 0.0298,
+          "ci95_lo": -0.001,
+          "ci95_hi": 0.0636,
+          "wtl": "6/6/3",
+          "wilcoxon_p": 0.085556
+        },
+        "t50w": {
+          "mean_diff": -0.0004,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.0,
+          "wtl": "0/14/1",
+          "wilcoxon_p": 0.317311
+        }
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.008,
+          "ci95_lo": -0.0146,
+          "ci95_hi": -0.0011,
+          "wtl": "2/0/13",
+          "wilcoxon_p": 0.047913
+        },
+        "final_j50": {
+          "mean_diff": -0.0052,
+          "ci95_lo": -0.0262,
+          "ci95_hi": 0.0165,
+          "wtl": "2/9/4",
+          "wilcoxon_p": 0.753152
+        },
+        "t50w": {
+          "mean_diff": -0.0009,
+          "ci95_lo": -0.0022,
+          "ci95_hi": 0.0,
+          "wtl": "0/13/2",
+          "wilcoxon_p": 0.179712
+        }
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0256,
+          "ci95_lo": 0.0165,
+          "ci95_hi": 0.035,
+          "wtl": "14/0/1",
+          "wilcoxon_p": 0.000305
+        },
+        "final_j50": {
+          "mean_diff": 0.0394,
+          "ci95_lo": 0.0127,
+          "ci95_hi": 0.0666,
+          "wtl": "8/6/1",
+          "wilcoxon_p": 0.014978
+        },
+        "t50w": {
+          "mean_diff": -0.0013,
+          "ci95_lo": -0.0027,
+          "ci95_hi": 0.0,
+          "wtl": "0/12/3",
+          "wilcoxon_p": 0.10247
+        }
+      },
+      "ecsc_Tout_remvar_notau": {
+        "aussc_j50": {
+          "mean_diff": 0.0266,
+          "ci95_lo": 0.0178,
+          "ci95_hi": 0.0363,
+          "wtl": "15/0/0",
+          "wilcoxon_p": 6.1e-05
+        },
+        "final_j50": {
+          "mean_diff": 0.0415,
+          "ci95_lo": 0.0181,
+          "ci95_hi": 0.0665,
+          "wtl": "9/5/1",
+          "wilcoxon_p": 0.006802
+        },
+        "t50w": {
+          "mean_diff": -0.0013,
+          "ci95_lo": -0.0027,
+          "ci95_hi": 0.0,
+          "wtl": "0/12/3",
+          "wilcoxon_p": 0.10247
+        }
+      }
+    }
+  },
+  "t2d": {
+    "disease": "t2d",
+    "num_seeds": 15,
+    "elapsed_sec": 948.5,
+    "peak_vram_gb": 0.2668,
+    "loto_summary": {
+      "T_out_loto_mean": 6.9154,
+      "T_out_loto_std": 1.124,
+      "T_out_loto_min": 5.5633,
+      "T_out_loto_max": 10.2856,
+      "T_out_masked16_mean": 6.9781,
+      "plain_before": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.7621,
+        "mean_pred_pmax": 0.7732,
+        "acc_3c": 0.4524,
+        "nll_3c": 1.7279,
+        "brier_nn": 0.272,
+        "ece_nn": 0.2255,
+        "ece_3c": 0.3211,
+        "nonnull_auc": 0.545,
+        "sign_auc": 0.6742
+      },
+      "plain_after": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.6867,
+        "mean_pred_pmax": 0.4298,
+        "acc_3c": 0.4524,
+        "nll_3c": 1.0656,
+        "brier_nn": 0.2092,
+        "ece_nn": 0.0564,
+        "ece_3c": 0.028,
+        "nonnull_auc": 0.5251,
+        "sign_auc": 0.6742
+      },
+      "masked16_before": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.763,
+        "mean_pred_pmax": 0.7734,
+        "acc_3c": 0.4523,
+        "nll_3c": 1.7299,
+        "brier_nn": 0.2719,
+        "ece_nn": 0.2256,
+        "ece_3c": 0.3213,
+        "nonnull_auc": 0.5443,
+        "sign_auc": 0.6742
+      },
+      "masked16_after": {
+        "n": 4571.0,
+        "n_nonnull": 3200.0,
+        "emp_nonnull_rate": 0.7001,
+        "mean_pred_pnn": 0.687,
+        "mean_pred_pmax": 0.4295,
+        "acc_3c": 0.4523,
+        "nll_3c": 1.0657,
+        "brier_nn": 0.2092,
+        "ece_nn": 0.057,
+        "ece_3c": 0.0281,
+        "nonnull_auc": 0.5245,
+        "sign_auc": 0.6742
+      },
+      "obs_tissue_names": [
+        "QTD000116_GTEx_v10_adipose",
+        "QTD000356_GTEx_v10_blood",
+        "QTD000090_FUSION_adipose",
+        "QTD000554_van_de_Bunt_islet"
+      ],
+      "per_obs_tissue_plain_raw": {
+        "QTD000116_GTEx_v10_adipose": {
+          "n": 1437.9333,
+          "n_nonnull": 1285.6,
+          "emp_nonnull_rate": 0.8941,
+          "mean_pred_pnn": 0.7565,
+          "mean_pred_pmax": 0.7769,
+          "acc_3c": 0.5053,
+          "nll_3c": 1.636,
+          "brier_nn": 0.1635,
+          "ece_nn": 0.1751,
+          "ece_3c": 0.2735,
+          "nonnull_auc": 0.6009,
+          "sign_auc": 0.6517
+        },
+        "QTD000356_GTEx_v10_blood": {
+          "n": 1247.5333,
+          "n_nonnull": 961.9333,
+          "emp_nonnull_rate": 0.7711,
+          "mean_pred_pnn": 0.6562,
+          "mean_pred_pmax": 0.7298,
+          "acc_3c": 0.4156,
+          "nll_3c": 1.6023,
+          "brier_nn": 0.2695,
+          "ece_nn": 0.2482,
+          "ece_3c": 0.315,
+          "nonnull_auc": 0.5312,
+          "sign_auc": 0.6456
+        },
+        "QTD000090_FUSION_adipose": {
+          "n": 1195.4667,
+          "n_nonnull": 893.1333,
+          "emp_nonnull_rate": 0.7471,
+          "mean_pred_pnn": 0.8954,
+          "mean_pred_pmax": 0.8474,
+          "acc_3c": 0.5291,
+          "nll_3c": 1.7368,
+          "brier_nn": 0.2279,
+          "ece_nn": 0.2031,
+          "ece_3c": 0.319,
+          "nonnull_auc": 0.5605,
+          "sign_auc": 0.7328
+        },
+        "QTD000554_van_de_Bunt_islet": {
+          "n": 690.0667,
+          "n_nonnull": 59.3333,
+          "emp_nonnull_rate": 0.086,
+          "mean_pred_pnn": 0.7331,
+          "mean_pred_pmax": 0.7154,
+          "acc_3c": 0.2763,
+          "nll_3c": 2.1316,
+          "brier_nn": 0.5786,
+          "ece_nn": 0.6535,
+          "ece_3c": 0.4399,
+          "nonnull_auc": 0.5694,
+          "sign_auc": 0.7359
+        }
+      },
+      "shortcut_diag": {
+        "xv_pos_neg_mean_l2_mean": 0.7567,
+        "xv_mask_effect_l2_mean": 2.7697,
+        "pos_t_dist_mean": {
+          "QTD000116_GTEx_v10_adipose": 1285.6,
+          "QTD000356_GTEx_v10_blood": 961.9,
+          "QTD000090_FUSION_adipose": 893.1,
+          "QTD000554_van_de_Bunt_islet": 59.3
+        },
+        "neg_t_dist_mean": {
+          "QTD000116_GTEx_v10_adipose": 152.3,
+          "QTD000356_GTEx_v10_blood": 285.6,
+          "QTD000090_FUSION_adipose": 302.3,
+          "QTD000554_van_de_Bunt_islet": 630.7
+        },
+        "sample_s42_top_xv_nn_corrs": [
+          {
+            "dim": 51,
+            "r": 0.1454
+          },
+          {
+            "dim": 23,
+            "r": 0.1055
+          },
+          {
+            "dim": 22,
+            "r": 0.104
+          },
+          {
+            "dim": 17,
+            "r": 0.0993
+          },
+          {
+            "dim": 72,
+            "r": 0.0823
+          }
+        ]
+      }
+    },
+    "u0_calibration_audit": {
+      "obs_val_raw": {
+        "n": 1143.0,
+        "n_nonnull": 800.0,
+        "emp_nonnull_rate": 0.6999,
+        "mean_pred_pnn": 0.6865,
+        "mean_pred_pmax": 0.6832,
+        "acc_3c": 0.634,
+        "nll_3c": 0.843,
+        "brier_nn": 0.1309,
+        "ece_nn": 0.036,
+        "ece_3c": 0.0549,
+        "nonnull_auc": 0.8236,
+        "sign_auc": 0.7643
+      },
+      "obs_val_Tout": {
+        "n": 1143.0,
+        "n_nonnull": 800.0,
+        "emp_nonnull_rate": 0.6999,
+        "mean_pred_pnn": 0.66,
+        "mean_pred_pmax": 0.4046,
+        "acc_3c": 0.6343,
+        "nll_3c": 0.9834,
+        "brier_nn": 0.1728,
+        "ece_nn": 0.1748,
+        "ece_3c": 0.2298,
+        "nonnull_auc": 0.8204,
+        "sign_auc": 0.7639
+      },
+      "u0_all_raw": {
+        "n": 1154.2667,
+        "n_nonnull": 887.8667,
+        "emp_nonnull_rate": 0.7692,
+        "mean_pred_pnn": 0.5403,
+        "mean_pred_pmax": 0.6801,
+        "acc_3c": 0.4439,
+        "nll_3c": 1.2828,
+        "brier_nn": 0.2432,
+        "ece_nn": 0.2409,
+        "ece_3c": 0.2365,
+        "nonnull_auc": 0.6961,
+        "sign_auc": 0.7027
+      },
+      "u0_all_Tout": {
+        "n": 1154.2667,
+        "n_nonnull": 887.8667,
+        "emp_nonnull_rate": 0.7692,
+        "mean_pred_pnn": 0.6313,
+        "mean_pred_pmax": 0.4067,
+        "acc_3c": 0.4437,
+        "nll_3c": 1.0572,
+        "brier_nn": 0.1818,
+        "ece_nn": 0.1553,
+        "ece_3c": 0.0626,
+        "nonnull_auc": 0.6921,
+        "sign_auc": 0.7035
+      },
+      "u0_all_diag_anc0_raw": {
+        "n": 1154.2667,
+        "n_nonnull": 887.8667,
+        "emp_nonnull_rate": 0.7692,
+        "mean_pred_pnn": 0.5462,
+        "mean_pred_pmax": 0.6782,
+        "acc_3c": 0.4505,
+        "nll_3c": 1.2722,
+        "brier_nn": 0.2381,
+        "ece_nn": 0.2339,
+        "ece_3c": 0.2277,
+        "nonnull_auc": 0.7002,
+        "sign_auc": 0.7023
+      },
+      "u0_spearman_emu_raw_vs_true_mean": 0.2938,
+      "per_study": {
+        "QTD000121_GTEx_v10_adipose_visceral": {
+          "raw": {
+            "n": 262.2,
+            "n_nonnull": 223.6667,
+            "emp_nonnull_rate": 0.8532,
+            "mean_pred_pnn": 0.8684,
+            "mean_pred_pmax": 0.7196,
+            "acc_3c": 0.6797,
+            "nll_3c": 0.7833,
+            "brier_nn": 0.1178,
+            "ece_nn": 0.0444,
+            "ece_3c": 0.0658,
+            "nonnull_auc": 0.6774,
+            "sign_auc": 0.8725
+          },
+          "Tout_cal": {
+            "n": 262.2,
+            "n_nonnull": 223.6667,
+            "emp_nonnull_rate": 0.8532,
+            "mean_pred_pnn": 0.7037,
+            "mean_pred_pmax": 0.4029,
+            "acc_3c": 0.6799,
+            "nll_3c": 0.9819,
+            "brier_nn": 0.1424,
+            "ece_nn": 0.157,
+            "ece_3c": 0.277,
+            "nonnull_auc": 0.6613,
+            "sign_auc": 0.8721
+          },
+          "diag_anc0_raw": {
+            "n": 262.2,
+            "n_nonnull": 223.6667,
+            "emp_nonnull_rate": 0.8532,
+            "mean_pred_pnn": 0.8684,
+            "mean_pred_pmax": 0.7196,
+            "acc_3c": 0.6797,
+            "nll_3c": 0.7833,
+            "brier_nn": 0.1178,
+            "ece_nn": 0.0444,
+            "ece_3c": 0.0658,
+            "nonnull_auc": 0.6774,
+            "sign_auc": 0.8725
+          },
+          "is_anc_sas": 0,
+          "spearman_emu_raw_vs_true": 0.6549,
+          "spearman_mu_given_o_nn": 0.8509,
+          "mean_abs_mu_pred_nn": 0.1383,
+          "mean_abs_delta_true_nn": 0.1231
+        },
+        "QTD000296_GTEx_v10_pancreas": {
+          "raw": {
+            "n": 230.7333,
+            "n_nonnull": 178.7333,
+            "emp_nonnull_rate": 0.7748,
+            "mean_pred_pnn": 0.3266,
+            "mean_pred_pmax": 0.7035,
+            "acc_3c": 0.2983,
+            "nll_3c": 1.5349,
+            "brier_nn": 0.3869,
+            "ece_nn": 0.4485,
+            "ece_3c": 0.4065,
+            "nonnull_auc": 0.6066,
+            "sign_auc": 0.7673
+          },
+          "Tout_cal": {
+            "n": 230.7333,
+            "n_nonnull": 178.7333,
+            "emp_nonnull_rate": 0.7748,
+            "mean_pred_pnn": 0.5897,
+            "mean_pred_pmax": 0.4151,
+            "acc_3c": 0.2987,
+            "nll_3c": 1.104,
+            "brier_nn": 0.2044,
+            "ece_nn": 0.1908,
+            "ece_3c": 0.125,
+            "nonnull_auc": 0.6046,
+            "sign_auc": 0.7699
+          },
+          "diag_anc0_raw": {
+            "n": 230.7333,
+            "n_nonnull": 178.7333,
+            "emp_nonnull_rate": 0.7748,
+            "mean_pred_pnn": 0.3348,
+            "mean_pred_pmax": 0.6972,
+            "acc_3c": 0.3053,
+            "nll_3c": 1.5125,
+            "brier_nn": 0.3794,
+            "ece_nn": 0.4403,
+            "ece_3c": 0.3957,
+            "nonnull_auc": 0.6078,
+            "sign_auc": 0.7673
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": 0.1757,
+          "spearman_mu_given_o_nn": 0.4112,
+          "mean_abs_mu_pred_nn": 0.1372,
+          "mean_abs_delta_true_nn": 0.2509
+        },
+        "QTD000266_GTEx_v10_liver": {
+          "raw": {
+            "n": 171.5333,
+            "n_nonnull": 89.1333,
+            "emp_nonnull_rate": 0.5198,
+            "mean_pred_pnn": 0.6242,
+            "mean_pred_pmax": 0.5876,
+            "acc_3c": 0.4613,
+            "nll_3c": 1.0339,
+            "brier_nn": 0.2703,
+            "ece_nn": 0.1749,
+            "ece_3c": 0.1415,
+            "nonnull_auc": 0.5933,
+            "sign_auc": 0.8056
+          },
+          "Tout_cal": {
+            "n": 171.5333,
+            "n_nonnull": 89.1333,
+            "emp_nonnull_rate": 0.5198,
+            "mean_pred_pnn": 0.6525,
+            "mean_pred_pmax": 0.3809,
+            "acc_3c": 0.4576,
+            "nll_3c": 1.0517,
+            "brier_nn": 0.2634,
+            "ece_nn": 0.1451,
+            "ece_3c": 0.0911,
+            "nonnull_auc": 0.5882,
+            "sign_auc": 0.8032
+          },
+          "diag_anc0_raw": {
+            "n": 171.5333,
+            "n_nonnull": 89.1333,
+            "emp_nonnull_rate": 0.5198,
+            "mean_pred_pnn": 0.6242,
+            "mean_pred_pmax": 0.5876,
+            "acc_3c": 0.4613,
+            "nll_3c": 1.0339,
+            "brier_nn": 0.2703,
+            "ece_nn": 0.1749,
+            "ece_3c": 0.1415,
+            "nonnull_auc": 0.5933,
+            "sign_auc": 0.8056
+          },
+          "is_anc_sas": 0,
+          "spearman_emu_raw_vs_true": 0.4361,
+          "spearman_mu_given_o_nn": 0.8339,
+          "mean_abs_mu_pred_nn": 0.1446,
+          "mean_abs_delta_true_nn": 0.1578
+        },
+        "QTD000574_PISA_islet": {
+          "raw": {
+            "n": 140.1333,
+            "n_nonnull": 46.6667,
+            "emp_nonnull_rate": 0.3324,
+            "mean_pred_pnn": 0.0698,
+            "mean_pred_pmax": 0.9312,
+            "acc_3c": 0.6685,
+            "nll_3c": 1.2998,
+            "brier_nn": 0.2851,
+            "ece_nn": 0.2713,
+            "ece_3c": 0.271,
+            "nonnull_auc": 0.5975,
+            "sign_auc": 0.7079
+          },
+          "Tout_cal": {
+            "n": 140.1333,
+            "n_nonnull": 46.6667,
+            "emp_nonnull_rate": 0.3324,
+            "mean_pred_pnn": 0.507,
+            "mean_pred_pmax": 0.4932,
+            "acc_3c": 0.6685,
+            "nll_3c": 0.9121,
+            "brier_nn": 0.2489,
+            "ece_nn": 0.1769,
+            "ece_3c": 0.1791,
+            "nonnull_auc": 0.5844,
+            "sign_auc": 0.7082
+          },
+          "diag_anc0_raw": {
+            "n": 140.1333,
+            "n_nonnull": 46.6667,
+            "emp_nonnull_rate": 0.3324,
+            "mean_pred_pnn": 0.0712,
+            "mean_pred_pmax": 0.93,
+            "acc_3c": 0.6695,
+            "nll_3c": 1.2962,
+            "brier_nn": 0.2843,
+            "ece_nn": 0.2691,
+            "ece_3c": 0.2674,
+            "nonnull_auc": 0.5986,
+            "sign_auc": 0.7061
+          },
+          "is_anc_sas": 1,
+          "spearman_emu_raw_vs_true": 0.0571,
+          "spearman_mu_given_o_nn": 0.4219,
+          "mean_abs_mu_pred_nn": 0.1507,
+          "mean_abs_delta_true_nn": 0.3073
+        },
+        "non_tissue_panel": {
+          "raw": {
+            "n": 349.6667,
+            "n_nonnull": 349.6667,
+            "emp_nonnull_rate": 1.0,
+            "mean_pred_pnn": 0.5832,
+            "mean_pred_pmax": 0.5795,
+            "acc_3c": 0.2645,
+            "nll_3c": 1.6049,
+            "brier_nn": 0.2124,
+            "ece_nn": 0.4168,
+            "ece_3c": 0.3166,
+            "sign_auc": 0.4945
+          },
+          "Tout_cal": {
+            "n": 349.6667,
+            "n_nonnull": 349.6667,
+            "emp_nonnull_rate": 1.0,
+            "mean_pred_pnn": 0.6438,
+            "mean_pred_pmax": 0.382,
+            "acc_3c": 0.2656,
+            "nll_3c": 1.1433,
+            "brier_nn": 0.1295,
+            "ece_nn": 0.3562,
+            "ece_3c": 0.1257,
+            "sign_auc": 0.4962
+          }
+        }
+      }
+    },
+    "policy_aggregate": {
+      "entropy": {
+        "aussc_jaccard50_mean": 0.5463,
+        "aussc_jaccard50_std": 0.1595,
+        "aussc_kendall50_mean": 0.3507,
+        "final_jaccard50_mean": 0.5989,
+        "final_precision50_2612_mean": 0.5427,
+        "final_clinical_hits_at_50_mean": 1.53,
+        "final_witness_precision_mean": 0.2369,
+        "final_top50_witness_precision_mean": 0.0689,
+        "cum_non_null_mean": 115.73,
+        "mean_p_nn_queried": null,
+        "mean_abs_true_shift_queried": 0.1704,
+        "rank_hist_cur_mean": {
+          "1-25": 10.33,
+          "26-40": 17.2,
+          "41-50": 25.73,
+          "51-60": 23.73,
+          "61-75": 34.53,
+          "76-100": 29.27,
+          "101-150": 3.6,
+          "151+": 5.6
+        },
+        "rank_hist_full_mean": {
+          "1-25": 15.53,
+          "26-40": 14.53,
+          "41-50": 9.2,
+          "51-60": 13.6,
+          "61-75": 18.4,
+          "76-100": 25.33,
+          "101-150": 26.47,
+          "151+": 26.93
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 34.07,
+          "QTD000266_GTEx_v10_liver": 22.67,
+          "QTD000296_GTEx_v10_pancreas": 30.2,
+          "QTD000574_PISA_islet": 17.8,
+          "panel_3609": 45.27
+        },
+        "multi_edge_mean": {
+          "touched_genes": 52.1333,
+          "genes_1_edge": 10.4667,
+          "genes_2_edges": 7.8,
+          "genes_3plus_edges": 33.8667,
+          "mean_edges_per_touched_gene": 2.8794,
+          "mean_u_deg_queried": 3.5609,
+          "boundary_35_65_touched": 20.3333,
+          "boundary_35_65_multi_edge_frac": 0.805
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.0788,
+            "signed_bias_cal_mean": -0.2037,
+            "abs_err_cal_mean": 0.2037,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.091,
+            "mu_tau_cal_mean": 0.091,
+            "signed_bias_cal_mean": -0.1915,
+            "abs_err_cal_mean": 0.1915,
+            "abs_err_cur_mean": 0.1915
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1027,
+            "mu_tau_cal_mean": 0.1027,
+            "signed_bias_cal_mean": -0.1799,
+            "abs_err_cal_mean": 0.1834,
+            "abs_err_cur_mean": 0.1834
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1046,
+            "mu_tau_cal_mean": 0.1046,
+            "signed_bias_cal_mean": -0.1779,
+            "abs_err_cal_mean": 0.1892,
+            "abs_err_cur_mean": 0.1892
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1174,
+            "mu_tau_cal_mean": 0.1174,
+            "signed_bias_cal_mean": -0.1652,
+            "abs_err_cal_mean": 0.1805,
+            "abs_err_cur_mean": 0.1805
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5189,
+          0.5344,
+          0.5531,
+          0.5663,
+          0.5989
+        ]
+      },
+      "ecsc_raw_taucal": {
+        "aussc_jaccard50_mean": 0.6014,
+        "aussc_jaccard50_std": 0.1655,
+        "aussc_kendall50_mean": 0.3955,
+        "final_jaccard50_mean": 0.6799,
+        "final_precision50_2612_mean": 0.5347,
+        "final_clinical_hits_at_50_mean": 1.4,
+        "final_witness_precision_mean": 0.2404,
+        "final_top50_witness_precision_mean": 0.1013,
+        "cum_non_null_mean": 128.73,
+        "mean_p_nn_queried": 0.6232,
+        "mean_abs_true_shift_queried": 0.1997,
+        "rank_hist_cur_mean": {
+          "1-25": 9.73,
+          "26-40": 33.2,
+          "41-50": 36.07,
+          "51-60": 26.87,
+          "61-75": 20.73,
+          "76-100": 11.47,
+          "101-150": 5.53,
+          "151+": 6.4
+        },
+        "rank_hist_full_mean": {
+          "1-25": 19.67,
+          "26-40": 22.27,
+          "41-50": 15.93,
+          "51-60": 15.07,
+          "61-75": 19.93,
+          "76-100": 20.8,
+          "101-150": 19.67,
+          "151+": 16.67
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 38.6,
+          "QTD000266_GTEx_v10_liver": 18.4,
+          "QTD000296_GTEx_v10_pancreas": 21.47,
+          "QTD000574_PISA_islet": 3.33,
+          "panel_3609": 68.2
+        },
+        "multi_edge_mean": {
+          "touched_genes": 79.4,
+          "genes_1_edge": 37.2667,
+          "genes_2_edges": 21.1333,
+          "genes_3plus_edges": 21.0,
+          "mean_edges_per_touched_gene": 1.8935,
+          "mean_u_deg_queried": 2.8769,
+          "boundary_35_65_touched": 29.5333,
+          "boundary_35_65_multi_edge_frac": 0.7013
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.2062,
+            "signed_bias_cal_mean": -0.0763,
+            "abs_err_cal_mean": 0.1021,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1084,
+            "mu_tau_cal_mean": 0.2059,
+            "signed_bias_cal_mean": -0.0766,
+            "abs_err_cal_mean": 0.1029,
+            "abs_err_cur_mean": 0.1813
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1192,
+            "mu_tau_cal_mean": 0.2118,
+            "signed_bias_cal_mean": -0.0707,
+            "abs_err_cal_mean": 0.0917,
+            "abs_err_cur_mean": 0.1716
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1169,
+            "mu_tau_cal_mean": 0.2121,
+            "signed_bias_cal_mean": -0.0704,
+            "abs_err_cal_mean": 0.0807,
+            "abs_err_cur_mean": 0.1656
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1573,
+            "mu_tau_cal_mean": 0.2182,
+            "signed_bias_cal_mean": -0.0644,
+            "abs_err_cal_mean": 0.0802,
+            "abs_err_cur_mean": 0.1261
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5504,
+          0.5907,
+          0.623,
+          0.6576,
+          0.6799
+        ]
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_jaccard50_mean": 0.5812,
+        "aussc_jaccard50_std": 0.161,
+        "aussc_kendall50_mean": 0.403,
+        "final_jaccard50_mean": 0.6572,
+        "final_precision50_2612_mean": 0.5347,
+        "final_clinical_hits_at_50_mean": 1.27,
+        "final_witness_precision_mean": 0.232,
+        "final_top50_witness_precision_mean": 0.1076,
+        "cum_non_null_mean": 121.8,
+        "mean_p_nn_queried": 0.6333,
+        "mean_abs_true_shift_queried": 0.1927,
+        "rank_hist_cur_mean": {
+          "1-25": 12.8,
+          "26-40": 43.8,
+          "41-50": 35.47,
+          "51-60": 22.87,
+          "61-75": 15.47,
+          "76-100": 8.07,
+          "101-150": 4.53,
+          "151+": 7.0
+        },
+        "rank_hist_full_mean": {
+          "1-25": 21.13,
+          "26-40": 24.8,
+          "41-50": 15.73,
+          "51-60": 14.53,
+          "61-75": 18.93,
+          "76-100": 19.27,
+          "101-150": 17.4,
+          "151+": 18.2
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 29.53,
+          "QTD000266_GTEx_v10_liver": 16.67,
+          "QTD000296_GTEx_v10_pancreas": 29.8,
+          "QTD000574_PISA_islet": 12.47,
+          "panel_3609": 61.53
+        },
+        "multi_edge_mean": {
+          "touched_genes": 74.4,
+          "genes_1_edge": 33.2667,
+          "genes_2_edges": 16.9333,
+          "genes_3plus_edges": 24.2,
+          "mean_edges_per_touched_gene": 2.0238,
+          "mean_u_deg_queried": 2.8307,
+          "boundary_35_65_touched": 29.1333,
+          "boundary_35_65_multi_edge_frac": 0.7147
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.2763,
+            "signed_bias_cal_mean": -0.0063,
+            "abs_err_cal_mean": 0.1195,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0851,
+            "mu_tau_cal_mean": 0.2709,
+            "signed_bias_cal_mean": -0.0116,
+            "abs_err_cal_mean": 0.1123,
+            "abs_err_cur_mean": 0.1974
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0809,
+            "mu_tau_cal_mean": 0.2708,
+            "signed_bias_cal_mean": -0.0118,
+            "abs_err_cal_mean": 0.1051,
+            "abs_err_cur_mean": 0.2016
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.061,
+            "mu_tau_cal_mean": 0.2622,
+            "signed_bias_cal_mean": -0.0203,
+            "abs_err_cal_mean": 0.0987,
+            "abs_err_cur_mean": 0.2215
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0796,
+            "mu_tau_cal_mean": 0.2558,
+            "signed_bias_cal_mean": -0.0267,
+            "abs_err_cal_mean": 0.0902,
+            "abs_err_cur_mean": 0.2029
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5295,
+          0.5738,
+          0.5942,
+          0.626,
+          0.6572
+        ]
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_jaccard50_mean": 0.6,
+        "aussc_jaccard50_std": 0.1644,
+        "aussc_kendall50_mean": 0.3934,
+        "final_jaccard50_mean": 0.6832,
+        "final_precision50_2612_mean": 0.532,
+        "final_clinical_hits_at_50_mean": 1.27,
+        "final_witness_precision_mean": 0.2378,
+        "final_top50_witness_precision_mean": 0.1045,
+        "cum_non_null_mean": 119.07,
+        "mean_p_nn_queried": 0.5432,
+        "mean_abs_true_shift_queried": 0.1954,
+        "rank_hist_cur_mean": {
+          "1-25": 9.87,
+          "26-40": 36.0,
+          "41-50": 39.4,
+          "51-60": 28.07,
+          "61-75": 17.53,
+          "76-100": 8.8,
+          "101-150": 4.27,
+          "151+": 6.07
+        },
+        "rank_hist_full_mean": {
+          "1-25": 20.8,
+          "26-40": 23.53,
+          "41-50": 16.0,
+          "51-60": 14.33,
+          "61-75": 18.87,
+          "76-100": 20.07,
+          "101-150": 18.4,
+          "151+": 18.0
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 25.0,
+          "QTD000266_GTEx_v10_liver": 15.93,
+          "QTD000296_GTEx_v10_pancreas": 31.13,
+          "QTD000574_PISA_islet": 18.93,
+          "panel_3609": 59.0
+        },
+        "multi_edge_mean": {
+          "touched_genes": 76.4667,
+          "genes_1_edge": 35.6667,
+          "genes_2_edges": 18.0667,
+          "genes_3plus_edges": 22.7333,
+          "mean_edges_per_touched_gene": 1.9662,
+          "mean_u_deg_queried": 2.8698,
+          "boundary_35_65_touched": 29.6,
+          "boundary_35_65_multi_edge_frac": 0.6722
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.2006,
+            "signed_bias_cal_mean": -0.0819,
+            "abs_err_cal_mean": 0.103,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0845,
+            "mu_tau_cal_mean": 0.2021,
+            "signed_bias_cal_mean": -0.0804,
+            "abs_err_cal_mean": 0.1057,
+            "abs_err_cur_mean": 0.1981
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1038,
+            "mu_tau_cal_mean": 0.2067,
+            "signed_bias_cal_mean": -0.0758,
+            "abs_err_cal_mean": 0.1031,
+            "abs_err_cur_mean": 0.1862
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1011,
+            "mu_tau_cal_mean": 0.2044,
+            "signed_bias_cal_mean": -0.0781,
+            "abs_err_cal_mean": 0.0978,
+            "abs_err_cur_mean": 0.1866
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1182,
+            "mu_tau_cal_mean": 0.2083,
+            "signed_bias_cal_mean": -0.0743,
+            "abs_err_cal_mean": 0.0908,
+            "abs_err_cur_mean": 0.166
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5491,
+          0.5889,
+          0.6229,
+          0.6495,
+          0.6832
+        ]
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_jaccard50_mean": 0.5898,
+        "aussc_jaccard50_std": 0.1577,
+        "aussc_kendall50_mean": 0.3837,
+        "final_jaccard50_mean": 0.6704,
+        "final_precision50_2612_mean": 0.54,
+        "final_clinical_hits_at_50_mean": 1.4,
+        "final_witness_precision_mean": 0.2204,
+        "final_top50_witness_precision_mean": 0.096,
+        "cum_non_null_mean": 128.13,
+        "mean_p_nn_queried": 0.7007,
+        "mean_abs_true_shift_queried": 0.184,
+        "rank_hist_cur_mean": {
+          "1-25": 10.93,
+          "26-40": 31.33,
+          "41-50": 32.93,
+          "51-60": 25.73,
+          "61-75": 21.8,
+          "76-100": 13.33,
+          "101-150": 6.73,
+          "151+": 7.2
+        },
+        "rank_hist_full_mean": {
+          "1-25": 22.67,
+          "26-40": 21.47,
+          "41-50": 14.87,
+          "51-60": 13.53,
+          "61-75": 19.47,
+          "76-100": 20.13,
+          "101-150": 18.27,
+          "151+": 19.6
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 54.53,
+          "QTD000266_GTEx_v10_liver": 23.13,
+          "QTD000296_GTEx_v10_pancreas": 14.27,
+          "QTD000574_PISA_islet": 2.2,
+          "panel_3609": 55.87
+        },
+        "multi_edge_mean": {
+          "touched_genes": 79.1333,
+          "genes_1_edge": 34.0,
+          "genes_2_edges": 25.2667,
+          "genes_3plus_edges": 19.8667,
+          "mean_edges_per_touched_gene": 1.9009,
+          "mean_u_deg_queried": 2.9969,
+          "boundary_35_65_touched": 28.9333,
+          "boundary_35_65_multi_edge_frac": 0.6976
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.2062,
+            "signed_bias_cal_mean": -0.0763,
+            "abs_err_cal_mean": 0.1021,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1081,
+            "mu_tau_cal_mean": 0.2061,
+            "signed_bias_cal_mean": -0.0765,
+            "abs_err_cal_mean": 0.103,
+            "abs_err_cur_mean": 0.1768
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1075,
+            "mu_tau_cal_mean": 0.2025,
+            "signed_bias_cal_mean": -0.08,
+            "abs_err_cal_mean": 0.0969,
+            "abs_err_cur_mean": 0.175
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1179,
+            "mu_tau_cal_mean": 0.2024,
+            "signed_bias_cal_mean": -0.0802,
+            "abs_err_cal_mean": 0.0892,
+            "abs_err_cur_mean": 0.1646
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.1483,
+            "mu_tau_cal_mean": 0.2096,
+            "signed_bias_cal_mean": -0.0729,
+            "abs_err_cal_mean": 0.0857,
+            "abs_err_cur_mean": 0.1369
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5392,
+          0.579,
+          0.6098,
+          0.6339,
+          0.6704
+        ]
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_jaccard50_mean": 0.5814,
+        "aussc_jaccard50_std": 0.1592,
+        "aussc_kendall50_mean": 0.3918,
+        "final_jaccard50_mean": 0.6618,
+        "final_precision50_2612_mean": 0.5373,
+        "final_clinical_hits_at_50_mean": 1.4,
+        "final_witness_precision_mean": 0.2227,
+        "final_top50_witness_precision_mean": 0.1031,
+        "cum_non_null_mean": 124.47,
+        "mean_p_nn_queried": 0.6515,
+        "mean_abs_true_shift_queried": 0.1847,
+        "rank_hist_cur_mean": {
+          "1-25": 13.07,
+          "26-40": 42.47,
+          "41-50": 34.07,
+          "51-60": 22.33,
+          "61-75": 17.27,
+          "76-100": 9.73,
+          "101-150": 4.6,
+          "151+": 6.47
+        },
+        "rank_hist_full_mean": {
+          "1-25": 23.07,
+          "26-40": 25.33,
+          "41-50": 16.27,
+          "51-60": 13.93,
+          "61-75": 17.93,
+          "76-100": 19.0,
+          "101-150": 15.07,
+          "151+": 19.4
+        },
+        "queries_by_tissue_mean": {
+          "QTD000121_GTEx_v10_adipose_visceral": 42.93,
+          "QTD000266_GTEx_v10_liver": 20.6,
+          "QTD000296_GTEx_v10_pancreas": 22.47,
+          "QTD000574_PISA_islet": 7.4,
+          "panel_3609": 56.6
+        },
+        "multi_edge_mean": {
+          "touched_genes": 75.7333,
+          "genes_1_edge": 32.3333,
+          "genes_2_edges": 21.1333,
+          "genes_3plus_edges": 22.2667,
+          "mean_edges_per_touched_gene": 1.9893,
+          "mean_u_deg_queried": 2.8955,
+          "boundary_35_65_touched": 28.6667,
+          "boundary_35_65_multi_edge_frac": 0.6982
+        },
+        "tau_audit_by_round": [
+          {
+            "round": 1,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0788,
+            "mu_tau_cal_mean": 0.2763,
+            "signed_bias_cal_mean": -0.0063,
+            "abs_err_cal_mean": 0.1195,
+            "abs_err_cur_mean": 0.2037
+          },
+          {
+            "round": 2,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0891,
+            "mu_tau_cal_mean": 0.2709,
+            "signed_bias_cal_mean": -0.0116,
+            "abs_err_cal_mean": 0.1136,
+            "abs_err_cur_mean": 0.1943
+          },
+          {
+            "round": 3,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0992,
+            "mu_tau_cal_mean": 0.2704,
+            "signed_bias_cal_mean": -0.0121,
+            "abs_err_cal_mean": 0.1045,
+            "abs_err_cur_mean": 0.1833
+          },
+          {
+            "round": 4,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0775,
+            "mu_tau_cal_mean": 0.2644,
+            "signed_bias_cal_mean": -0.0182,
+            "abs_err_cal_mean": 0.0985,
+            "abs_err_cur_mean": 0.205
+          },
+          {
+            "round": 5,
+            "tau_50_star_mean": 0.2825,
+            "tau_k_0_mean": 0.0865,
+            "mu_tau_cal_mean": 0.2616,
+            "signed_bias_cal_mean": -0.021,
+            "abs_err_cal_mean": 0.087,
+            "abs_err_cur_mean": 0.196
+          }
+        ],
+        "round_jaccard_mean": [
+          0.5065,
+          0.5314,
+          0.5692,
+          0.5977,
+          0.6219,
+          0.6618
+        ]
+      }
+    },
+    "paired_vs_entropy": {
+      "ecsc_raw_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.055,
+          "ci95_lo": 0.0318,
+          "ci95_hi": 0.0767,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.00116
+        },
+        "final_j50": {
+          "mean_diff": 0.081,
+          "ci95_lo": 0.0398,
+          "ci95_hi": 0.1199,
+          "wtl": "11/0/4",
+          "wilcoxon_p": 0.002625
+        },
+        "t50w": {
+          "mean_diff": 0.0324,
+          "ci95_lo": 0.0142,
+          "ci95_hi": 0.0493,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.008201
+        }
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0349,
+          "ci95_lo": 0.0158,
+          "ci95_hi": 0.0538,
+          "wtl": "12/0/3",
+          "wilcoxon_p": 0.006714
+        },
+        "final_j50": {
+          "mean_diff": 0.0584,
+          "ci95_lo": 0.0154,
+          "ci95_hi": 0.0996,
+          "wtl": "10/1/4",
+          "wilcoxon_p": 0.032767
+        },
+        "t50w": {
+          "mean_diff": 0.0387,
+          "ci95_lo": 0.0191,
+          "ci95_hi": 0.0569,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.003758
+        }
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0536,
+          "ci95_lo": 0.0366,
+          "ci95_hi": 0.0705,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.000305
+        },
+        "final_j50": {
+          "mean_diff": 0.0843,
+          "ci95_lo": 0.0507,
+          "ci95_hi": 0.1166,
+          "wtl": "12/2/1",
+          "wilcoxon_p": 0.002366
+        },
+        "t50w": {
+          "mean_diff": 0.0355,
+          "ci95_lo": 0.0164,
+          "ci95_hi": 0.0542,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.009686
+        }
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0435,
+          "ci95_lo": 0.0194,
+          "ci95_hi": 0.0659,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.010254
+        },
+        "final_j50": {
+          "mean_diff": 0.0715,
+          "ci95_lo": 0.0348,
+          "ci95_hi": 0.106,
+          "wtl": "12/0/3",
+          "wilcoxon_p": 0.003357
+        },
+        "t50w": {
+          "mean_diff": 0.0271,
+          "ci95_lo": 0.0089,
+          "ci95_hi": 0.0448,
+          "wtl": "13/0/2",
+          "wilcoxon_p": 0.019778
+        }
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": 0.0351,
+          "ci95_lo": 0.0166,
+          "ci95_hi": 0.0528,
+          "wtl": "12/0/3",
+          "wilcoxon_p": 0.004272
+        },
+        "final_j50": {
+          "mean_diff": 0.0629,
+          "ci95_lo": 0.0278,
+          "ci95_hi": 0.0974,
+          "wtl": "11/0/4",
+          "wilcoxon_p": 0.006714
+        },
+        "t50w": {
+          "mean_diff": 0.0342,
+          "ci95_lo": 0.0147,
+          "ci95_hi": 0.0533,
+          "wtl": "12/1/2",
+          "wilcoxon_p": 0.009147
+        }
+      }
+    },
+    "paired_vs_ecsc_raw_taucal": {
+      "entropy": {
+        "aussc_j50": {
+          "mean_diff": -0.055,
+          "ci95_lo": -0.0767,
+          "ci95_hi": -0.0318,
+          "wtl": "2/0/13",
+          "wilcoxon_p": 0.00116
+        },
+        "final_j50": {
+          "mean_diff": -0.081,
+          "ci95_lo": -0.1199,
+          "ci95_hi": -0.0398,
+          "wtl": "4/0/11",
+          "wilcoxon_p": 0.002625
+        },
+        "t50w": {
+          "mean_diff": -0.0324,
+          "ci95_lo": -0.0493,
+          "ci95_hi": -0.0142,
+          "wtl": "2/0/13",
+          "wilcoxon_p": 0.008201
+        }
+      },
+      "ecsc_Tout_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0201,
+          "ci95_lo": -0.0297,
+          "ci95_hi": -0.0098,
+          "wtl": "2/0/13",
+          "wilcoxon_p": 0.004272
+        },
+        "final_j50": {
+          "mean_diff": -0.0227,
+          "ci95_lo": -0.0346,
+          "ci95_hi": -0.0105,
+          "wtl": "1/5/9",
+          "wilcoxon_p": 0.009252
+        },
+        "t50w": {
+          "mean_diff": 0.0062,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.0138,
+          "wtl": "10/2/3",
+          "wilcoxon_p": 0.183296
+        }
+      },
+      "ecsc_pflat_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0014,
+          "ci95_lo": -0.0105,
+          "ci95_hi": 0.0093,
+          "wtl": "5/0/10",
+          "wilcoxon_p": 0.460211
+        },
+        "final_j50": {
+          "mean_diff": 0.0032,
+          "ci95_lo": -0.0144,
+          "ci95_hi": 0.0247,
+          "wtl": "4/7/4",
+          "wilcoxon_p": 0.674424
+        },
+        "t50w": {
+          "mean_diff": 0.0031,
+          "ci95_lo": -0.0044,
+          "ci95_hi": 0.0107,
+          "wtl": "8/2/5",
+          "wilcoxon_p": 0.421153
+        }
+      },
+      "ecsc_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0116,
+          "ci95_lo": -0.0216,
+          "ci95_hi": -0.0003,
+          "wtl": "4/0/11",
+          "wilcoxon_p": 0.063721
+        },
+        "final_j50": {
+          "mean_diff": -0.0095,
+          "ci95_lo": -0.0236,
+          "ci95_hi": 0.0054,
+          "wtl": "3/5/7",
+          "wilcoxon_p": 0.28419
+        },
+        "t50w": {
+          "mean_diff": -0.0053,
+          "ci95_lo": -0.0133,
+          "ci95_hi": 0.0013,
+          "wtl": "4/5/6",
+          "wilcoxon_p": 0.152239
+        }
+      },
+      "ecsc_Tout_remvar_taucal": {
+        "aussc_j50": {
+          "mean_diff": -0.0199,
+          "ci95_lo": -0.0287,
+          "ci95_hi": -0.0109,
+          "wtl": "1/1/13",
+          "wilcoxon_p": 0.002329
+        },
+        "final_j50": {
+          "mean_diff": -0.0181,
+          "ci95_lo": -0.0324,
+          "ci95_hi": -0.0048,
+          "wtl": "1/8/6",
+          "wilcoxon_p": 0.027992
+        },
+        "t50w": {
+          "mean_diff": 0.0018,
+          "ci95_lo": -0.0049,
+          "ci95_hi": 0.008,
+          "wtl": "7/3/5",
+          "wilcoxon_p": 0.386721
+        }
+      }
+    }
+  }
+}

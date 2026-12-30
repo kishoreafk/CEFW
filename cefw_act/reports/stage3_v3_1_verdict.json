@@ -1,0 +1,83 @@
+{
+  "stage": "3_v3_1_mondrian_tv_5seeds",
+  "status": "FAIL",
+  "calibrator": "finite_sample_mondrian_degree_x_csa_plus_tv_decay",
+  "seeds": [
+    42,
+    123,
+    2026,
+    7,
+    99
+  ],
+  "elapsed_sec": 244.22,
+  "peak_vram_gb": 0.2855,
+  "peak_rss_gb": 2.6561,
+  "device": "Tesla T4",
+  "checks": {
+    "coverage_ge_086_band_086_096_one_sided": false,
+    "all_seed_min_cov_ge_086": true,
+    "cefw_rank1_aussc_j50": true,
+    "cefw_rank1_top50_witness_precision": true,
+    "anti_collapse_delta_r10_ge_050_and_2x_jepa": true,
+    "time_lt_2h_and_vram_lt_12gb": true
+  },
+  "legacy_thresholds_info": {
+    "aussc_gain_vs_random_pct": 6.4,
+    "aussc_gain_vs_entropy_pct": 4.79,
+    "top50_witness_gain_vs_random_pct": 132.08,
+    "top50_witness_gain_vs_entropy_pct": 88.89,
+    "global_witness_gain_vs_random_pct": -12.9,
+    "global_witness_gain_vs_entropy_pct": 3.35
+  },
+  "summary_metrics": {
+    "cefw_aussc_j50": "0.6564 +/- 0.0686",
+    "entropy_aussc_j50": "0.6264 +/- 0.0224",
+    "random_aussc_j50": "0.6169 +/- 0.0453",
+    "bald_aussc_j50": "0.6161 +/- 0.0450",
+    "go_cbed_aussc_j50": "0.6127 +/- 0.0294",
+    "jepa_aussc_j50": "0.6266 +/- 0.0528",
+    "cefw_aussc_kt50": "0.4772 +/- 0.0964",
+    "cefw_final_j50": "0.6848 +/- 0.1093",
+    "cefw_final_kt50": "0.5304 +/- 0.1377",
+    "cefw_top50_witness_precision": 0.068,
+    "random_top50_witness_precision": 0.0293,
+    "entropy_top50_witness_precision": 0.036,
+    "top50_witness_lift_vs_random": 2.321,
+    "top50_witness_lift_vs_entropy": 1.889,
+    "cefw_delta_r10_mean": 0.5767,
+    "jepa_delta_r10_mean": 0.1946,
+    "anti_collapse_ratio": 2.96,
+    "cefw_cov_band_mean": [
+      0.892,
+      0.8977
+    ],
+    "cefw_cov_all_seeds": [
+      0.8657,
+      0.9314
+    ],
+    "cefw_mean_under_coverage": 0.0161,
+    "cefw_max_under_coverage": 0.0343,
+    "naive_min_cov_all_seeds": 0.86,
+    "naive_mean_under_coverage": 0.0132,
+    "cefw_worst_group_gap": 0.0829,
+    "cefw_round0_group_coverages": {
+      "CSA_depleted_high_deg": 0.9266,
+      "CSA_depleted_low_deg": 0.8672,
+      "CSA_covered_high_deg": 0.9311,
+      "CSA_covered_low_deg": 0.8726
+    },
+    "cefw_final_group_coverages": {
+      "CSA_depleted_high_deg": 0.9244,
+      "CSA_depleted_low_deg": 0.8665,
+      "CSA_covered_high_deg": 0.9234,
+      "CSA_covered_low_deg": 0.8598
+    },
+    "assays_to_j80_per_seed_cefw": [
+      150,
+      null,
+      null,
+      null,
+      150
+    ]
+  }
+}

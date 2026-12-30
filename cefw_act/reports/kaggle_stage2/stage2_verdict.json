@@ -1,0 +1,53 @@
+{
+  "stage": 2,
+  "status": "FAIL",
+  "elapsed_sec": 116.82,
+  "checks": {
+    "gate1_anti_collapse": true,
+    "gate2_counterfactual_accuracy": true,
+    "gate3_acquisition_efficiency": false,
+    "gate4_closed_loop_calibration": false
+  },
+  "summary_metrics": {
+    "cefw_val_recall10_mean": 0.5022,
+    "cefw_oracle_recall10_mean": 0.6156,
+    "cefw_val_erank_mean": 64.35,
+    "jepa_val_recall10_mean": 0.1778,
+    "jepa_oracle_recall10_mean": 0.2311,
+    "jepa_val_erank_mean": 74.04,
+    "cefw_val_spearman_rho_mean": 0.89,
+    "cefw_oracle_spearman_rho_mean": 0.929,
+    "jepa_val_spearman_rho_mean": 0.0322,
+    "cefw_aussc_j50": 0.7306,
+    "entropy_aussc_j50": 0.6608,
+    "random_aussc_j50": 0.6326,
+    "cefw_final_j50": 0.7969,
+    "entropy_final_j50": 0.7164,
+    "random_final_j50": 0.6405,
+    "cefw_witness_recall": 0.3299,
+    "entropy_witness_recall": 0.167,
+    "random_witness_recall": 0.1608,
+    "cefw_round_to_j90": 11.0,
+    "entropy_round_to_j90": 11.0,
+    "random_round_to_j90": 11.0,
+    "cefw_round_to_kt90": 11.0,
+    "entropy_round_to_kt90": 11.0,
+    "random_round_to_kt90": 11.0,
+    "ratio_j90_vs_entropy": 1.0,
+    "ratio_j90_vs_random": 1.0,
+    "ratio_kt90_vs_entropy": 1.0,
+    "ratio_kt90_vs_random": 1.0,
+    "cefw_cov_band_mean": [
+      0.9033,
+      0.9167
+    ],
+    "cefw_cov_band_all_seeds": [
+      0.87,
+      0.93
+    ],
+    "naive_cov_band_mean": [
+      0.885,
+      0.9
+    ]
+  }
+}

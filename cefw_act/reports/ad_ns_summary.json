@@ -1,0 +1,351 @@
+{
+  "study_summary": {
+    "QTD000434_ROSMAP_DLPFC": {
+      "emp": 0.9421,
+      "raw_pred": 0.5222,
+      "raw_ece": 0.4217,
+      "raw_nll": 1.6959,
+      "raw_nnAUC": 0.7197,
+      "raw_sAUC": 0.7295,
+      "Tout_pred": 0.6038,
+      "Tout_ece": 0.3393,
+      "Tout_nll": 1.1145,
+      "emu_rho": 0.0961,
+      "mu_rho": 0.3146
+    },
+    "QTD000181_GTEx_brain_hippocampus": {
+      "emp": 0.6509,
+      "raw_pred": 0.773,
+      "raw_ece": 0.1644,
+      "raw_nll": 0.7351,
+      "raw_nnAUC": 0.8423,
+      "raw_sAUC": 0.9399,
+      "Tout_pred": 0.7083,
+      "Tout_ece": 0.1942,
+      "Tout_nll": 0.8644,
+      "emu_rho": 0.0104,
+      "mu_rho": 0.1487
+    },
+    "QTD000146_GTEx_brain_amygdala": {
+      "emp": 0.5493,
+      "raw_pred": 0.745,
+      "raw_ece": 0.2121,
+      "raw_nll": 0.8019,
+      "raw_nnAUC": 0.85,
+      "raw_sAUC": 0.9587,
+      "Tout_pred": 0.6998,
+      "Tout_ece": 0.2023,
+      "Tout_nll": 0.871,
+      "emu_rho": -0.0386,
+      "mu_rho": 0.0787
+    },
+    "QTD000609_OneK1K_CD14_Mono": {
+      "emp": 0.3779,
+      "raw_pred": 0.679,
+      "raw_ece": 0.3401,
+      "raw_nll": 1.2736,
+      "raw_nnAUC": 0.5393,
+      "raw_sAUC": 0.7336,
+      "Tout_pred": 0.6791,
+      "Tout_ece": 0.3054,
+      "Tout_nll": 1.1127,
+      "emu_rho": -0.009,
+      "mu_rho": 0.2287
+    }
+  },
+  "policy_stats": {
+    "entropy": {
+      "aussc_mean": 0.8062,
+      "aussc_std": 0.1181,
+      "kt50_mean": 0.7254,
+      "finJ_mean": 0.9432,
+      "t50W_mean": 0.0138,
+      "p50_mean": 0.5333,
+      "clin_mean": 3.73,
+      "cov_mean": 0.8923,
+      "vs_entropy_aussc": null,
+      "vs_entropy_kt50": null,
+      "vs_entropy_finJ": null,
+      "vs_entropy_t50W": null,
+      "vs_orig_shortcut_raw_aussc": null,
+      "rank_hist_cur_mean": {
+        "1-25": 14.27,
+        "26-40": 12.87,
+        "41-50": 10.27,
+        "51-60": 11.4,
+        "61-75": 18.67,
+        "76-100": 26.6,
+        "101-150": 41.6,
+        "151+": 14.33
+      }
+    },
+    "ecsc_ns_raw_taucal": {
+      "aussc_mean": 0.7974,
+      "aussc_std": 0.1212,
+      "kt50_mean": 0.7381,
+      "finJ_mean": 0.9476,
+      "t50W_mean": 0.0147,
+      "p50_mean": 0.5307,
+      "clin_mean": 3.47,
+      "cov_mean": 0.8926,
+      "vs_entropy_aussc": {
+        "mean_diff": -0.0088,
+        "ci95": [
+          -0.0238,
+          0.0043
+        ],
+        "wtl": "8/1/6",
+        "p": 0.826049
+      },
+      "vs_entropy_kt50": {
+        "mean_diff": 0.0127,
+        "ci95": [
+          -0.0097,
+          0.0366
+        ],
+        "wtl": "7/0/8",
+        "p": 0.532047
+      },
+      "vs_entropy_finJ": {
+        "mean_diff": 0.0044,
+        "ci95": [
+          -0.0101,
+          0.0189
+        ],
+        "wtl": "4/8/3",
+        "p": 0.608874
+      },
+      "vs_entropy_t50W": {
+        "mean_diff": 0.0009,
+        "ci95": [
+          -0.0009,
+          0.0027
+        ],
+        "wtl": "3/11/1",
+        "p": 0.13057
+      },
+      "vs_orig_shortcut_raw_aussc": {
+        "mean_diff": 0.0254,
+        "ci95": [
+          0.0004,
+          0.0505
+        ],
+        "wtl": "12/0/3",
+        "p": 0.055359
+      },
+      "rank_hist_cur_mean": {
+        "1-25": 20.47,
+        "26-40": 12.4,
+        "41-50": 10.2,
+        "51-60": 11.07,
+        "61-75": 15.4,
+        "76-100": 21.67,
+        "101-150": 32.27,
+        "151+": 26.53
+      }
+    },
+    "ecsc_ns_Tout_taucal": {
+      "aussc_mean": 0.8066,
+      "aussc_std": 0.1151,
+      "kt50_mean": 0.7518,
+      "finJ_mean": 0.9476,
+      "t50W_mean": 0.0156,
+      "p50_mean": 0.5333,
+      "clin_mean": 3.53,
+      "cov_mean": 0.8929,
+      "vs_entropy_aussc": {
+        "mean_diff": 0.0004,
+        "ci95": [
+          -0.012,
+          0.0112
+        ],
+        "wtl": "9/1/5",
+        "p": 0.777511
+      },
+      "vs_entropy_kt50": {
+        "mean_diff": 0.0264,
+        "ci95": [
+          0.0059,
+          0.0501
+        ],
+        "wtl": "9/1/5",
+        "p": 0.064039
+      },
+      "vs_entropy_finJ": {
+        "mean_diff": 0.0044,
+        "ci95": [
+          -0.0097,
+          0.0191
+        ],
+        "wtl": "4/8/3",
+        "p": 0.442771
+      },
+      "vs_entropy_t50W": {
+        "mean_diff": 0.0018,
+        "ci95": [
+          0.0004,
+          0.0031
+        ],
+        "wtl": "4/11/0",
+        "p": 0.058782
+      },
+      "vs_orig_shortcut_raw_aussc": {
+        "mean_diff": 0.0346,
+        "ci95": [
+          0.0048,
+          0.0661
+        ],
+        "wtl": "11/0/4",
+        "p": 0.072998
+      },
+      "rank_hist_cur_mean": {
+        "1-25": 21.47,
+        "26-40": 13.13,
+        "41-50": 10.2,
+        "51-60": 12.2,
+        "61-75": 14.4,
+        "76-100": 21.27,
+        "101-150": 32.73,
+        "151+": 24.6
+      }
+    },
+    "ecsc_ns_Tout_remvar_notau": {
+      "aussc_mean": 0.8123,
+      "aussc_std": 0.1163,
+      "kt50_mean": 0.759,
+      "finJ_mean": 0.9603,
+      "t50W_mean": 0.0151,
+      "p50_mean": 0.5307,
+      "clin_mean": 3.53,
+      "cov_mean": 0.8925,
+      "vs_entropy_aussc": {
+        "mean_diff": 0.0061,
+        "ci95": [
+          -0.0061,
+          0.017
+        ],
+        "wtl": "10/0/5",
+        "p": 0.207764
+      },
+      "vs_entropy_kt50": {
+        "mean_diff": 0.0336,
+        "ci95": [
+          0.0124,
+          0.0584
+        ],
+        "wtl": "12/1/2",
+        "p": 0.009181
+      },
+      "vs_entropy_finJ": {
+        "mean_diff": 0.0171,
+        "ci95": [
+          0.0046,
+          0.0345
+        ],
+        "wtl": "5/10/0",
+        "p": 0.043114
+      },
+      "vs_entropy_t50W": {
+        "mean_diff": 0.0013,
+        "ci95": [
+          0.0,
+          0.0027
+        ],
+        "wtl": "3/12/0",
+        "p": 0.083265
+      },
+      "vs_orig_shortcut_raw_aussc": {
+        "mean_diff": 0.0403,
+        "ci95": [
+          0.0111,
+          0.0701
+        ],
+        "wtl": "13/0/2",
+        "p": 0.006714
+      },
+      "rank_hist_cur_mean": {
+        "1-25": 21.13,
+        "26-40": 13.6,
+        "41-50": 11.93,
+        "51-60": 11.07,
+        "61-75": 13.27,
+        "76-100": 21.4,
+        "101-150": 27.47,
+        "151+": 30.13
+      }
+    },
+    "ecsc_ns_pflat_taucal": {
+      "aussc_mean": 0.8084,
+      "aussc_std": 0.1142,
+      "kt50_mean": 0.7559,
+      "finJ_mean": 0.9451,
+      "t50W_mean": 0.016,
+      "p50_mean": 0.5307,
+      "clin_mean": 3.47,
+      "cov_mean": 0.8923,
+      "vs_entropy_aussc": {
+        "mean_diff": 0.0022,
+        "ci95": [
+          -0.0088,
+          0.0118
+        ],
+        "wtl": "8/1/6",
+        "p": 0.362686
+      },
+      "vs_entropy_kt50": {
+        "mean_diff": 0.0305,
+        "ci95": [
+          0.01,
+          0.055
+        ],
+        "wtl": "11/0/4",
+        "p": 0.018066
+      },
+      "vs_entropy_finJ": {
+        "mean_diff": 0.0019,
+        "ci95": [
+          -0.0146,
+          0.0193
+        ],
+        "wtl": "3/8/4",
+        "p": 0.609523
+      },
+      "vs_entropy_t50W": {
+        "mean_diff": 0.0022,
+        "ci95": [
+          0.0009,
+          0.004
+        ],
+        "wtl": "5/10/0",
+        "p": 0.03936
+      },
+      "vs_orig_shortcut_raw_aussc": {
+        "mean_diff": 0.0364,
+        "ci95": [
+          0.0078,
+          0.0675
+        ],
+        "wtl": "10/0/5",
+        "p": 0.047913
+      },
+      "rank_hist_cur_mean": {
+        "1-25": 20.6,
+        "26-40": 13.53,
+        "41-50": 9.87,
+        "51-60": 11.87,
+        "61-75": 14.67,
+        "76-100": 21.07,
+        "101-150": 33.53,
+        "151+": 24.87
+      }
+    }
+  },
+  "masked_cols": [
+    9,
+    43,
+    94,
+    128
+  ],
+  "elapsed_sec": 974.46,
+  "peak_vram_gb": 0.2519
+}

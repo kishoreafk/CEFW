@@ -1,0 +1,21 @@
+{
+  "id": "kishore00afk/cefw-act-stage-3-v3-primekg-t4",
+  "title": "CEFW-Act Stage 3 v3 PrimeKG T4",
+  "code_file": "run_v4_g2_ad_c1.ipynb",
+  "language": "python",
+  "kernel_type": "notebook",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "kishore00afk/faim-t2d-open-overlays",
+    "huynhnhuthuyk18hcm/primekg",
+    "kishore00afk/cefw-ad-open-overlays",
+    "kishore00afk/cefw-ad-2612-refresh",
+    "kishore00afk/cefw-esm2-650m-human"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

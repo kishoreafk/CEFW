@@ -1,0 +1,73 @@
+# CEFW-Act Stage 3: Open Proxy Replay Benchmark Config
+# Real open-access sources: PrimeKG / OpenBioLink + eQTL Catalogue r8 + Open Targets 26.09->26.12 + Pan-UKBB EUR/CSA
+seed: 42
+seeds: [42, 123, 2026]
+
+data:
+  cache_dir: /home/antigravity/cefw_act/cache/proxy_replay
+  # Primary real biological disease target benchmark: Type 2 Diabetes (MONDO_0005148)
+  disease_efo: MONDO_0005148
+  disease_name: "type 2 diabetes mellitus"
+  # Open Targets FTP releases verified available
+  ot_prev_release: "26.09"
+  ot_curr_release: "26.12"
+  # eQTL Catalogue r8 held-out tissue / ancestry studies (hidden oracle pool U_0)
+  eqtl_ftp_base: "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/r8/susie/"
+  heldout_tissues:
+    - "pancreas"
+    - "adipose_visceral"
+    - "liver"
+    - "muscle_skeletal"
+  # OpenBioLink or PrimeKG fallback
+  preferred_base_graph: "primekg"
+  max_genes: 4000
+  clip_csa_missing_frac: [0.0, 1.0]
+
+ego_cache:
+  k_hops: 2
+  max_neighbors_hop1: 32
+  max_neighbors_hop2: 16
+
+base_scorer:
+  hidden_dim: 64
+  num_heads: 4
+  dropout: 0.15
+  lr: 0.003
+  weight_decay: 0.0005
+  epochs: 40
+  batch_size: 256
+
+world_model:
+  embed_dim: 64
+  hidden_dim: 128
+  lr: 0.0025
+  weight_decay: 0.001
+  epochs: 90
+  batch_size: 256
+  lambda_ce: 1.5
+  lambda_var: 1.0
+  vicreg_var_coeff: 2.0
+  vicreg_cov_coeff: 0.08
+
+jepa_baseline:
+  embed_dim: 64
+  hidden_dim: 128
+  lr: 0.002
+  ema_momentum: 0.996
+  epochs: 35
+  batch_size: 256
+
+conformal:
+  alpha: 0.10
+  eps_min: 0.05
+  tv_gamma: 0.95
+  use_mvcp: true
+  mvcp_eta: 0.08
+  top_k_pool: 400
+
+acquisition:
+  rounds: 5
+  batch_size: 30
+  eps_greedy: 0.05
+  temperature: 0.5
+  stability_top_k: 50

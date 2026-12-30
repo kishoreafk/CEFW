@@ -1,0 +1,1432 @@
+{
+  "t2d": {
+    "disease": "t2d",
+    "n_seeds": 15,
+    "val_auroc_mean": 0.6383,
+    "val_auroc_std": 0.0223,
+    "val_auprc_mean": 0.4994,
+    "world_model_audit": {
+      "ens_delta_r10_vs_jepa": {
+        "n": 15,
+        "mean_a": 0.884,
+        "mean_b": 0.1131,
+        "mean_diff": 0.7709,
+        "ci95": [
+          0.7503,
+          0.7896
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "15/0/0"
+      },
+      "ens_rho_vs_jepa": {
+        "n": 15,
+        "mean_a": 0.8156,
+        "mean_b": 0.3196,
+        "mean_diff": 0.496,
+        "ci95": [
+          0.4355,
+          0.5509
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "15/0/0"
+      },
+      "ens_rmse_vs_det": {
+        "n": 15,
+        "mean_a": 0.1041,
+        "mean_b": 0.1317,
+        "mean_diff": -0.0277,
+        "ci95": [
+          -0.033,
+          -0.0224
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "0/0/15"
+      },
+      "err_sigma_pearson_mean": 0.373,
+      "err_sigma_spearman_mean": 0.3372
+    },
+    "paired_vs_baselines": {
+      "random": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5205,
+          "mean_diff": 0.0803,
+          "ci95": [
+            0.0619,
+            0.0976
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3399,
+          "mean_diff": 0.0507,
+          "ci95": [
+            0.0172,
+            0.0839
+          ],
+          "wilcoxon_p": 0.010254,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.5374,
+          "mean_diff": 0.1646,
+          "ci95": [
+            0.1401,
+            0.1877
+          ],
+          "wilcoxon_p": 0.000652,
+          "wtl": "15/0/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0346,
+          "mean_diff": 0.0693,
+          "ci95": [
+            0.056,
+            0.0818
+          ],
+          "wilcoxon_p": 0.000653,
+          "wtl": "15/0/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5573,
+          "mean_diff": -0.0347,
+          "ci95": [
+            -0.06,
+            -0.008
+          ],
+          "wilcoxon_p": 0.042189,
+          "wtl": "2/2/11"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3634,
+          "mean_diff": -0.0321,
+          "ci95": [
+            -0.0539,
+            -0.011
+          ],
+          "wilcoxon_p": 0.018066,
+          "wtl": "4/0/11"
+        }
+      },
+      "entropy": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.545,
+          "mean_diff": 0.0557,
+          "ci95": [
+            0.0327,
+            0.076
+          ],
+          "wilcoxon_p": 0.00116,
+          "wtl": "13/0/2"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3449,
+          "mean_diff": 0.0456,
+          "ci95": [
+            0.0183,
+            0.0713
+          ],
+          "wilcoxon_p": 0.010254,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.5938,
+          "mean_diff": 0.1082,
+          "ci95": [
+            0.0682,
+            0.1469
+          ],
+          "wilcoxon_p": 0.000427,
+          "wtl": "14/0/1"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0702,
+          "mean_diff": 0.0338,
+          "ci95": [
+            0.0151,
+            0.0524
+          ],
+          "wilcoxon_p": 0.008342,
+          "wtl": "12/1/2"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5467,
+          "mean_diff": -0.024,
+          "ci95": [
+            -0.0533,
+            0.0067
+          ],
+          "wilcoxon_p": 0.171808,
+          "wtl": "5/0/10"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3725,
+          "mean_diff": -0.0413,
+          "ci95": [
+            -0.0593,
+            -0.023
+          ],
+          "wilcoxon_p": 0.001526,
+          "wtl": "2/0/13"
+        }
+      },
+      "bald": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5144,
+          "mean_diff": 0.0864,
+          "ci95": [
+            0.0664,
+            0.1062
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3452,
+          "mean_diff": 0.0454,
+          "ci95": [
+            0.0164,
+            0.0723
+          ],
+          "wilcoxon_p": 0.008362,
+          "wtl": "11/0/4"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.5312,
+          "mean_diff": 0.1708,
+          "ci95": [
+            0.1465,
+            0.1938
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0276,
+          "mean_diff": 0.0764,
+          "ci95": [
+            0.0596,
+            0.0915
+          ],
+          "wilcoxon_p": 0.000652,
+          "wtl": "15/0/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.548,
+          "mean_diff": -0.0253,
+          "ci95": [
+            -0.0427,
+            -0.0067
+          ],
+          "wilcoxon_p": 0.025788,
+          "wtl": "2/4/9"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3701,
+          "mean_diff": -0.0388,
+          "ci95": [
+            -0.0604,
+            -0.0192
+          ],
+          "wilcoxon_p": 0.001526,
+          "wtl": "2/0/13"
+        }
+      },
+      "jepa": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5406,
+          "mean_diff": 0.0602,
+          "ci95": [
+            0.0392,
+            0.0801
+          ],
+          "wilcoxon_p": 0.000427,
+          "wtl": "14/0/1"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3355,
+          "mean_diff": 0.055,
+          "ci95": [
+            0.0301,
+            0.0778
+          ],
+          "wilcoxon_p": 0.003137,
+          "wtl": "14/0/1"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.5846,
+          "mean_diff": 0.1174,
+          "ci95": [
+            0.0779,
+            0.1514
+          ],
+          "wilcoxon_p": 0.001687,
+          "wtl": "13/1/1"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0498,
+          "mean_diff": 0.0542,
+          "ci95": [
+            0.0405,
+            0.0671
+          ],
+          "wilcoxon_p": 0.00097,
+          "wtl": "14/1/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5373,
+          "mean_diff": -0.0147,
+          "ci95": [
+            -0.0373,
+            0.008
+          ],
+          "wilcoxon_p": 0.192759,
+          "wtl": "5/2/8"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3637,
+          "mean_diff": -0.0325,
+          "ci95": [
+            -0.0564,
+            -0.0108
+          ],
+          "wilcoxon_p": 0.012451,
+          "wtl": "3/0/12"
+        }
+      },
+      "go_cbed": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5165,
+          "mean_diff": 0.0842,
+          "ci95": [
+            0.0666,
+            0.1015
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3458,
+          "mean_diff": 0.0447,
+          "ci95": [
+            0.0158,
+            0.0723
+          ],
+          "wilcoxon_p": 0.010254,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.5262,
+          "mean_diff": 0.1758,
+          "ci95": [
+            0.1556,
+            0.197
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0369,
+          "mean_diff": 0.0671,
+          "ci95": [
+            0.0458,
+            0.0866
+          ],
+          "wilcoxon_p": 0.001208,
+          "wtl": "13/1/1"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5427,
+          "mean_diff": -0.02,
+          "ci95": [
+            -0.0387,
+            -0.0
+          ],
+          "wilcoxon_p": 0.054335,
+          "wtl": "4/3/8"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3698,
+          "mean_diff": -0.0386,
+          "ci95": [
+            -0.0593,
+            -0.0186
+          ],
+          "wilcoxon_p": 0.002014,
+          "wtl": "2/0/13"
+        }
+      },
+      "cefw_v4_disc_amb": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5805,
+          "mean_diff": 0.0202,
+          "ci95": [
+            0.0042,
+            0.036
+          ],
+          "wilcoxon_p": 0.025574,
+          "wtl": "11/0/4"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3597,
+          "mean_diff": 0.0308,
+          "ci95": [
+            0.0085,
+            0.053
+          ],
+          "wilcoxon_p": 0.015076,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.6406,
+          "mean_diff": 0.0615,
+          "ci95": [
+            0.0386,
+            0.0842
+          ],
+          "wilcoxon_p": 0.001519,
+          "wtl": "13/1/1"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0707,
+          "mean_diff": 0.0333,
+          "ci95": [
+            0.0213,
+            0.0453
+          ],
+          "wilcoxon_p": 0.001348,
+          "wtl": "13/1/1"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5373,
+          "mean_diff": -0.0147,
+          "ci95": [
+            -0.0333,
+            0.0027
+          ],
+          "wilcoxon_p": 0.14136,
+          "wtl": "4/2/9"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3465,
+          "mean_diff": -0.0153,
+          "ci95": [
+            -0.0305,
+            -0.0004
+          ],
+          "wilcoxon_p": 0.151428,
+          "wtl": "6/0/9"
+        }
+      },
+      "cefw_v4_ecsc_det": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.5925,
+          "mean_diff": 0.0082,
+          "ci95": [
+            -0.0058,
+            0.0219
+          ],
+          "wilcoxon_p": 0.255893,
+          "wtl": "9/0/6"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3564,
+          "mean_diff": 0.0341,
+          "ci95": [
+            0.0139,
+            0.0553
+          ],
+          "wilcoxon_p": 0.010254,
+          "wtl": "11/0/4"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.6639,
+          "mean_diff": 0.0381,
+          "ci95": [
+            0.0152,
+            0.0599
+          ],
+          "wilcoxon_p": 0.010757,
+          "wtl": "10/3/2"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0804,
+          "mean_diff": 0.0235,
+          "ci95": [
+            0.0124,
+            0.0351
+          ],
+          "wilcoxon_p": 0.00315,
+          "wtl": "12/1/2"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5267,
+          "mean_diff": -0.004,
+          "ci95": [
+            -0.0187,
+            0.012
+          ],
+          "wilcoxon_p": 0.572558,
+          "wtl": "4/5/6"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3353,
+          "mean_diff": -0.0041,
+          "ci95": [
+            -0.0206,
+            0.0103
+          ],
+          "wilcoxon_p": 0.934082,
+          "wtl": "7/0/8"
+        }
+      },
+      "cefw_v4_ecsc_nodiv": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.6045,
+          "mean_diff": -0.0038,
+          "ci95": [
+            -0.0135,
+            0.0046
+          ],
+          "wilcoxon_p": 0.761536,
+          "wtl": "8/0/7"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3829,
+          "mean_diff": 0.0076,
+          "ci95": [
+            -0.0058,
+            0.0214
+          ],
+          "wilcoxon_p": 0.454285,
+          "wtl": "8/0/7"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.6848,
+          "mean_diff": 0.0173,
+          "ci95": [
+            -0.0011,
+            0.0343
+          ],
+          "wilcoxon_p": 0.091556,
+          "wtl": "9/3/3"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0916,
+          "mean_diff": 0.0124,
+          "ci95": [
+            0.0049,
+            0.02
+          ],
+          "wilcoxon_p": 0.014385,
+          "wtl": "11/2/2"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.5267,
+          "mean_diff": -0.004,
+          "ci95": [
+            -0.0147,
+            0.0067
+          ],
+          "wilcoxon_p": 0.820937,
+          "wtl": "4/4/7"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3451,
+          "mean_diff": -0.0138,
+          "ci95": [
+            -0.0256,
+            -0.0029
+          ],
+          "wilcoxon_p": 0.04126,
+          "wtl": "4/0/11"
+        }
+      },
+      "cefw_v4_ecsc": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.6007,
+          "mean_b": 0.6058,
+          "mean_diff": -0.0051,
+          "ci95": [
+            -0.0132,
+            0.0026
+          ],
+          "wilcoxon_p": 0.30029,
+          "wtl": "6/1/8"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.3905,
+          "mean_b": 0.3768,
+          "mean_diff": 0.0137,
+          "ci95": [
+            0.0034,
+            0.0252
+          ],
+          "wilcoxon_p": 0.047913,
+          "wtl": "11/0/4"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.702,
+          "mean_b": 0.6946,
+          "mean_diff": 0.0074,
+          "ci95": [
+            -0.0121,
+            0.0263
+          ],
+          "wilcoxon_p": 0.37384,
+          "wtl": "6/6/3"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.104,
+          "mean_b": 0.0938,
+          "mean_diff": 0.0102,
+          "ci95": [
+            0.0004,
+            0.0204
+          ],
+          "wilcoxon_p": 0.107531,
+          "wtl": "9/3/3"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5227,
+          "mean_b": 0.524,
+          "mean_diff": -0.0013,
+          "ci95": [
+            -0.0133,
+            0.0107
+          ],
+          "wilcoxon_p": 0.756526,
+          "wtl": "4/5/6"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.3313,
+          "mean_b": 0.3313,
+          "mean_diff": -0.0001,
+          "ci95": [
+            -0.0095,
+            0.0085
+          ],
+          "wilcoxon_p": 0.803955,
+          "wtl": "9/0/6"
+        }
+      }
+    }
+  },
+  "ad": {
+    "disease": "ad",
+    "n_seeds": 15,
+    "val_auroc_mean": 0.6365,
+    "val_auroc_std": 0.0249,
+    "val_auprc_mean": 0.4901,
+    "world_model_audit": {
+      "ens_delta_r10_vs_jepa": {
+        "n": 15,
+        "mean_a": 0.9739,
+        "mean_b": 0.1553,
+        "mean_diff": 0.8186,
+        "ci95": [
+          0.7962,
+          0.8395
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "15/0/0"
+      },
+      "ens_rho_vs_jepa": {
+        "n": 15,
+        "mean_a": 0.8769,
+        "mean_b": 0.3617,
+        "mean_diff": 0.5153,
+        "ci95": [
+          0.4531,
+          0.5727
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "15/0/0"
+      },
+      "ens_rmse_vs_det": {
+        "n": 15,
+        "mean_a": 0.0916,
+        "mean_b": 0.1078,
+        "mean_diff": -0.0162,
+        "ci95": [
+          -0.0197,
+          -0.0133
+        ],
+        "wilcoxon_p": 6.1e-05,
+        "wtl": "0/0/15"
+      },
+      "err_sigma_pearson_mean": 0.4019,
+      "err_sigma_spearman_mean": 0.4009
+    },
+    "paired_vs_baselines": {
+      "random": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.6837,
+          "mean_diff": 0.0658,
+          "ci95": [
+            0.0339,
+            0.0962
+          ],
+          "wilcoxon_p": 0.001526,
+          "wtl": "13/0/2"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.537,
+          "mean_diff": 0.138,
+          "ci95": [
+            0.086,
+            0.1927
+          ],
+          "wilcoxon_p": 0.000305,
+          "wtl": "13/0/2"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.7438,
+          "mean_diff": 0.1316,
+          "ci95": [
+            0.0863,
+            0.1745
+          ],
+          "wilcoxon_p": 0.001523,
+          "wtl": "13/1/1"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.008,
+          "mean_diff": 0.008,
+          "ci95": [
+            0.0035,
+            0.0133
+          ],
+          "wilcoxon_p": 0.011412,
+          "wtl": "8/7/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5427,
+          "mean_diff": -0.012,
+          "ci95": [
+            -0.0253,
+            0.0013
+          ],
+          "wilcoxon_p": 0.087321,
+          "wtl": "3/4/8"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2971,
+          "mean_diff": -0.0118,
+          "ci95": [
+            -0.0213,
+            -0.0029
+          ],
+          "wilcoxon_p": 0.04126,
+          "wtl": "4/0/11"
+        }
+      },
+      "entropy": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.8037,
+          "mean_diff": -0.0542,
+          "ci95": [
+            -0.0871,
+            -0.023
+          ],
+          "wilcoxon_p": 0.006714,
+          "wtl": "3/0/12"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.7113,
+          "mean_diff": -0.0363,
+          "ci95": [
+            -0.0999,
+            0.0231
+          ],
+          "wilcoxon_p": 0.363391,
+          "wtl": "7/0/8"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.9453,
+          "mean_diff": -0.07,
+          "ci95": [
+            -0.1158,
+            -0.0291
+          ],
+          "wilcoxon_p": 0.010793,
+          "wtl": "1/6/8"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0133,
+          "mean_diff": 0.0027,
+          "ci95": [
+            -0.0,
+            0.0058
+          ],
+          "wilcoxon_p": 0.131131,
+          "wtl": "5/9/1"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5333,
+          "mean_diff": -0.0027,
+          "ci95": [
+            -0.012,
+            0.0067
+          ],
+          "wilcoxon_p": 0.587937,
+          "wtl": "2/10/3"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2891,
+          "mean_diff": -0.0039,
+          "ci95": [
+            -0.0132,
+            0.0041
+          ],
+          "wilcoxon_p": 0.761536,
+          "wtl": "8/0/7"
+        }
+      },
+      "bald": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.6548,
+          "mean_diff": 0.0946,
+          "ci95": [
+            0.0685,
+            0.1232
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.5299,
+          "mean_diff": 0.1451,
+          "ci95": [
+            0.0916,
+            0.1992
+          ],
+          "wilcoxon_p": 0.000122,
+          "wtl": "14/0/1"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.6983,
+          "mean_diff": 0.177,
+          "ci95": [
+            0.1305,
+            0.2229
+          ],
+          "wilcoxon_p": 0.000979,
+          "wtl": "14/1/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0089,
+          "mean_diff": 0.0071,
+          "ci95": [
+            0.0035,
+            0.0111
+          ],
+          "wilcoxon_p": 0.01121,
+          "wtl": "8/7/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5413,
+          "mean_diff": -0.0107,
+          "ci95": [
+            -0.0293,
+            0.008
+          ],
+          "wilcoxon_p": 0.339632,
+          "wtl": "5/2/8"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2928,
+          "mean_diff": -0.0076,
+          "ci95": [
+            -0.021,
+            0.0029
+          ],
+          "wilcoxon_p": 0.629192,
+          "wtl": "7/0/8"
+        }
+      },
+      "jepa": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.6635,
+          "mean_diff": 0.0859,
+          "ci95": [
+            0.0593,
+            0.1145
+          ],
+          "wilcoxon_p": 0.000122,
+          "wtl": "14/0/1"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.5088,
+          "mean_diff": 0.1662,
+          "ci95": [
+            0.1235,
+            0.2114
+          ],
+          "wilcoxon_p": 6.1e-05,
+          "wtl": "15/0/0"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.7065,
+          "mean_diff": 0.1688,
+          "ci95": [
+            0.1248,
+            0.213
+          ],
+          "wilcoxon_p": 0.000653,
+          "wtl": "15/0/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0067,
+          "mean_diff": 0.0093,
+          "ci95": [
+            0.0058,
+            0.0129
+          ],
+          "wilcoxon_p": 0.003161,
+          "wtl": "11/4/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5333,
+          "mean_diff": -0.0027,
+          "ci95": [
+            -0.016,
+            0.0107
+          ],
+          "wilcoxon_p": 0.500184,
+          "wtl": "5/4/6"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2871,
+          "mean_diff": -0.0019,
+          "ci95": [
+            -0.0152,
+            0.0124
+          ],
+          "wilcoxon_p": 0.488708,
+          "wtl": "7/0/8"
+        }
+      },
+      "go_cbed": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.6972,
+          "mean_diff": 0.0522,
+          "ci95": [
+            0.0201,
+            0.0841
+          ],
+          "wilcoxon_p": 0.012451,
+          "wtl": "12/0/3"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.5848,
+          "mean_diff": 0.0902,
+          "ci95": [
+            0.0409,
+            0.1403
+          ],
+          "wilcoxon_p": 0.008362,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.7623,
+          "mean_diff": 0.113,
+          "ci95": [
+            0.0538,
+            0.1724
+          ],
+          "wilcoxon_p": 0.005772,
+          "wtl": "12/2/1"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0107,
+          "mean_diff": 0.0053,
+          "ci95": [
+            0.0013,
+            0.0098
+          ],
+          "wilcoxon_p": 0.027708,
+          "wtl": "6/9/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5347,
+          "mean_diff": -0.004,
+          "ci95": [
+            -0.0227,
+            0.0133
+          ],
+          "wilcoxon_p": 0.553075,
+          "wtl": "6/3/6"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2801,
+          "mean_diff": 0.0051,
+          "ci95": [
+            -0.0045,
+            0.0156
+          ],
+          "wilcoxon_p": 0.495434,
+          "wtl": "9/0/6"
+        }
+      },
+      "cefw_v4_disc_amb": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.6798,
+          "mean_diff": 0.0696,
+          "ci95": [
+            0.0502,
+            0.0883
+          ],
+          "wilcoxon_p": 0.000122,
+          "wtl": "14/0/1"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.5535,
+          "mean_diff": 0.1215,
+          "ci95": [
+            0.0862,
+            0.1537
+          ],
+          "wilcoxon_p": 0.000183,
+          "wtl": "14/0/1"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.7402,
+          "mean_diff": 0.1352,
+          "ci95": [
+            0.0976,
+            0.1731
+          ],
+          "wilcoxon_p": 0.000982,
+          "wtl": "14/1/0"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0071,
+          "mean_diff": 0.0089,
+          "ci95": [
+            0.0044,
+            0.0138
+          ],
+          "wilcoxon_p": 0.007474,
+          "wtl": "9/6/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.54,
+          "mean_diff": -0.0093,
+          "ci95": [
+            -0.02,
+            0.0013
+          ],
+          "wilcoxon_p": 0.043874,
+          "wtl": "3/5/7"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2831,
+          "mean_diff": 0.0021,
+          "ci95": [
+            -0.009,
+            0.0144
+          ],
+          "wilcoxon_p": 0.803955,
+          "wtl": "9/0/6"
+        }
+      },
+      "cefw_v4_ecsc_det": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.7413,
+          "mean_diff": 0.0081,
+          "ci95": [
+            -0.0024,
+            0.0196
+          ],
+          "wilcoxon_p": 0.330261,
+          "wtl": "9/0/6"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.6427,
+          "mean_diff": 0.0323,
+          "ci95": [
+            0.0095,
+            0.0549
+          ],
+          "wilcoxon_p": 0.008362,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.8708,
+          "mean_diff": 0.0046,
+          "ci95": [
+            -0.023,
+            0.033
+          ],
+          "wilcoxon_p": 0.674142,
+          "wtl": "3/9/3"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0124,
+          "mean_diff": 0.0036,
+          "ci95": [
+            0.0004,
+            0.0071
+          ],
+          "wilcoxon_p": 0.07075,
+          "wtl": "5/9/1"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.536,
+          "mean_diff": -0.0053,
+          "ci95": [
+            -0.016,
+            0.0053
+          ],
+          "wilcoxon_p": 0.350816,
+          "wtl": "2/8/5"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2862,
+          "mean_diff": -0.001,
+          "ci95": [
+            -0.0128,
+            0.0112
+          ],
+          "wilcoxon_p": 0.638672,
+          "wtl": "5/0/10"
+        }
+      },
+      "cefw_v4_ecsc_nodiv": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.7351,
+          "mean_diff": 0.0143,
+          "ci95": [
+            0.0089,
+            0.0199
+          ],
+          "wilcoxon_p": 0.000427,
+          "wtl": "14/0/1"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.6346,
+          "mean_diff": 0.0404,
+          "ci95": [
+            0.0244,
+            0.0558
+          ],
+          "wilcoxon_p": 0.00116,
+          "wtl": "12/0/3"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.8545,
+          "mean_diff": 0.0209,
+          "ci95": [
+            -0.0047,
+            0.0484
+          ],
+          "wilcoxon_p": 0.205343,
+          "wtl": "6/7/2"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0133,
+          "mean_diff": 0.0027,
+          "ci95": [
+            0.0009,
+            0.0049
+          ],
+          "wilcoxon_p": 0.042168,
+          "wtl": "5/10/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5373,
+          "mean_diff": -0.0067,
+          "ci95": [
+            -0.02,
+            0.0067
+          ],
+          "wilcoxon_p": 0.297178,
+          "wtl": "5/3/7"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2845,
+          "mean_diff": 0.0008,
+          "ci95": [
+            -0.0041,
+            0.0056
+          ],
+          "wilcoxon_p": 0.803955,
+          "wtl": "8/0/7"
+        }
+      },
+      "cefw_v4_ecsc": {
+        "aussc_jaccard50": {
+          "n": 15,
+          "mean_a": 0.7494,
+          "mean_b": 0.7322,
+          "mean_diff": 0.0173,
+          "ci95": [
+            0.0104,
+            0.0242
+          ],
+          "wilcoxon_p": 0.002329,
+          "wtl": "12/1/2"
+        },
+        "aussc_kendall50": {
+          "n": 15,
+          "mean_a": 0.675,
+          "mean_b": 0.6381,
+          "mean_diff": 0.0369,
+          "ci95": [
+            0.0202,
+            0.0523
+          ],
+          "wilcoxon_p": 0.002014,
+          "wtl": "13/0/2"
+        },
+        "final_jaccard50": {
+          "n": 15,
+          "mean_a": 0.8754,
+          "mean_b": 0.8428,
+          "mean_diff": 0.0325,
+          "ci95": [
+            0.006,
+            0.062
+          ],
+          "wilcoxon_p": 0.049804,
+          "wtl": "7/6/2"
+        },
+        "final_top50_witness_precision": {
+          "n": 15,
+          "mean_a": 0.016,
+          "mean_b": 0.0138,
+          "mean_diff": 0.0022,
+          "ci95": [
+            0.0004,
+            0.0044
+          ],
+          "wilcoxon_p": 0.067889,
+          "wtl": "4/11/0"
+        },
+        "final_precision50_2612": {
+          "n": 15,
+          "mean_a": 0.5307,
+          "mean_b": 0.5373,
+          "mean_diff": -0.0067,
+          "ci95": [
+            -0.0173,
+            0.0027
+          ],
+          "wilcoxon_p": 0.22096,
+          "wtl": "3/6/6"
+        },
+        "final_ndcg50_2612": {
+          "n": 15,
+          "mean_a": 0.2852,
+          "mean_b": 0.2864,
+          "mean_diff": -0.0012,
+          "ci95": [
+            -0.0071,
+            0.0043
+          ],
+          "wilcoxon_p": 0.846924,
+          "wtl": "8/0/7"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,569 @@
+"""Frozen 2-layer Signed Heterogeneous Graph Transformer (Signed-HGT) base scorer.
+
+Pure PyTorch implementation (zero dependency on torch_scatter), running natively
+on both CPU and CUDA GPUs. Incorporates node-type projections, relation/ancestry
+message transforms, and explicit signed effect_beta weighting so that flipping or
+adding a signed edge induces a faithful logit shift.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.synthetic_oracle import EdgeArray
+
+
+class SignedHGTLayer(nn.Module):
+    """Relation- and sign-aware heterogeneous attention message passing layer."""
+
+    def __init__(
+        self,
+        hidden_dim: int,
+        num_heads: int = 4,
+        num_node_types: int = 3,
+        num_rel_types: int = 3,
+        num_ancestries: int = 2,
+        dropout: float = 0.15,
+    ):
+        super().__init__()
+        assert hidden_dim % num_heads == 0
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = hidden_dim // num_heads
+        self.num_rel_types = num_rel_types
+        self.num_ancestries = num_ancestries
+        self.num_edge_kinds = num_rel_types * num_ancestries
+
+        # Node-type linear projections (compact HGT style)
+        self.k_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.v_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.node_type_bias = nn.Embedding(num_node_types, hidden_dim)
+
+        # Edge-kind (rel_type, ancestry) conditioning vectors + scaling
+        self.rel_att_scale = nn.Parameter(torch.ones(self.num_edge_kinds, num_heads))
+        self.rel_msg_scale = nn.Parameter(torch.ones(self.num_edge_kinds, hidden_dim))
+        self.rel_msg_gate = nn.Embedding(self.num_edge_kinds, hidden_dim)
+        # Signed effect transform preserves sign direction cleanly
+        self.sign_msg_proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
+        self.beta_weight = nn.Parameter(torch.tensor(0.8))
+
+        self.out_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim * 2),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim),
+        )
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> torch.Tensor:
+        N = h.shape[0]
+        if edge_src.numel() == 0:
+            return self.norm2(h + self.dropout(self.ffn(h)))
+
+        h_typed = h + self.node_type_bias(node_type)
+        Q = self.q_proj(h_typed).view(N, self.num_heads, self.head_dim)
+        K = self.k_proj(h_typed).view(N, self.num_heads, self.head_dim)
+        V = self.v_proj(h_typed)
+
+        edge_kind = edge_rel * self.num_ancestries + edge_anc  # [E]
+
+        # Attention score using magnitude of beta (sign modulates message direction)
+        q_e = Q[edge_dst]
+        k_e = K[edge_src]
+        att = (q_e * k_e).sum(dim=-1) / (self.head_dim ** 0.5)
+        att = att * self.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+        # Softmax-like bounded per-edge weighting normalized by sqrt(degree) for faithful linear additivity
+        # (so adding a strong flip-witness edge genuinely shifts the target logit instead of vanishing)
+        att_w = torch.sigmoid(att) * (0.35 + self.beta_weight.abs() * edge_beta.unsqueeze(-1))
+
+        # Signed message preserves both source features and direct edge polarity
+        signed_base = self.sign_msg_proj(torch.ones_like(V[edge_src]) * self.rel_msg_gate(edge_kind))
+        src_val = (V[edge_src] * self.rel_msg_scale[edge_kind]) + signed_base
+        msg = src_val * edge_sign.unsqueeze(-1)  # [E, D]
+        msg = (msg.view(-1, self.num_heads, self.head_dim) * att_w.unsqueeze(-1)).view(-1, self.hidden_dim)
+        msg = self.dropout(msg)
+
+        agg = torch.zeros_like(h)
+        agg.index_add_(0, edge_dst, msg)
+        deg = torch.zeros(N, 1, device=h.device, dtype=h.dtype)
+        deg.index_add_(0, edge_dst, torch.ones(edge_dst.shape[0], 1, device=h.device, dtype=h.dtype))
+        agg = agg / torch.sqrt(deg.clamp(min=1.0))
+
+        h1 = self.norm1(h + self.dropout(self.out_proj(agg)))
+        h2 = self.norm2(h1 + self.dropout(self.ffn(h1)))
+        return h2
+
+
+class SignedHGTScorer(nn.Module):
+    """2-layer Signed-HGT target viability scorer f_hat(v) = sigmoid(eta(v))."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_heads: int = 4,
+        num_node_types: int = 3,
+        num_rel_types: int = 3,
+        num_ancestries: int = 2,
+        dropout: float = 0.15,
+    ):
+        super().__init__()
+        self.in_proj = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.node_type_emb = nn.Embedding(num_node_types, hidden_dim)
+        self.layer1 = SignedHGTLayer(
+            hidden_dim, num_heads, num_node_types, num_rel_types, num_ancestries, dropout
+        )
+        self.layer2 = SignedHGTLayer(
+            hidden_dim, num_heads, num_node_types, num_rel_types, num_ancestries, dropout
+        )
+        # Direct signed regulatory evidence readout residual (ensures high edge-flip sensitivity)
+        self.signed_readout = nn.Linear(num_rel_types * num_ancestries, 1, bias=False)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.num_ancestries = num_ancestries
+        self.num_rel_types = num_rel_types
+
+    def forward_subgraph(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        center_idx: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        h0 = self.in_proj(x) + self.node_type_emb(node_type)
+        h1 = self.layer1(h0, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
+        h2 = self.layer2(h1, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
+
+        # Direct signed balance per (rel, ancestry) aggregated into dst
+        N = x.shape[0]
+        ek_dim = self.num_rel_types * self.num_ancestries
+        direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
+        if edge_src.numel() > 0:
+            ek = edge_rel * self.num_ancestries + edge_anc
+            contrib = torch.zeros(edge_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
+            contrib.scatter_(1, ek.unsqueeze(-1), (edge_sign * edge_beta).unsqueeze(-1))
+            direct_bal.index_add_(0, edge_dst, contrib)
+
+        if center_idx is not None:
+            h0_c = h0[center_idx]
+            h2_c = h2[center_idx]
+            db_c = direct_bal[center_idx]
+        else:
+            h0_c, h2_c, db_c = h0, h2, direct_bal
+
+        logits = self.head(torch.cat([h0_c, h2_c], dim=-1)).squeeze(-1) + self.signed_readout(db_c).squeeze(-1)
+        return logits, h2_c
+
+    def freeze(self) -> None:
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+
+class ChannelDecoupledSignedHGT(nn.Module):
+    """Channel-Decoupled Signed-Residual HGT separating structure from causal signed edges.
+
+    Architecture:
+        h_v = h_v^struct(PrimeKG PPI + non-disease ctx)
+            + gamma_v * h_v^causal(signed eQTL / GWAS only)
+
+    Causal message passing is normalized strictly by each gene's signed causal degree
+    (never total PrimeKG degree), and concatenates explicit per-gene signed conflict
+    statistics so a single flipped eQTL edge produces an un-diluted latent jump even
+    inside a dense PPI neighborhood.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_heads: int = 4,
+        num_node_types: int = 3,
+        num_rel_types: int = 4,
+        num_ancestries: int = 2,
+        causal_rel_types: Sequence[int] = (1, 2),
+        dropout: float = 0.15,
+    ):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.num_rel_types = num_rel_types
+        self.num_ancestries = num_ancestries
+        self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
+        self.causal_stat_dim = 8  # [pos, neg, disagree, net, log1p(deg), max_pos, max_neg, sas_net]
+
+        self.in_proj = nn.Sequential(
+            nn.Linear(in_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.node_type_emb = nn.Embedding(num_node_types, hidden_dim)
+
+        # Pathway 1: Structural (PrimeKG PPI + non-disease ctx)
+        self.struct_layer1 = SignedHGTLayer(
+            hidden_dim, num_heads, num_node_types, num_rel_types, num_ancestries, dropout
+        )
+        self.struct_layer2 = SignedHGTLayer(
+            hidden_dim, num_heads, num_node_types, num_rel_types, num_ancestries, dropout
+        )
+
+        # Pathway 2: Causal signed eQTL/GWAS ONLY (normalized strictly by causal degree!)
+        self.causal_layer1 = SignedHGTLayer(
+            hidden_dim, num_heads, num_node_types, num_rel_types, num_ancestries, dropout=0.05
+        )
+        # Direct causal signed balance & conflict projection (un-diluted by PrimeKG degree!)
+        self.causal_stat_proj = nn.Sequential(
+            nn.Linear(self.causal_stat_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+        self.causal_fuse = nn.Linear(hidden_dim * 2, hidden_dim)
+
+        # Learned scalar residual gate gamma_v in (0, 2), initialized near ~1.0
+        self.gamma_gate = nn.Sequential(
+            nn.Linear(hidden_dim + self.causal_stat_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+        nn.init.zeros_(self.gamma_gate[-1].weight)
+        nn.init.zeros_(self.gamma_gate[-1].bias)
+
+        self.signed_readout = nn.Linear(num_rel_types * num_ancestries, 1, bias=False)
+        self.conflict_readout = nn.Linear(self.causal_stat_dim, 1)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_dim * 2 + self.causal_stat_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def _causal_mask(self, edge_rel: torch.Tensor) -> torch.Tensor:
+        mask = torch.zeros_like(edge_rel, dtype=torch.bool)
+        for r in self.causal_rel_types:
+            mask = mask | (edge_rel == r)
+        return mask
+
+    def _compute_causal_stats(
+        self,
+        num_nodes: int,
+        c_dst: torch.Tensor,
+        c_anc: torch.Tensor,
+        c_sign: torch.Tensor,
+        c_beta: torch.Tensor,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> torch.Tensor:
+        stats = torch.zeros(num_nodes, self.causal_stat_dim, dtype=dtype, device=device)
+        if c_dst.numel() == 0:
+            return stats
+        pos_m = torch.where(c_sign >= 0, c_beta, torch.zeros_like(c_beta))
+        neg_m = torch.where(c_sign < 0, c_beta, torch.zeros_like(c_beta))
+        signed_b = c_sign * c_beta
+        sas_b = torch.where(c_anc == 1, signed_b, torch.zeros_like(signed_b))
+
+        pos_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
+        neg_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
+        deg_c = torch.zeros(num_nodes, dtype=dtype, device=device)
+        sas_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
+        pos_sum.index_add_(0, c_dst, pos_m)
+        neg_sum.index_add_(0, c_dst, neg_m)
+        deg_c.index_add_(0, c_dst, torch.ones_like(c_beta))
+        sas_sum.index_add_(0, c_dst, sas_b)
+
+        # Smooth max via scatter_reduce (PyTorch >= 1.12)
+        max_pos = torch.zeros(num_nodes, dtype=dtype, device=device)
+        max_neg = torch.zeros(num_nodes, dtype=dtype, device=device)
+        max_pos.scatter_reduce_(0, c_dst, pos_m, reduce="amax", include_self=True)
+        max_neg.scatter_reduce_(0, c_dst, neg_m, reduce="amax", include_self=True)
+
+        disagree = (2.0 * torch.minimum(pos_sum, neg_sum)) / (pos_sum + neg_sum + 1e-6)
+        # Normalize mass sums by sqrt(causal_deg) only (never total PrimeKG degree!)
+        denom = torch.sqrt(deg_c.clamp(min=1.0))
+        stats[:, 0] = pos_sum / denom
+        stats[:, 1] = neg_sum / denom
+        stats[:, 2] = disagree
+        stats[:, 3] = (pos_sum - neg_sum) / denom
+        stats[:, 4] = torch.log1p(deg_c)
+        stats[:, 5] = max_pos
+        stats[:, 6] = max_neg
+        stats[:, 7] = sas_sum / denom
+        return stats
+
+    def forward_subgraph(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        center_idx: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        N = x.shape[0]
+        h0 = self.in_proj(x) + self.node_type_emb(node_type)
+
+        if edge_src.numel() > 0:
+            c_mask = self._causal_mask(edge_rel)
+            s_mask = ~c_mask
+            s_src, s_dst, s_rel, s_anc, s_sign, s_beta = (
+                edge_src[s_mask], edge_dst[s_mask], edge_rel[s_mask],
+                edge_anc[s_mask], edge_sign[s_mask], edge_beta[s_mask],
+            )
+            c_src, c_dst, c_rel, c_anc, c_sign, c_beta = (
+                edge_src[c_mask], edge_dst[c_mask], edge_rel[c_mask],
+                edge_anc[c_mask], edge_sign[c_mask], edge_beta[c_mask],
+            )
+        else:
+            empty_l = edge_src
+            empty_f = edge_sign
+            s_src = s_dst = s_rel = s_anc = empty_l
+            s_sign = s_beta = empty_f
+            c_src = c_dst = c_rel = c_anc = empty_l
+            c_sign = c_beta = empty_f
+
+        # Pathway 1: Structural representation (PrimeKG PPI + non-disease ctx only)
+        hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+        h_struct = self.struct_layer2(hs1, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+
+        # Pathway 2: Causal signed representation (normalized strictly by signed causal degree)
+        causal_stats = self._compute_causal_stats(N, c_dst, c_anc, c_sign, c_beta, x.dtype, x.device)
+        hc_msg = self.causal_layer1(h0, node_type, c_src, c_dst, c_rel, c_anc, c_sign, c_beta)
+        h_causal = self.causal_fuse(torch.cat([hc_msg, self.causal_stat_proj(causal_stats)], dim=-1))
+
+        # Learned scalar residual gate gamma_v in (0, 2)
+        gamma_v = 2.0 * torch.sigmoid(self.gamma_gate(torch.cat([h_struct, causal_stats], dim=-1)))
+        h_final = h_struct + gamma_v * h_causal
+
+        # Direct causal signed balance per (rel, ancestry) — zero PrimeKG contamination
+        ek_dim = self.num_rel_types * self.num_ancestries
+        direct_bal = torch.zeros(N, ek_dim, device=x.device, dtype=x.dtype)
+        if c_src.numel() > 0:
+            ek = c_rel * self.num_ancestries + c_anc
+            contrib = torch.zeros(c_src.shape[0], ek_dim, device=x.device, dtype=x.dtype)
+            contrib.scatter_(1, ek.unsqueeze(-1), (c_sign * c_beta).unsqueeze(-1))
+            direct_bal.index_add_(0, c_dst, contrib)
+
+        if center_idx is not None:
+            h0_c = h0[center_idx]
+            hf_c = h_final[center_idx]
+            cs_c = causal_stats[center_idx]
+            db_c = direct_bal[center_idx]
+        else:
+            h0_c, hf_c, cs_c, db_c = h0, h_final, causal_stats, direct_bal
+
+        logits = (
+            self.head(torch.cat([h0_c, hf_c, cs_c], dim=-1)).squeeze(-1)
+            + self.signed_readout(db_c).squeeze(-1)
+            + self.conflict_readout(cs_c).squeeze(-1)
+        )
+        return logits, hf_c
+
+    def freeze(self) -> None:
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+
+
+def build_full_graph_tensors(
+    node_features: np.ndarray,
+    node_type: np.ndarray,
+    edges: EdgeArray,
+    device: torch.device,
+) -> dict:
+    return {
+        "x": torch.from_numpy(node_features.astype(np.float32)).to(device),
+        "node_type": torch.from_numpy(node_type.astype(np.int64)).to(device),
+        "edge_src": torch.from_numpy(edges.src.astype(np.int64)).to(device),
+        "edge_dst": torch.from_numpy(edges.dst.astype(np.int64)).to(device),
+        "edge_rel": torch.from_numpy(edges.rel_type.astype(np.int64)).to(device),
+        "edge_anc": torch.from_numpy(edges.ancestry.astype(np.int64)).to(device),
+        "edge_sign": torch.from_numpy(edges.sign.astype(np.float32)).to(device),
+        "edge_beta": torch.from_numpy(edges.beta.astype(np.float32)).to(device),
+    }
+
+
+def train_base_scorer(
+    model: SignedHGTScorer,
+    node_features: np.ndarray,
+    node_type: np.ndarray,
+    edges: EdgeArray,
+    train_genes: np.ndarray,
+    val_genes: np.ndarray,
+    labels: np.ndarray,
+    cfg: dict,
+    device: torch.device,
+) -> Tuple[SignedHGTScorer, dict]:
+    """Train the 2-layer Signed-HGT base scorer on observed graph G_0 and freeze it."""
+    model = model.to(device)
+    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
+    tr_idx = torch.from_numpy(train_genes.astype(np.int64)).to(device)
+    va_idx = torch.from_numpy(val_genes.astype(np.int64)).to(device)
+
+    opt = torch.optim.AdamW(
+        model.parameters(),
+        lr=float(cfg.get("lr", 0.003)),
+        weight_decay=float(cfg.get("weight_decay", 0.0005)),
+    )
+    epochs = int(cfg.get("epochs", 40))
+
+    best_loss = float("inf")
+    best_state = None
+    history = []
+    for ep in range(epochs):
+        model.train()
+        opt.zero_grad()
+        logits, _ = model.forward_subgraph(
+            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
+        loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+        opt.step()
+
+        if (ep + 1) % 5 == 0 or ep == epochs - 1:
+            model.eval()
+            with torch.no_grad():
+                val_logits, _ = model.forward_subgraph(
+                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                )
+                v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
+                v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
+                v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
+            history.append({"epoch": ep + 1, "train_bce": float(loss.item()), "val_bce": v_loss, "val_acc": v_acc})
+            if v_loss < best_loss:
+                best_loss = v_loss
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.freeze()
+
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    with torch.no_grad():
+        logits, _ = model.forward_subgraph(
+            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
+        probs = torch.sigmoid(logits).cpu().numpy()
+    metrics = {
+        "val_bce": round(best_loss, 4),
+        "val_auprc": round(float(average_precision_score(labels[val_genes], probs[val_genes])), 4),
+        "val_auroc": round(float(roc_auc_score(labels[val_genes], probs[val_genes])), 4),
+        "val_acc": round(float(((probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
+        "train_auroc": round(float(roc_auc_score(labels[train_genes], probs[train_genes])), 4),
+    }
+    return model, metrics
+
+
+@torch.no_grad()
+def predict_logits(
+    model: SignedHGTScorer,
+    node_features: np.ndarray,
+    node_type: np.ndarray,
+    edges: EdgeArray,
+    node_indices: np.ndarray,
+    device: torch.device,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Run frozen base scorer on a graph snapshot and return (logits, hidden_emb) for node_indices."""
+    model.eval()
+    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    logits, h = model.forward_subgraph(
+        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+    )
+    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
+    return logits[idx_t].cpu().numpy(), h[idx_t].cpu().numpy()
+
+
+@torch.no_grad()
+def predict_mc_dropout_probs(
+    model: SignedHGTScorer,
+    node_features: np.ndarray,
+    node_type: np.ndarray,
+    edges: EdgeArray,
+    node_indices: np.ndarray,
+    device: torch.device,
+    mc_samples: int = 8,
+) -> np.ndarray:
+    """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
+    model.train()  # activates dropout only; requires_grad remains False
+    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(device)
+    outs = []
+    for _ in range(mc_samples):
+        logits, _ = model.forward_subgraph(
+            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
+        outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
+    model.eval()
+    return np.stack(outs, axis=0)
+
+
+@torch.no_grad()
+def exact_counterfactual_logit_shifts(
+    model: SignedHGTScorer,
+    ego_cache: EgoSubgraphCache,
+    dst_nodes: Sequence[int],
+    extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
+    skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
+    device: torch.device = torch.device("cpu"),
+    batch_size: int = 128,
+) -> np.ndarray:
+    """Compute exact delta_eta = eta(G_t + edit) - eta(G_t) using local 2-hop ego-subgraphs."""
+    model.eval()
+    n = len(dst_nodes)
+    deltas = np.zeros(n, dtype=np.float32)
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        chunk_dst = dst_nodes[start:end]
+        sk_chunk = skip_edges[start:end] if skip_edges is not None else None
+        ex_chunk = extra_edges[start:end] if extra_edges is not None else None
+
+        base_batch = ego_cache.extract_local_2hop_tensors(chunk_dst, device=device)
+        pert_batch = ego_cache.extract_local_2hop_tensors(
+            chunk_dst, extra_edges=ex_chunk, skip_edges=sk_chunk, device=device
+        )
+        base_logits, _ = model.forward_subgraph(**base_batch)
+        pert_logits, _ = model.forward_subgraph(**pert_batch)
+        deltas[start:end] = (pert_logits - base_logits).cpu().numpy()
+    return deltas

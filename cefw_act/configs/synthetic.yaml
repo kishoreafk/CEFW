@@ -1,0 +1,82 @@
+# CEFW-Act Stage 1 & Stage 2: Synthetic Signed-Conflict Graph Oracle Config
+seed: 42
+seeds: [42, 123, 2026]
+
+oracle:
+  num_genes: 2000
+  num_tissues: 1000
+  num_diseases: 1000
+  num_full_edges: 40000
+  num_candidates: 200
+  num_cal_genes: 400
+  num_train_genes: 1400
+  feature_dim: 24
+  hide_sas_rate: 0.72
+  hide_eur_tissue_rate: 0.45
+  hide_low_deg_boost: 0.20
+  conflict_candidate_frac: 0.30
+  null_pool_ratio: 0.35
+  viability_target_prev: 0.42
+  oracle_noise_std: 0.15
+
+ego_cache:
+  k_hops: 2
+  max_neighbors_hop1: 32
+  max_neighbors_hop2: 16
+
+base_scorer:
+  hidden_dim: 64
+  num_heads: 4
+  dropout: 0.15
+  lr: 0.003
+  weight_decay: 0.0005
+  epochs: 40
+  batch_size: 256
+
+world_model:
+  embed_dim: 96
+  hidden_dim: 160
+  lr: 0.0025
+  weight_decay: 0.001
+  epochs: 120
+  batch_size: 512
+  lambda_ce: 1.5
+  lambda_var: 1.0
+  vicreg_sim_coeff: 0.0
+  vicreg_var_coeff: 2.0
+  vicreg_cov_coeff: 0.08
+  mask_samples_per_node: 6
+  neg_null_ratio: 0.35
+
+jepa_baseline:
+  embed_dim: 96
+  hidden_dim: 160
+  lr: 0.002
+  ema_momentum: 0.996
+  epochs: 35
+  batch_size: 256
+
+go_cbed_baseline:
+  latent_dim: 32
+  hidden_dim: 96
+  lr: 0.003
+  epochs: 30
+  beta_kl: 0.05
+  online_updates_per_round: 10
+
+conformal:
+  alpha: 0.10
+  eps_min: 0.05
+  tv_gamma: 0.95
+  use_mvcp: true
+  mvcp_eta: 0.08
+  top_k_pool: 400
+
+acquisition:
+  rounds: 10
+  batch_size: 20
+  eps_greedy: 0.05
+  temperature: 0.5
+  stability_top_k: 50
+  stability_threshold: 0.90
+  stage1_rollout_count: 2000

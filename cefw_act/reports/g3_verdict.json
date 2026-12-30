@@ -1,0 +1,56 @@
+{
+  "gate": "G3",
+  "primary_policy": "cefw_v4_ecsc_cal",
+  "calibrator": "frozen_ChannelDecoupledSignedHGT_plus_exact_finite_sample_mondrian_tv_gamma_0.95",
+  "alpha": 0.10,
+  "peak_vram_gb": 0.2687,
+  "t2d": {
+    "mean_coverage": 0.8970,
+    "min_seed_round_coverage": 0.8686,
+    "max_seed_round_coverage": 0.9400,
+    "final_group_coverages_mean": {
+      "CSA_depleted_high_deg": 0.8954,
+      "CSA_depleted_low_deg": 0.9045,
+      "CSA_covered_high_deg": 0.8930,
+      "CSA_covered_low_deg": 0.8859
+    },
+    "worst_final_stratum_mean": 0.8859,
+    "top50_witness_precision": 0.1040,
+    "rank_t50w": 1,
+    "ot_2612_p50": 0.5227,
+    "ot_2612_new_hits_at_50": 3.67,
+    "ot_2612_clinical_hits_at_50": 1.33
+  },
+  "ad": {
+    "ot_source": "api.2612.platform.opentargets.org/graphql (true 26.12, 14060 merged, 803 new_2612, 314 clinical_precedence)",
+    "mean_coverage": 0.8941,
+    "min_seed_round_coverage": 0.8543,
+    "max_seed_round_coverage": 0.9343,
+    "final_group_coverages_mean": {
+      "cov_high_deg": 0.8780,
+      "cov_low_deg": 0.8851,
+      "scarce_high_deg": 0.8789,
+      "scarce_low_deg": 0.8941
+    },
+    "worst_final_stratum_mean": 0.8780,
+    "top50_witness_precision": 0.0160,
+    "rank_t50w": 1,
+    "ot_2612_p50": 0.5307,
+    "ot_2612_new_hits_at_50": 0.93,
+    "ot_2612_clinical_hits_at_50": 3.40
+  },
+  "optional_3rd_disease_ibd": "Deferred (MONDO_0005265 OT 26.12 verified 8,818 targets; IBDverse QTS000045 metadata verified in eQTL Catalogue r8; FTP path differed from /susie/ and left optional pending G2/G3 completion).",
+  "checks": {
+    "t2d_mean_cov_approx_090": true,
+    "ad_mean_cov_approx_090": true,
+    "t2d_worst_stratum_ge_089": false,
+    "ad_worst_stratum_ge_089": false,
+    "beats_all_5_baselines_t50w_t2d": true,
+    "beats_all_5_baselines_t50w_ad": true,
+    "beats_all_5_baselines_aussc_t2d": true,
+    "beats_all_5_baselines_aussc_ad": false,
+    "beats_all_5_baselines_p50": false,
+    "vram_lt_1_5gb": true
+  },
+  "verdict": "PARTIAL_PASS_DOCUMENTED_TRADEOFFS"
+}

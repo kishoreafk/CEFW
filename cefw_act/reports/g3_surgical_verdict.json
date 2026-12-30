@@ -1,0 +1,202 @@
+{
+  "target_worst_stratum_final": 0.895,
+  "baseline_config": {
+    "T_scorer_on": false,
+    "gamma": 0.95,
+    "alpha_eff": 0.1
+  },
+  "num_passing_configs_0895": 6,
+  "baseline_t2d": {
+    "T_scorer_on": false,
+    "gamma": 0.95,
+    "alpha_eff": 0.1,
+    "theo_eff_target_t5": 0.9093,
+    "marginal_mean_cov": 0.8963,
+    "final_marginal_cov": 0.8941,
+    "min_cell_cov": 0.8686,
+    "max_cell_cov": 0.9457,
+    "r0_strata_mean": {
+      "CSA_depleted_high_deg": 0.9033,
+      "CSA_depleted_low_deg": 0.9075,
+      "CSA_covered_high_deg": 0.9019,
+      "CSA_covered_low_deg": 0.8852
+    },
+    "final_strata_mean": {
+      "CSA_depleted_high_deg": 0.8949,
+      "CSA_depleted_low_deg": 0.9067,
+      "CSA_covered_high_deg": 0.8932,
+      "CSA_covered_low_deg": 0.8834
+    },
+    "worst_stratum_final_name": "CSA_covered_low_deg",
+    "worst_stratum_final_cov": 0.8834,
+    "worst_stratum_under_090": 0.0166,
+    "mean_shortlist_size": 222.36,
+    "final_shortlist_size": 222.53,
+    "mean_ambiguous_count": 215.44,
+    "mean_set_size": 1.6156
+  },
+  "baseline_ad": {
+    "T_scorer_on": false,
+    "gamma": 0.95,
+    "alpha_eff": 0.1,
+    "theo_eff_target_t5": 0.9093,
+    "marginal_mean_cov": 0.8961,
+    "final_marginal_cov": 0.8878,
+    "min_cell_cov": 0.8543,
+    "max_cell_cov": 0.9343,
+    "r0_strata_mean": {
+      "cov_high_deg": 0.9007,
+      "cov_low_deg": 0.8911,
+      "scarce_high_deg": 0.9121,
+      "scarce_low_deg": 0.9012
+    },
+    "final_strata_mean": {
+      "cov_high_deg": 0.877,
+      "cov_low_deg": 0.8842,
+      "scarce_high_deg": 0.8832,
+      "scarce_low_deg": 0.8972
+    },
+    "worst_stratum_final_name": "cov_high_deg",
+    "worst_stratum_final_cov": 0.877,
+    "worst_stratum_under_090": 0.023,
+    "mean_shortlist_size": 221.36,
+    "final_shortlist_size": 217.47,
+    "mean_ambiguous_count": 212.46,
+    "mean_set_size": 1.607
+  },
+  "t_scorer_only_t2d": {
+    "T_scorer_on": true,
+    "gamma": 0.95,
+    "alpha_eff": 0.1,
+    "theo_eff_target_t5": 0.9093,
+    "marginal_mean_cov": 0.8963,
+    "final_marginal_cov": 0.8941,
+    "min_cell_cov": 0.8686,
+    "max_cell_cov": 0.9457,
+    "r0_strata_mean": {
+      "CSA_depleted_high_deg": 0.9033,
+      "CSA_depleted_low_deg": 0.9075,
+      "CSA_covered_high_deg": 0.9019,
+      "CSA_covered_low_deg": 0.8852
+    },
+    "final_strata_mean": {
+      "CSA_depleted_high_deg": 0.8949,
+      "CSA_depleted_low_deg": 0.9067,
+      "CSA_covered_high_deg": 0.8932,
+      "CSA_covered_low_deg": 0.8834
+    },
+    "worst_stratum_final_name": "CSA_covered_low_deg",
+    "worst_stratum_final_cov": 0.8834,
+    "worst_stratum_under_090": 0.0166,
+    "mean_shortlist_size": 222.36,
+    "final_shortlist_size": 222.53,
+    "mean_ambiguous_count": 215.44,
+    "mean_set_size": 1.6156
+  },
+  "t_scorer_only_ad": {
+    "T_scorer_on": true,
+    "gamma": 0.95,
+    "alpha_eff": 0.1,
+    "theo_eff_target_t5": 0.9093,
+    "marginal_mean_cov": 0.8961,
+    "final_marginal_cov": 0.8878,
+    "min_cell_cov": 0.8543,
+    "max_cell_cov": 0.9343,
+    "r0_strata_mean": {
+      "cov_high_deg": 0.9007,
+      "cov_low_deg": 0.8911,
+      "scarce_high_deg": 0.9121,
+      "scarce_low_deg": 0.9012
+    },
+    "final_strata_mean": {
+      "cov_high_deg": 0.877,
+      "cov_low_deg": 0.8842,
+      "scarce_high_deg": 0.8832,
+      "scarce_low_deg": 0.8972
+    },
+    "worst_stratum_final_name": "cov_high_deg",
+    "worst_stratum_final_cov": 0.877,
+    "worst_stratum_under_090": 0.023,
+    "mean_shortlist_size": 221.36,
+    "final_shortlist_size": 217.47,
+    "mean_ambiguous_count": 212.46,
+    "mean_set_size": 1.607
+  },
+  "recommended_config": {
+    "T_scorer_on": false,
+    "gamma": 0.85,
+    "alpha_eff": 0.085
+  },
+  "recommended_t2d": {
+    "T_scorer_on": false,
+    "gamma": 0.85,
+    "alpha_eff": 0.085,
+    "theo_eff_target_t5": 0.9315,
+    "marginal_mean_cov": 0.9198,
+    "final_marginal_cov": 0.9213,
+    "min_cell_cov": 0.8886,
+    "max_cell_cov": 0.9686,
+    "r0_strata_mean": {
+      "CSA_depleted_high_deg": 0.928,
+      "CSA_depleted_low_deg": 0.9238,
+      "CSA_covered_high_deg": 0.921,
+      "CSA_covered_low_deg": 0.9038
+    },
+    "final_strata_mean": {
+      "CSA_depleted_high_deg": 0.9258,
+      "CSA_depleted_low_deg": 0.9241,
+      "CSA_covered_high_deg": 0.9222,
+      "CSA_covered_low_deg": 0.915
+    },
+    "worst_stratum_final_name": "CSA_covered_low_deg",
+    "worst_stratum_final_cov": 0.915,
+    "worst_stratum_under_090": 0.0,
+    "mean_shortlist_size": 242.34,
+    "final_shortlist_size": 245.33,
+    "mean_ambiguous_count": 237.13,
+    "mean_set_size": 1.6775
+  },
+  "recommended_ad": {
+    "T_scorer_on": false,
+    "gamma": 0.85,
+    "alpha_eff": 0.085,
+    "theo_eff_target_t5": 0.9315,
+    "marginal_mean_cov": 0.9116,
+    "final_marginal_cov": 0.9099,
+    "min_cell_cov": 0.8714,
+    "max_cell_cov": 0.9543,
+    "r0_strata_mean": {
+      "cov_high_deg": 0.9096,
+      "cov_low_deg": 0.9059,
+      "scarce_high_deg": 0.9242,
+      "scarce_low_deg": 0.9135
+    },
+    "final_strata_mean": {
+      "cov_high_deg": 0.8996,
+      "cov_low_deg": 0.9292,
+      "scarce_high_deg": 0.9012,
+      "scarce_low_deg": 0.9136
+    },
+    "worst_stratum_final_name": "cov_high_deg",
+    "worst_stratum_final_cov": 0.8996,
+    "worst_stratum_under_090": 0.0004,
+    "mean_shortlist_size": 240.38,
+    "final_shortlist_size": 243.2,
+    "mean_ambiguous_count": 232.91,
+    "mean_set_size": 1.6655
+  },
+  "verdict": "PASS",
+  "best_alpha010_config": {
+    "config": {
+      "T_scorer_on": true,
+      "gamma": 0.8,
+      "alpha_eff": 0.1
+    },
+    "t2d_ws": 0.9002,
+    "ad_ws": 0.8866,
+    "t2d_marg": 0.9031,
+    "ad_marg": 0.9004,
+    "t2d_sl": 228.53,
+    "ad_sl": 226.71
+  }
+}

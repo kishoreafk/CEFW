@@ -1,0 +1,13 @@
+{
+  "disease_id": "MONDO_0004975",
+  "disease_name": "Alzheimer disease",
+  "eqtl_edges": 58744,
+  "eqtl_genes": 9386,
+  "ot_2609_genes": 12918,
+  "ot_2612_genes": 13006,
+  "ot_merged_genes": 13070,
+  "ot_new_2612": 88,
+  "ot_chembl_2612": 0,
+  "ot_gwas_cs_2612": 2159,
+  "overlap_eqtl_ot": 4226
+}

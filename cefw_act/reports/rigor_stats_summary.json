@@ -1,0 +1,2212 @@
+{
+  "stage2_thresholds": {
+    "cefw_act": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.7969,
+      "rJ75_per_seed": [
+        3,
+        3,
+        7
+      ],
+      "rJ75_mean": 4.33,
+      "rJ80_per_seed": [
+        8,
+        9,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    },
+    "bald": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.7255,
+      "rJ75_per_seed": [
+        11,
+        10,
+        11
+      ],
+      "rJ75_mean": 10.67,
+      "rJ80_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    },
+    "entropy": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.7164,
+      "rJ75_per_seed": [
+        9,
+        11,
+        11
+      ],
+      "rJ75_mean": 10.33,
+      "rJ80_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    },
+    "jepa": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.667,
+      "rJ75_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ75_mean": 11.0,
+      "rJ80_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    },
+    "go_cbed": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.6496,
+      "rJ75_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ75_mean": 11.0,
+      "rJ80_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    },
+    "random": {
+      "j0_mean": 0.6311,
+      "j_final_mean": 0.6405,
+      "rJ75_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ75_mean": 11.0,
+      "rJ80_per_seed": [
+        11,
+        11,
+        11
+      ],
+      "rJ90_per_seed": [
+        11,
+        11,
+        11
+      ]
+    }
+  },
+  "t2d_15seed": {
+    "label": "t2d_15seed",
+    "n_seeds": 15,
+    "comparisons": {
+      "AUSSC_J50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.6717,
+          "std_a": 0.091,
+          "mean_b": 0.664,
+          "std_b": 0.1004,
+          "diff_mean": 0.0077,
+          "ci95_lo": -0.0184,
+          "ci95_hi": 0.037,
+          "wilcoxon_p_two_sided": 0.977966,
+          "wilcoxon_p_greater": 0.488983,
+          "wtl": "6/0/9"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.6717,
+          "std_a": 0.091,
+          "mean_b": 0.6215,
+          "std_b": 0.0763,
+          "diff_mean": 0.0502,
+          "ci95_lo": 0.0231,
+          "ci95_hi": 0.0784,
+          "wilcoxon_p_two_sided": 0.009181,
+          "wilcoxon_p_greater": 0.004591,
+          "wtl": "11/1/3"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.6717,
+          "std_a": 0.091,
+          "mean_b": 0.6239,
+          "std_b": 0.0833,
+          "diff_mean": 0.0478,
+          "ci95_lo": 0.0246,
+          "ci95_hi": 0.0738,
+          "wilcoxon_p_two_sided": 0.00061,
+          "wilcoxon_p_greater": 0.000305,
+          "wtl": "13/0/2"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.6717,
+          "std_a": 0.091,
+          "mean_b": 0.616,
+          "std_b": 0.0742,
+          "diff_mean": 0.0557,
+          "ci95_lo": 0.0327,
+          "ci95_hi": 0.0782,
+          "wilcoxon_p_two_sided": 0.000854,
+          "wilcoxon_p_greater": 0.000427,
+          "wtl": "12/0/3"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.6717,
+          "std_a": 0.091,
+          "mean_b": 0.609,
+          "std_b": 0.0768,
+          "diff_mean": 0.0627,
+          "ci95_lo": 0.0396,
+          "ci95_hi": 0.0866,
+          "wilcoxon_p_two_sided": 0.000427,
+          "wilcoxon_p_greater": 0.000214,
+          "wtl": "13/0/2"
+        }
+      },
+      "AUSSC_KT50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.5248,
+          "std_a": 0.1046,
+          "mean_b": 0.5252,
+          "std_b": 0.0985,
+          "diff_mean": -0.0004,
+          "ci95_lo": -0.028,
+          "ci95_hi": 0.0289,
+          "wilcoxon_p_two_sided": 0.846924,
+          "wilcoxon_p_greater": 0.598022,
+          "wtl": "7/0/8"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.5248,
+          "std_a": 0.1046,
+          "mean_b": 0.4998,
+          "std_b": 0.1035,
+          "diff_mean": 0.025,
+          "ci95_lo": -0.0004,
+          "ci95_hi": 0.0543,
+          "wilcoxon_p_two_sided": 0.207764,
+          "wilcoxon_p_greater": 0.103882,
+          "wtl": "8/0/7"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.5248,
+          "std_a": 0.1046,
+          "mean_b": 0.5195,
+          "std_b": 0.1061,
+          "diff_mean": 0.0053,
+          "ci95_lo": -0.0184,
+          "ci95_hi": 0.0296,
+          "wilcoxon_p_two_sided": 0.678772,
+          "wilcoxon_p_greater": 0.339386,
+          "wtl": "7/0/8"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.5248,
+          "std_a": 0.1046,
+          "mean_b": 0.5032,
+          "std_b": 0.098,
+          "diff_mean": 0.0216,
+          "ci95_lo": -0.0002,
+          "ci95_hi": 0.0449,
+          "wilcoxon_p_two_sided": 0.135376,
+          "wilcoxon_p_greater": 0.067688,
+          "wtl": "8/0/7"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.5248,
+          "std_a": 0.1046,
+          "mean_b": 0.4994,
+          "std_b": 0.1003,
+          "diff_mean": 0.0255,
+          "ci95_lo": 0.0031,
+          "ci95_hi": 0.0505,
+          "wilcoxon_p_two_sided": 0.187622,
+          "wilcoxon_p_greater": 0.093811,
+          "wtl": "9/0/6"
+        }
+      },
+      "Final_J50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.7214,
+          "std_a": 0.1104,
+          "mean_b": 0.723,
+          "std_b": 0.1084,
+          "diff_mean": -0.0015,
+          "ci95_lo": -0.0419,
+          "ci95_hi": 0.0421,
+          "wilcoxon_p_two_sided": 0.826091,
+          "wilcoxon_p_greater": 0.586954,
+          "wtl": "6/1/8"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.7214,
+          "std_a": 0.1104,
+          "mean_b": 0.6385,
+          "std_b": 0.0847,
+          "diff_mean": 0.083,
+          "ci95_lo": 0.0404,
+          "ci95_hi": 0.1265,
+          "wilcoxon_p_two_sided": 0.006293,
+          "wilcoxon_p_greater": 0.003146,
+          "wtl": "12/1/2"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.7214,
+          "std_a": 0.1104,
+          "mean_b": 0.6477,
+          "std_b": 0.0885,
+          "diff_mean": 0.0737,
+          "ci95_lo": 0.0368,
+          "ci95_hi": 0.1123,
+          "wilcoxon_p_two_sided": 0.004113,
+          "wilcoxon_p_greater": 0.002056,
+          "wtl": "13/0/2"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.7214,
+          "std_a": 0.1104,
+          "mean_b": 0.625,
+          "std_b": 0.0737,
+          "diff_mean": 0.0964,
+          "ci95_lo": 0.0583,
+          "ci95_hi": 0.1321,
+          "wilcoxon_p_two_sided": 0.00177,
+          "wilcoxon_p_greater": 0.000885,
+          "wtl": "13/0/2"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.7214,
+          "std_a": 0.1104,
+          "mean_b": 0.6214,
+          "std_b": 0.0728,
+          "diff_mean": 0.1,
+          "ci95_lo": 0.0617,
+          "ci95_hi": 0.1384,
+          "wilcoxon_p_two_sided": 0.001882,
+          "wilcoxon_p_greater": 0.000941,
+          "wtl": "13/1/1"
+        }
+      },
+      "Final_KT50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.5583,
+          "std_a": 0.1193,
+          "mean_b": 0.5718,
+          "std_b": 0.1122,
+          "diff_mean": -0.0135,
+          "ci95_lo": -0.064,
+          "ci95_hi": 0.0433,
+          "wilcoxon_p_two_sided": 0.276855,
+          "wilcoxon_p_greater": 0.87381,
+          "wtl": "5/0/10"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.5583,
+          "std_a": 0.1193,
+          "mean_b": 0.5129,
+          "std_b": 0.1071,
+          "diff_mean": 0.0454,
+          "ci95_lo": 0.0043,
+          "ci95_hi": 0.0922,
+          "wilcoxon_p_two_sided": 0.155552,
+          "wilcoxon_p_greater": 0.077776,
+          "wtl": "8/0/7"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.5583,
+          "std_a": 0.1193,
+          "mean_b": 0.5457,
+          "std_b": 0.109,
+          "diff_mean": 0.0126,
+          "ci95_lo": -0.0311,
+          "ci95_hi": 0.057,
+          "wilcoxon_p_two_sided": 0.638672,
+          "wilcoxon_p_greater": 0.319336,
+          "wtl": "8/0/7"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.5583,
+          "std_a": 0.1193,
+          "mean_b": 0.5202,
+          "std_b": 0.0941,
+          "diff_mean": 0.0381,
+          "ci95_lo": -0.0024,
+          "ci95_hi": 0.078,
+          "wilcoxon_p_two_sided": 0.120544,
+          "wilcoxon_p_greater": 0.060272,
+          "wtl": "9/0/6"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.5583,
+          "std_a": 0.1193,
+          "mean_b": 0.5145,
+          "std_b": 0.1056,
+          "diff_mean": 0.0438,
+          "ci95_lo": 0.005,
+          "ci95_hi": 0.0866,
+          "wilcoxon_p_two_sided": 0.25238,
+          "wilcoxon_p_greater": 0.12619,
+          "wtl": "9/0/6"
+        }
+      },
+      "Top50_Wit_Prec": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0551,
+          "std_a": 0.0271,
+          "mean_b": 0.0587,
+          "std_b": 0.037,
+          "diff_mean": -0.0036,
+          "ci95_lo": -0.0262,
+          "ci95_hi": 0.0196,
+          "wilcoxon_p_two_sided": 0.569905,
+          "wilcoxon_p_greater": 0.715047,
+          "wtl": "6/0/9"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0551,
+          "std_a": 0.0271,
+          "mean_b": 0.0311,
+          "std_b": 0.0121,
+          "diff_mean": 0.024,
+          "ci95_lo": 0.0129,
+          "ci95_hi": 0.0356,
+          "wilcoxon_p_two_sided": 0.003107,
+          "wilcoxon_p_greater": 0.001553,
+          "wtl": "13/0/2"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0551,
+          "std_a": 0.0271,
+          "mean_b": 0.036,
+          "std_b": 0.0187,
+          "diff_mean": 0.0191,
+          "ci95_lo": 0.0049,
+          "ci95_hi": 0.0325,
+          "wilcoxon_p_two_sided": 0.032681,
+          "wilcoxon_p_greater": 0.016341,
+          "wtl": "12/1/2"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0551,
+          "std_a": 0.0271,
+          "mean_b": 0.0307,
+          "std_b": 0.0161,
+          "diff_mean": 0.0245,
+          "ci95_lo": 0.0111,
+          "ci95_hi": 0.0382,
+          "wilcoxon_p_two_sided": 0.005158,
+          "wilcoxon_p_greater": 0.002579,
+          "wtl": "11/1/3"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0551,
+          "std_a": 0.0271,
+          "mean_b": 0.02,
+          "std_b": 0.0308,
+          "diff_mean": 0.0351,
+          "ci95_lo": 0.0151,
+          "ci95_hi": 0.0534,
+          "wilcoxon_p_two_sided": 0.007562,
+          "wilcoxon_p_greater": 0.003781,
+          "wtl": "13/0/2"
+        }
+      },
+      "Global_Wit_Prec": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.2271,
+          "std_a": 0.0393,
+          "mean_b": 0.2116,
+          "std_b": 0.0292,
+          "diff_mean": 0.0155,
+          "ci95_lo": -0.0111,
+          "ci95_hi": 0.0422,
+          "wilcoxon_p_two_sided": 0.363294,
+          "wilcoxon_p_greater": 0.181647,
+          "wtl": "7/0/8"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.2271,
+          "std_a": 0.0393,
+          "mean_b": 0.2129,
+          "std_b": 0.0285,
+          "diff_mean": 0.0142,
+          "ci95_lo": -0.0111,
+          "ci95_hi": 0.0382,
+          "wilcoxon_p_two_sided": 0.333887,
+          "wilcoxon_p_greater": 0.166943,
+          "wtl": "8/0/7"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.2271,
+          "std_a": 0.0393,
+          "mean_b": 0.1924,
+          "std_b": 0.0382,
+          "diff_mean": 0.0347,
+          "ci95_lo": 0.0129,
+          "ci95_hi": 0.0578,
+          "wilcoxon_p_two_sided": 0.0155,
+          "wilcoxon_p_greater": 0.00775,
+          "wtl": "11/1/3"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.2271,
+          "std_a": 0.0393,
+          "mean_b": 0.3311,
+          "std_b": 0.0452,
+          "diff_mean": -0.104,
+          "ci95_lo": -0.1302,
+          "ci95_hi": -0.0782,
+          "wilcoxon_p_two_sided": 0.000653,
+          "wilcoxon_p_greater": 0.999673,
+          "wtl": "0/0/15"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.2271,
+          "std_a": 0.0393,
+          "mean_b": 0.1938,
+          "std_b": 0.0615,
+          "diff_mean": 0.0333,
+          "ci95_lo": 0.0022,
+          "ci95_hi": 0.0649,
+          "wilcoxon_p_two_sided": 0.073523,
+          "wilcoxon_p_greater": 0.036761,
+          "wtl": "9/1/5"
+        }
+      },
+      "P@50_2612": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.5213,
+          "std_a": 0.0639,
+          "mean_b": 0.5187,
+          "std_b": 0.0663,
+          "diff_mean": 0.0027,
+          "ci95_lo": -0.0093,
+          "ci95_hi": 0.016,
+          "wilcoxon_p_two_sided": 0.626496,
+          "wilcoxon_p_greater": 0.313248,
+          "wtl": "6/3/6"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.5213,
+          "std_a": 0.0639,
+          "mean_b": 0.5267,
+          "std_b": 0.0601,
+          "diff_mean": -0.0053,
+          "ci95_lo": -0.0213,
+          "ci95_hi": 0.0133,
+          "wilcoxon_p_two_sided": 0.620509,
+          "wilcoxon_p_greater": 0.689746,
+          "wtl": "4/2/9"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.5213,
+          "std_a": 0.0639,
+          "mean_b": 0.5307,
+          "std_b": 0.0615,
+          "diff_mean": -0.0093,
+          "ci95_lo": -0.0253,
+          "ci95_hi": 0.0067,
+          "wilcoxon_p_two_sided": 0.381512,
+          "wilcoxon_p_greater": 0.809244,
+          "wtl": "4/3/8"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.5213,
+          "std_a": 0.0639,
+          "mean_b": 0.528,
+          "std_b": 0.0715,
+          "diff_mean": -0.0067,
+          "ci95_lo": -0.0267,
+          "ci95_hi": 0.0147,
+          "wilcoxon_p_two_sided": 0.654882,
+          "wilcoxon_p_greater": 0.672559,
+          "wtl": "4/4/7"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.5213,
+          "std_a": 0.0639,
+          "mean_b": 0.5333,
+          "std_b": 0.061,
+          "diff_mean": -0.012,
+          "ci95_lo": -0.0293,
+          "ci95_hi": 0.0067,
+          "wilcoxon_p_two_sided": 0.44823,
+          "wilcoxon_p_greater": 0.775885,
+          "wtl": "3/4/8"
+        }
+      },
+      "NDCG@50_2612": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.3476,
+          "std_a": 0.0478,
+          "mean_b": 0.3446,
+          "std_b": 0.0487,
+          "diff_mean": 0.003,
+          "ci95_lo": -0.0059,
+          "ci95_hi": 0.0123,
+          "wilcoxon_p_two_sided": 0.719727,
+          "wilcoxon_p_greater": 0.359863,
+          "wtl": "8/0/7"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.3476,
+          "std_a": 0.0478,
+          "mean_b": 0.354,
+          "std_b": 0.0501,
+          "diff_mean": -0.0064,
+          "ci95_lo": -0.0161,
+          "ci95_hi": 0.0022,
+          "wilcoxon_p_two_sided": 0.302795,
+          "wilcoxon_p_greater": 0.861572,
+          "wtl": "6/0/9"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.3476,
+          "std_a": 0.0478,
+          "mean_b": 0.3486,
+          "std_b": 0.0476,
+          "diff_mean": -0.001,
+          "ci95_lo": -0.0147,
+          "ci95_hi": 0.0101,
+          "wilcoxon_p_two_sided": 0.719727,
+          "wilcoxon_p_greater": 0.359863,
+          "wtl": "10/0/5"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.3476,
+          "std_a": 0.0478,
+          "mean_b": 0.3516,
+          "std_b": 0.0442,
+          "diff_mean": -0.004,
+          "ci95_lo": -0.016,
+          "ci95_hi": 0.0063,
+          "wilcoxon_p_two_sided": 0.711942,
+          "wilcoxon_p_greater": 0.644029,
+          "wtl": "6/0/9"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.3476,
+          "std_a": 0.0478,
+          "mean_b": 0.3571,
+          "std_b": 0.0496,
+          "diff_mean": -0.0095,
+          "ci95_lo": -0.0247,
+          "ci95_hi": 0.0042,
+          "wilcoxon_p_two_sided": 0.229309,
+          "wilcoxon_p_greater": 0.896118,
+          "wtl": "4/0/11"
+        }
+      },
+      "Worst_Stratum_UCov": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0477,
+          "std_a": 0.0355,
+          "mean_b": 0.0478,
+          "std_b": 0.035,
+          "diff_mean": -0.0001,
+          "ci95_lo": -0.0038,
+          "ci95_hi": 0.0039,
+          "wilcoxon_p_two_sided": 0.875291,
+          "wilcoxon_p_greater": 0.562354,
+          "wtl": "6/1/8"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0477,
+          "std_a": 0.0355,
+          "mean_b": 0.046,
+          "std_b": 0.0356,
+          "diff_mean": 0.0018,
+          "ci95_lo": -0.0024,
+          "ci95_hi": 0.0056,
+          "wilcoxon_p_two_sided": 0.432626,
+          "wilcoxon_p_greater": 0.216313,
+          "wtl": "9/1/5"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0477,
+          "std_a": 0.0355,
+          "mean_b": 0.0466,
+          "std_b": 0.0345,
+          "diff_mean": 0.0011,
+          "ci95_lo": -0.0023,
+          "ci95_hi": 0.0044,
+          "wilcoxon_p_two_sided": 0.58292,
+          "wilcoxon_p_greater": 0.29146,
+          "wtl": "7/3/5"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0477,
+          "std_a": 0.0355,
+          "mean_b": 0.0468,
+          "std_b": 0.0328,
+          "diff_mean": 0.0009,
+          "ci95_lo": -0.0033,
+          "ci95_hi": 0.0051,
+          "wilcoxon_p_two_sided": 0.753152,
+          "wilcoxon_p_greater": 0.376576,
+          "wtl": "7/2/6"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0477,
+          "std_a": 0.0355,
+          "mean_b": 0.0458,
+          "std_b": 0.035,
+          "diff_mean": 0.002,
+          "ci95_lo": -0.0012,
+          "ci95_hi": 0.0057,
+          "wilcoxon_p_two_sided": 0.260393,
+          "wilcoxon_p_greater": 0.130196,
+          "wtl": "5/6/4"
+        }
+      },
+      "Marginal_UCov": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.012,
+          "std_a": 0.0143,
+          "mean_b": 0.0116,
+          "std_b": 0.0141,
+          "diff_mean": 0.0004,
+          "ci95_lo": -0.0014,
+          "ci95_hi": 0.0019,
+          "wilcoxon_p_two_sided": 0.463071,
+          "wilcoxon_p_greater": 0.231536,
+          "wtl": "4/9/2"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.012,
+          "std_a": 0.0143,
+          "mean_b": 0.0108,
+          "std_b": 0.0134,
+          "diff_mean": 0.0012,
+          "ci95_lo": -0.0002,
+          "ci95_hi": 0.0028,
+          "wilcoxon_p_two_sided": 0.176296,
+          "wilcoxon_p_greater": 0.088148,
+          "wtl": "5/8/2"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.012,
+          "std_a": 0.0143,
+          "mean_b": 0.0104,
+          "std_b": 0.0128,
+          "diff_mean": 0.0016,
+          "ci95_lo": -0.0004,
+          "ci95_hi": 0.0038,
+          "wilcoxon_p_two_sided": 0.150056,
+          "wilcoxon_p_greater": 0.075028,
+          "wtl": "5/8/2"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.012,
+          "std_a": 0.0143,
+          "mean_b": 0.0112,
+          "std_b": 0.0131,
+          "diff_mean": 0.0008,
+          "ci95_lo": -0.001,
+          "ci95_hi": 0.0029,
+          "wilcoxon_p_two_sided": 0.498962,
+          "wilcoxon_p_greater": 0.249481,
+          "wtl": "5/8/2"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.012,
+          "std_a": 0.0143,
+          "mean_b": 0.0106,
+          "std_b": 0.0132,
+          "diff_mean": 0.0014,
+          "ci95_lo": -0.0003,
+          "ci95_hi": 0.0036,
+          "wilcoxon_p_two_sided": 0.236724,
+          "wilcoxon_p_greater": 0.118362,
+          "wtl": "4/8/3"
+        }
+      }
+    },
+    "wm_audit": {
+      "delta_R@10": {
+        "n": 15,
+        "mean_a": 0.5911,
+        "std_a": 0.0414,
+        "mean_b": 0.1807,
+        "std_b": 0.0359,
+        "diff_mean": 0.4104,
+        "ci95_lo": 0.384,
+        "ci95_hi": 0.4378,
+        "wilcoxon_p_two_sided": 6.1e-05,
+        "wilcoxon_p_greater": 3.1e-05,
+        "wtl": "15/0/0"
+      },
+      "spearman_rho": {
+        "n": 15,
+        "mean_a": 0.5475,
+        "std_a": 0.1313,
+        "mean_b": 0.2196,
+        "std_b": 0.0692,
+        "diff_mean": 0.3279,
+        "ci95_lo": 0.2635,
+        "ci95_hi": 0.3882,
+        "wilcoxon_p_two_sided": 6.1e-05,
+        "wilcoxon_p_greater": 3.1e-05,
+        "wtl": "15/0/0"
+      },
+      "outcome_acc": {
+        "n": 15,
+        "mean_a": 0.6219,
+        "std_a": 0.019,
+        "mean_b": 0.6152,
+        "std_b": 0.0155,
+        "diff_mean": 0.0067,
+        "ci95_lo": 0.0003,
+        "ci95_hi": 0.0125,
+        "wilcoxon_p_two_sided": 0.069032,
+        "wilcoxon_p_greater": 0.034516,
+        "wtl": "10/0/5"
+      },
+      "effective_rank": {
+        "n": 15,
+        "mean_a": 32.754,
+        "std_a": 3.017,
+        "mean_b": 47.2313,
+        "std_b": 0.7839,
+        "diff_mean": -14.4773,
+        "ci95_lo": -16.0827,
+        "ci95_hi": -12.8107,
+        "wilcoxon_p_two_sided": 6.1e-05,
+        "wilcoxon_p_greater": 1.0,
+        "wtl": "0/0/15"
+      }
+    },
+    "off_shortlist_ratio": {
+      "cefw_act": {
+        "global_wit": 0.2271,
+        "top50_wit": 0.0551,
+        "global_over_top50": 4.12
+      },
+      "entropy": {
+        "global_wit": 0.2116,
+        "top50_wit": 0.0587,
+        "global_over_top50": 3.61
+      },
+      "random": {
+        "global_wit": 0.2129,
+        "top50_wit": 0.0311,
+        "global_over_top50": 6.84
+      },
+      "bald": {
+        "global_wit": 0.1924,
+        "top50_wit": 0.036,
+        "global_over_top50": 5.35
+      },
+      "jepa": {
+        "global_wit": 0.3311,
+        "top50_wit": 0.0307,
+        "global_over_top50": 10.8
+      },
+      "go_cbed": {
+        "global_wit": 0.1938,
+        "top50_wit": 0.02,
+        "global_over_top50": 9.69
+      }
+    },
+    "csa_dep_low_under_cov_mean": 0.0281,
+    "worst_stratum_under_cov_mean": 0.0477
+  },
+  "ad_15seed": {
+    "label": "ad_15seed",
+    "n_seeds": 15,
+    "comparisons": {
+      "AUSSC_J50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.7859,
+          "std_a": 0.1436,
+          "mean_b": 0.8365,
+          "std_b": 0.1173,
+          "diff_mean": -0.0506,
+          "ci95_lo": -0.0794,
+          "ci95_hi": -0.0246,
+          "wilcoxon_p_two_sided": 0.004121,
+          "wilcoxon_p_greater": 0.99794,
+          "wtl": "2/0/13"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.7859,
+          "std_a": 0.1436,
+          "mean_b": 0.7598,
+          "std_b": 0.1474,
+          "diff_mean": 0.0261,
+          "ci95_lo": 0.0133,
+          "ci95_hi": 0.0401,
+          "wilcoxon_p_two_sided": 0.002014,
+          "wilcoxon_p_greater": 0.001007,
+          "wtl": "13/0/2"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.7859,
+          "std_a": 0.1436,
+          "mean_b": 0.7889,
+          "std_b": 0.1426,
+          "diff_mean": -0.003,
+          "ci95_lo": -0.0193,
+          "ci95_hi": 0.014,
+          "wilcoxon_p_two_sided": 0.638672,
+          "wilcoxon_p_greater": 0.700256,
+          "wtl": "8/0/7"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.7859,
+          "std_a": 0.1436,
+          "mean_b": 0.7665,
+          "std_b": 0.1443,
+          "diff_mean": 0.0194,
+          "ci95_lo": 0.0043,
+          "ci95_hi": 0.0346,
+          "wilcoxon_p_two_sided": 0.035465,
+          "wilcoxon_p_greater": 0.017732,
+          "wtl": "10/1/4"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.7859,
+          "std_a": 0.1436,
+          "mean_b": 0.7727,
+          "std_b": 0.1496,
+          "diff_mean": 0.0132,
+          "ci95_lo": -0.0025,
+          "ci95_hi": 0.0292,
+          "wilcoxon_p_two_sided": 0.168823,
+          "wilcoxon_p_greater": 0.084412,
+          "wtl": "10/0/5"
+        }
+      },
+      "AUSSC_KT50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.7144,
+          "std_a": 0.1542,
+          "mean_b": 0.765,
+          "std_b": 0.1449,
+          "diff_mean": -0.0506,
+          "ci95_lo": -0.0788,
+          "ci95_hi": -0.0217,
+          "wilcoxon_p_two_sided": 0.010254,
+          "wilcoxon_p_greater": 0.995819,
+          "wtl": "3/0/12"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.7144,
+          "std_a": 0.1542,
+          "mean_b": 0.6932,
+          "std_b": 0.1484,
+          "diff_mean": 0.0212,
+          "ci95_lo": -0.0009,
+          "ci95_hi": 0.0434,
+          "wilcoxon_p_two_sided": 0.063721,
+          "wilcoxon_p_greater": 0.03186,
+          "wtl": "11/0/4"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.7144,
+          "std_a": 0.1542,
+          "mean_b": 0.7604,
+          "std_b": 0.1596,
+          "diff_mean": -0.046,
+          "ci95_lo": -0.08,
+          "ci95_hi": -0.0152,
+          "wilcoxon_p_two_sided": 0.012451,
+          "wilcoxon_p_greater": 0.994873,
+          "wtl": "3/0/12"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.7144,
+          "std_a": 0.1542,
+          "mean_b": 0.6842,
+          "std_b": 0.1667,
+          "diff_mean": 0.0302,
+          "ci95_lo": 0.0138,
+          "ci95_hi": 0.048,
+          "wilcoxon_p_two_sided": 0.005371,
+          "wilcoxon_p_greater": 0.002686,
+          "wtl": "11/0/4"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.7144,
+          "std_a": 0.1542,
+          "mean_b": 0.7251,
+          "std_b": 0.159,
+          "diff_mean": -0.0108,
+          "ci95_lo": -0.0401,
+          "ci95_hi": 0.0208,
+          "wilcoxon_p_two_sided": 0.454285,
+          "wilcoxon_p_greater": 0.789398,
+          "wtl": "6/0/9"
+        }
+      },
+      "Final_J50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.8546,
+          "std_a": 0.1138,
+          "mean_b": 0.9259,
+          "std_b": 0.073,
+          "diff_mean": -0.0714,
+          "ci95_lo": -0.1081,
+          "ci95_hi": -0.0349,
+          "wilcoxon_p_two_sided": 0.006874,
+          "wilcoxon_p_greater": 0.996563,
+          "wtl": "1/5/9"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.8546,
+          "std_a": 0.1138,
+          "mean_b": 0.8058,
+          "std_b": 0.1285,
+          "diff_mean": 0.0488,
+          "ci95_lo": 0.0273,
+          "ci95_hi": 0.072,
+          "wilcoxon_p_two_sided": 0.002639,
+          "wilcoxon_p_greater": 0.00132,
+          "wtl": "12/2/1"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.8546,
+          "std_a": 0.1138,
+          "mean_b": 0.8559,
+          "std_b": 0.1199,
+          "diff_mean": -0.0013,
+          "ci95_lo": -0.0255,
+          "ci95_hi": 0.0233,
+          "wilcoxon_p_two_sided": 0.850436,
+          "wilcoxon_p_greater": 0.425218,
+          "wtl": "7/1/7"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.8546,
+          "std_a": 0.1138,
+          "mean_b": 0.8123,
+          "std_b": 0.1149,
+          "diff_mean": 0.0423,
+          "ci95_lo": 0.0164,
+          "ci95_hi": 0.0701,
+          "wilcoxon_p_two_sided": 0.009605,
+          "wilcoxon_p_greater": 0.004803,
+          "wtl": "10/3/2"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.8546,
+          "std_a": 0.1138,
+          "mean_b": 0.833,
+          "std_b": 0.1321,
+          "diff_mean": 0.0216,
+          "ci95_lo": -0.0148,
+          "ci95_hi": 0.0606,
+          "wilcoxon_p_two_sided": 0.386271,
+          "wilcoxon_p_greater": 0.193135,
+          "wtl": "7/5/3"
+        }
+      },
+      "Final_KT50": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.8007,
+          "std_a": 0.1272,
+          "mean_b": 0.8865,
+          "std_b": 0.0901,
+          "diff_mean": -0.0858,
+          "ci95_lo": -0.1282,
+          "ci95_hi": -0.0451,
+          "wilcoxon_p_two_sided": 0.003137,
+          "wilcoxon_p_greater": 0.998432,
+          "wtl": "2/0/13"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.8007,
+          "std_a": 0.1272,
+          "mean_b": 0.773,
+          "std_b": 0.1123,
+          "diff_mean": 0.0277,
+          "ci95_lo": -0.0065,
+          "ci95_hi": 0.063,
+          "wilcoxon_p_two_sided": 0.135376,
+          "wilcoxon_p_greater": 0.067688,
+          "wtl": "11/0/4"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.8007,
+          "std_a": 0.1272,
+          "mean_b": 0.863,
+          "std_b": 0.1482,
+          "diff_mean": -0.0623,
+          "ci95_lo": -0.1112,
+          "ci95_hi": -0.0183,
+          "wilcoxon_p_two_sided": 0.015076,
+          "wilcoxon_p_greater": 0.993774,
+          "wtl": "3/0/12"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.8007,
+          "std_a": 0.1272,
+          "mean_b": 0.7398,
+          "std_b": 0.133,
+          "diff_mean": 0.0609,
+          "ci95_lo": 0.032,
+          "ci95_hi": 0.0908,
+          "wilcoxon_p_two_sided": 0.00351,
+          "wilcoxon_p_greater": 0.001755,
+          "wtl": "12/1/2"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.8007,
+          "std_a": 0.1272,
+          "mean_b": 0.8259,
+          "std_b": 0.1466,
+          "diff_mean": -0.0252,
+          "ci95_lo": -0.0864,
+          "ci95_hi": 0.0384,
+          "wilcoxon_p_two_sided": 0.276855,
+          "wilcoxon_p_greater": 0.87381,
+          "wtl": "6/0/9"
+        }
+      },
+      "Top50_Wit_Prec": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0142,
+          "std_a": 0.0097,
+          "mean_b": 0.0178,
+          "std_b": 0.009,
+          "diff_mean": -0.0036,
+          "ci95_lo": -0.0085,
+          "ci95_hi": 0.0022,
+          "wilcoxon_p_two_sided": 0.101576,
+          "wilcoxon_p_greater": 0.949212,
+          "wtl": "2/5/8"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0142,
+          "std_a": 0.0097,
+          "mean_b": 0.0129,
+          "std_b": 0.0105,
+          "diff_mean": 0.0013,
+          "ci95_lo": -0.0036,
+          "ci95_hi": 0.0058,
+          "wilcoxon_p_two_sided": 0.766299,
+          "wilcoxon_p_greater": 0.38315,
+          "wtl": "6/6/3"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0142,
+          "std_a": 0.0097,
+          "mean_b": 0.0178,
+          "std_b": 0.0133,
+          "diff_mean": -0.0036,
+          "ci95_lo": -0.0093,
+          "ci95_hi": 0.0022,
+          "wilcoxon_p_two_sided": 0.181666,
+          "wilcoxon_p_greater": 0.909167,
+          "wtl": "3/4/8"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0142,
+          "std_a": 0.0097,
+          "mean_b": 0.004,
+          "std_b": 0.0068,
+          "diff_mean": 0.0102,
+          "ci95_lo": 0.0067,
+          "ci95_hi": 0.0138,
+          "wilcoxon_p_two_sided": 0.001998,
+          "wilcoxon_p_greater": 0.000999,
+          "wtl": "12/3/0"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0142,
+          "std_a": 0.0097,
+          "mean_b": 0.0169,
+          "std_b": 0.0094,
+          "diff_mean": -0.0027,
+          "ci95_lo": -0.008,
+          "ci95_hi": 0.0022,
+          "wilcoxon_p_two_sided": 0.205343,
+          "wilcoxon_p_greater": 0.897329,
+          "wtl": "3/7/5"
+        }
+      },
+      "Global_Wit_Prec": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0893,
+          "std_a": 0.0252,
+          "mean_b": 0.0969,
+          "std_b": 0.0307,
+          "diff_mean": -0.0076,
+          "ci95_lo": -0.0196,
+          "ci95_hi": 0.0027,
+          "wilcoxon_p_two_sided": 0.360906,
+          "wilcoxon_p_greater": 0.819547,
+          "wtl": "5/1/9"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0893,
+          "std_a": 0.0252,
+          "mean_b": 0.1009,
+          "std_b": 0.0321,
+          "diff_mean": -0.0116,
+          "ci95_lo": -0.0231,
+          "ci95_hi": 0.0005,
+          "wilcoxon_p_two_sided": 0.091431,
+          "wilcoxon_p_greater": 0.954285,
+          "wtl": "3/3/9"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0893,
+          "std_a": 0.0252,
+          "mean_b": 0.0911,
+          "std_b": 0.0321,
+          "diff_mean": -0.0018,
+          "ci95_lo": -0.0129,
+          "ci95_hi": 0.0089,
+          "wilcoxon_p_two_sided": 0.825964,
+          "wilcoxon_p_greater": 0.587018,
+          "wtl": "6/1/8"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0893,
+          "std_a": 0.0252,
+          "mean_b": 0.0769,
+          "std_b": 0.0247,
+          "diff_mean": 0.0124,
+          "ci95_lo": 0.0,
+          "ci95_hi": 0.0249,
+          "wilcoxon_p_two_sided": 0.082808,
+          "wilcoxon_p_greater": 0.041404,
+          "wtl": "8/4/3"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0893,
+          "std_a": 0.0252,
+          "mean_b": 0.0924,
+          "std_b": 0.0301,
+          "diff_mean": -0.0031,
+          "ci95_lo": -0.0151,
+          "ci95_hi": 0.0089,
+          "wilcoxon_p_two_sided": 0.875139,
+          "wilcoxon_p_greater": 0.562431,
+          "wtl": "7/1/7"
+        }
+      },
+      "P@50_2612": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.5333,
+          "std_a": 0.0601,
+          "mean_b": 0.5187,
+          "std_b": 0.0687,
+          "diff_mean": 0.0147,
+          "ci95_lo": 0.004,
+          "ci95_hi": 0.0267,
+          "wilcoxon_p_two_sided": 0.031033,
+          "wilcoxon_p_greater": 0.015516,
+          "wtl": "7/7/1"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.5333,
+          "std_a": 0.0601,
+          "mean_b": 0.5267,
+          "std_b": 0.0592,
+          "diff_mean": 0.0067,
+          "ci95_lo": -0.004,
+          "ci95_hi": 0.0173,
+          "wilcoxon_p_two_sided": 0.177475,
+          "wilcoxon_p_greater": 0.088738,
+          "wtl": "6/7/2"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.5333,
+          "std_a": 0.0601,
+          "mean_b": 0.532,
+          "std_b": 0.0614,
+          "diff_mean": 0.0013,
+          "ci95_lo": -0.008,
+          "ci95_hi": 0.012,
+          "wilcoxon_p_two_sided": 0.730647,
+          "wilcoxon_p_greater": 0.365323,
+          "wtl": "3/8/4"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.5333,
+          "std_a": 0.0601,
+          "mean_b": 0.5387,
+          "std_b": 0.0508,
+          "diff_mean": -0.0053,
+          "ci95_lo": -0.02,
+          "ci95_hi": 0.008,
+          "wilcoxon_p_two_sided": 0.81107,
+          "wilcoxon_p_greater": 0.594465,
+          "wtl": "4/6/5"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.5333,
+          "std_a": 0.0601,
+          "mean_b": 0.5267,
+          "std_b": 0.0618,
+          "diff_mean": 0.0067,
+          "ci95_lo": -0.0053,
+          "ci95_hi": 0.02,
+          "wilcoxon_p_two_sided": 0.27232,
+          "wilcoxon_p_greater": 0.13616,
+          "wtl": "7/4/4"
+        }
+      },
+      "NDCG@50_2612": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.3247,
+          "std_a": 0.055,
+          "mean_b": 0.3151,
+          "std_b": 0.0629,
+          "diff_mean": 0.0096,
+          "ci95_lo": -0.0006,
+          "ci95_hi": 0.0222,
+          "wilcoxon_p_two_sided": 0.147451,
+          "wilcoxon_p_greater": 0.073725,
+          "wtl": "11/0/4"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.3247,
+          "std_a": 0.055,
+          "mean_b": 0.3167,
+          "std_b": 0.0543,
+          "diff_mean": 0.0081,
+          "ci95_lo": 0.0017,
+          "ci95_hi": 0.0153,
+          "wilcoxon_p_two_sided": 0.064856,
+          "wilcoxon_p_greater": 0.032428,
+          "wtl": "9/0/6"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.3247,
+          "std_a": 0.055,
+          "mean_b": 0.317,
+          "std_b": 0.0555,
+          "diff_mean": 0.0077,
+          "ci95_lo": 0.0005,
+          "ci95_hi": 0.0164,
+          "wilcoxon_p_two_sided": 0.106995,
+          "wilcoxon_p_greater": 0.053497,
+          "wtl": "10/0/5"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.3247,
+          "std_a": 0.055,
+          "mean_b": 0.3268,
+          "std_b": 0.0561,
+          "diff_mean": -0.0021,
+          "ci95_lo": -0.0106,
+          "ci95_hi": 0.0062,
+          "wilcoxon_p_two_sided": 0.820244,
+          "wilcoxon_p_greater": 0.589878,
+          "wtl": "8/0/7"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.3247,
+          "std_a": 0.055,
+          "mean_b": 0.314,
+          "std_b": 0.0585,
+          "diff_mean": 0.0107,
+          "ci95_lo": -0.0005,
+          "ci95_hi": 0.0231,
+          "wilcoxon_p_two_sided": 0.167149,
+          "wilcoxon_p_greater": 0.083574,
+          "wtl": "9/1/5"
+        }
+      },
+      "Worst_Stratum_UCov": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0625,
+          "std_a": 0.04,
+          "mean_b": 0.0612,
+          "std_b": 0.0414,
+          "diff_mean": 0.0013,
+          "ci95_lo": -0.0039,
+          "ci95_hi": 0.0072,
+          "wilcoxon_p_two_sided": 0.929153,
+          "wilcoxon_p_greater": 0.535424,
+          "wtl": "4/4/7"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0625,
+          "std_a": 0.04,
+          "mean_b": 0.0585,
+          "std_b": 0.0357,
+          "diff_mean": 0.004,
+          "ci95_lo": -0.0016,
+          "ci95_hi": 0.0097,
+          "wilcoxon_p_two_sided": 0.172955,
+          "wilcoxon_p_greater": 0.086477,
+          "wtl": "9/2/4"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0625,
+          "std_a": 0.04,
+          "mean_b": 0.0607,
+          "std_b": 0.0365,
+          "diff_mean": 0.0017,
+          "ci95_lo": -0.0038,
+          "ci95_hi": 0.0072,
+          "wilcoxon_p_two_sided": 0.646462,
+          "wilcoxon_p_greater": 0.323231,
+          "wtl": "6/5/4"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0625,
+          "std_a": 0.04,
+          "mean_b": 0.0598,
+          "std_b": 0.0344,
+          "diff_mean": 0.0027,
+          "ci95_lo": -0.0024,
+          "ci95_hi": 0.0078,
+          "wilcoxon_p_two_sided": 0.421579,
+          "wilcoxon_p_greater": 0.210789,
+          "wtl": "7/2/6"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0625,
+          "std_a": 0.04,
+          "mean_b": 0.0599,
+          "std_b": 0.0342,
+          "diff_mean": 0.0026,
+          "ci95_lo": -0.0026,
+          "ci95_hi": 0.0081,
+          "wilcoxon_p_two_sided": 0.753152,
+          "wilcoxon_p_greater": 0.376576,
+          "wtl": "5/2/8"
+        }
+      },
+      "Marginal_UCov": {
+        "entropy": {
+          "n": 15,
+          "mean_a": 0.0078,
+          "std_a": 0.0091,
+          "mean_b": 0.0086,
+          "std_b": 0.0091,
+          "diff_mean": -0.0009,
+          "ci95_lo": -0.0025,
+          "ci95_hi": 0.0005,
+          "wilcoxon_p_two_sided": 0.374259,
+          "wilcoxon_p_greater": 0.81287,
+          "wtl": "3/6/6"
+        },
+        "random": {
+          "n": 15,
+          "mean_a": 0.0078,
+          "std_a": 0.0091,
+          "mean_b": 0.0075,
+          "std_b": 0.0079,
+          "diff_mean": 0.0003,
+          "ci95_lo": -0.001,
+          "ci95_hi": 0.0018,
+          "wilcoxon_p_two_sided": 1.0,
+          "wilcoxon_p_greater": 0.5,
+          "wtl": "5/6/4"
+        },
+        "bald": {
+          "n": 15,
+          "mean_a": 0.0078,
+          "std_a": 0.0091,
+          "mean_b": 0.0076,
+          "std_b": 0.0085,
+          "diff_mean": 0.0002,
+          "ci95_lo": -0.0013,
+          "ci95_hi": 0.002,
+          "wilcoxon_p_two_sided": 0.674424,
+          "wilcoxon_p_greater": 0.662788,
+          "wtl": "4/7/4"
+        },
+        "jepa": {
+          "n": 15,
+          "mean_a": 0.0078,
+          "std_a": 0.0091,
+          "mean_b": 0.0072,
+          "std_b": 0.0078,
+          "diff_mean": 0.0006,
+          "ci95_lo": -0.0007,
+          "ci95_hi": 0.0021,
+          "wilcoxon_p_two_sided": 0.400814,
+          "wilcoxon_p_greater": 0.200407,
+          "wtl": "6/7/2"
+        },
+        "go_cbed": {
+          "n": 15,
+          "mean_a": 0.0078,
+          "std_a": 0.0091,
+          "mean_b": 0.0071,
+          "std_b": 0.0072,
+          "diff_mean": 0.0007,
+          "ci95_lo": -0.0011,
+          "ci95_hi": 0.0028,
+          "wilcoxon_p_two_sided": 0.767097,
+          "wilcoxon_p_greater": 0.383548,
+          "wtl": "4/6/5"
+        }
+      }
+    },
+    "wm_audit": {
+      "delta_R@10": {
+        "n": 15,
+        "mean_a": 0.9331,
+        "std_a": 0.0276,
+        "mean_b": 0.1469,
+        "std_b": 0.0448,
+        "diff_mean": 0.7862,
+        "ci95_lo": 0.7589,
+        "ci95_hi": 0.8093,
+        "wilcoxon_p_two_sided": 0.000652,
+        "wilcoxon_p_greater": 0.000326,
+        "wtl": "15/0/0"
+      },
+      "spearman_rho": {
+        "n": 15,
+        "mean_a": 0.7306,
+        "std_a": 0.0746,
+        "mean_b": 0.257,
+        "std_b": 0.0812,
+        "diff_mean": 0.4736,
+        "ci95_lo": 0.413,
+        "ci95_hi": 0.5301,
+        "wilcoxon_p_two_sided": 6.1e-05,
+        "wilcoxon_p_greater": 3.1e-05,
+        "wtl": "15/0/0"
+      },
+      "outcome_acc": {
+        "n": 15,
+        "mean_a": 0.753,
+        "std_a": 0.0123,
+        "mean_b": 0.6039,
+        "std_b": 0.0155,
+        "diff_mean": 0.1491,
+        "ci95_lo": 0.1402,
+        "ci95_hi": 0.1578,
+        "wilcoxon_p_two_sided": 6.1e-05,
+        "wilcoxon_p_greater": 3.1e-05,
+        "wtl": "15/0/0"
+      },
+      "effective_rank": {
+        "n": 15,
+        "mean_a": 41.758,
+        "std_a": 1.058,
+        "mean_b": 46.0807,
+        "std_b": 1.0364,
+        "diff_mean": -4.3227,
+        "ci95_lo": -5.1047,
+        "ci95_hi": -3.4713,
+        "wilcoxon_p_two_sided": 0.000653,
+        "wilcoxon_p_greater": 0.999673,
+        "wtl": "0/0/15"
+      }
+    },
+    "off_shortlist_ratio": {
+      "cefw_act": {
+        "global_wit": 0.0893,
+        "top50_wit": 0.0142,
+        "global_over_top50": 6.29
+      },
+      "entropy": {
+        "global_wit": 0.0969,
+        "top50_wit": 0.0178,
+        "global_over_top50": 5.45
+      },
+      "random": {
+        "global_wit": 0.1009,
+        "top50_wit": 0.0129,
+        "global_over_top50": 7.82
+      },
+      "bald": {
+        "global_wit": 0.0911,
+        "top50_wit": 0.0178,
+        "global_over_top50": 5.12
+      },
+      "jepa": {
+        "global_wit": 0.0769,
+        "top50_wit": 0.004,
+        "global_over_top50": 19.19
+      },
+      "go_cbed": {
+        "global_wit": 0.0924,
+        "top50_wit": 0.0169,
+        "global_over_top50": 5.47
+      }
+    },
+    "worst_stratum_under_cov_mean": 0.0625
+  },
+  "t2d_v3_1_5seed": {
+    "label": "t2d_v3_1_5seed",
+    "n_seeds": 5,
+    "comparisons": {
+      "AUSSC_J50": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.6564,
+          "std_a": 0.0686,
+          "mean_b": 0.6264,
+          "std_b": 0.0224,
+          "diff_mean": 0.03,
+          "ci95_lo": -0.0387,
+          "ci95_hi": 0.0988,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.6564,
+          "std_a": 0.0686,
+          "mean_b": 0.6169,
+          "std_b": 0.0453,
+          "diff_mean": 0.0394,
+          "ci95_lo": -0.0418,
+          "ci95_hi": 0.1277,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.6564,
+          "std_a": 0.0686,
+          "mean_b": 0.6161,
+          "std_b": 0.045,
+          "diff_mean": 0.0403,
+          "ci95_lo": -0.0348,
+          "ci95_hi": 0.1235,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "2/1/2"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.6564,
+          "std_a": 0.0686,
+          "mean_b": 0.6266,
+          "std_b": 0.0528,
+          "diff_mean": 0.0298,
+          "ci95_lo": -0.0383,
+          "ci95_hi": 0.108,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "3/0/2"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.6564,
+          "std_a": 0.0686,
+          "mean_b": 0.6127,
+          "std_b": 0.0294,
+          "diff_mean": 0.0437,
+          "ci95_lo": -0.024,
+          "ci95_hi": 0.1157,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "2/1/2"
+        }
+      },
+      "AUSSC_KT50": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.4772,
+          "std_a": 0.0964,
+          "mean_b": 0.43,
+          "std_b": 0.0129,
+          "diff_mean": 0.0472,
+          "ci95_lo": -0.0188,
+          "ci95_hi": 0.1294,
+          "wilcoxon_p_two_sided": 0.4375,
+          "wilcoxon_p_greater": 0.21875,
+          "wtl": "3/0/2"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.4772,
+          "std_a": 0.0964,
+          "mean_b": 0.4255,
+          "std_b": 0.0265,
+          "diff_mean": 0.0517,
+          "ci95_lo": -0.0274,
+          "ci95_hi": 0.1452,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "3/0/2"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.4772,
+          "std_a": 0.0964,
+          "mean_b": 0.4307,
+          "std_b": 0.0466,
+          "diff_mean": 0.0465,
+          "ci95_lo": -0.0138,
+          "ci95_hi": 0.1107,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "3/0/2"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.4772,
+          "std_a": 0.0964,
+          "mean_b": 0.4397,
+          "std_b": 0.0456,
+          "diff_mean": 0.0375,
+          "ci95_lo": -0.0371,
+          "ci95_hi": 0.1128,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.4772,
+          "std_a": 0.0964,
+          "mean_b": 0.4157,
+          "std_b": 0.0231,
+          "diff_mean": 0.0615,
+          "ci95_lo": -0.0053,
+          "ci95_hi": 0.1463,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        }
+      },
+      "Final_J50": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.6848,
+          "std_a": 0.1093,
+          "mean_b": 0.6617,
+          "std_b": 0.032,
+          "diff_mean": 0.023,
+          "ci95_lo": -0.0697,
+          "ci95_hi": 0.1161,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.6848,
+          "std_a": 0.1093,
+          "mean_b": 0.6294,
+          "std_b": 0.0351,
+          "diff_mean": 0.0554,
+          "ci95_lo": -0.0578,
+          "ci95_hi": 0.1735,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "2/0/3"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.6848,
+          "std_a": 0.1093,
+          "mean_b": 0.6353,
+          "std_b": 0.0455,
+          "diff_mean": 0.0495,
+          "ci95_lo": -0.0526,
+          "ci95_hi": 0.1622,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "2/1/2"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.6848,
+          "std_a": 0.1093,
+          "mean_b": 0.6656,
+          "std_b": 0.0875,
+          "diff_mean": 0.0192,
+          "ci95_lo": -0.0646,
+          "ci95_hi": 0.143,
+          "wilcoxon_p_two_sided": 1.0,
+          "wilcoxon_p_greater": 0.625,
+          "wtl": "1/2/2"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.6848,
+          "std_a": 0.1093,
+          "mean_b": 0.6183,
+          "std_b": 0.0195,
+          "diff_mean": 0.0664,
+          "ci95_lo": -0.031,
+          "ci95_hi": 0.1692,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "2/1/2"
+        }
+      },
+      "Final_KT50": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.5304,
+          "std_a": 0.1377,
+          "mean_b": 0.4723,
+          "std_b": 0.0502,
+          "diff_mean": 0.0581,
+          "ci95_lo": -0.0392,
+          "ci95_hi": 0.1972,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "3/0/2"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.5304,
+          "std_a": 0.1377,
+          "mean_b": 0.4407,
+          "std_b": 0.038,
+          "diff_mean": 0.0898,
+          "ci95_lo": -0.0385,
+          "ci95_hi": 0.2282,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "3/0/2"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.5304,
+          "std_a": 0.1377,
+          "mean_b": 0.4478,
+          "std_b": 0.068,
+          "diff_mean": 0.0826,
+          "ci95_lo": -0.0144,
+          "ci95_hi": 0.1796,
+          "wilcoxon_p_two_sided": 0.3125,
+          "wilcoxon_p_greater": 0.15625,
+          "wtl": "4/0/1"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.5304,
+          "std_a": 0.1377,
+          "mean_b": 0.4883,
+          "std_b": 0.0859,
+          "diff_mean": 0.0421,
+          "ci95_lo": -0.0722,
+          "ci95_hi": 0.1564,
+          "wilcoxon_p_two_sided": 0.625,
+          "wilcoxon_p_greater": 0.3125,
+          "wtl": "3/0/2"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.5304,
+          "std_a": 0.1377,
+          "mean_b": 0.4295,
+          "std_b": 0.0218,
+          "diff_mean": 0.1009,
+          "ci95_lo": -0.001,
+          "ci95_hi": 0.224,
+          "wilcoxon_p_two_sided": 0.3125,
+          "wilcoxon_p_greater": 0.15625,
+          "wtl": "4/0/1"
+        }
+      },
+      "Top50_Wit_Prec": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.068,
+          "std_a": 0.0297,
+          "mean_b": 0.036,
+          "std_b": 0.0416,
+          "diff_mean": 0.032,
+          "ci95_lo": -0.0107,
+          "ci95_hi": 0.0746,
+          "wilcoxon_p_two_sided": 0.3125,
+          "wilcoxon_p_greater": 0.15625,
+          "wtl": "3/0/2"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.068,
+          "std_a": 0.0297,
+          "mean_b": 0.0293,
+          "std_b": 0.0137,
+          "diff_mean": 0.0387,
+          "ci95_lo": 0.02,
+          "ci95_hi": 0.0587,
+          "wilcoxon_p_two_sided": 0.0625,
+          "wilcoxon_p_greater": 0.03125,
+          "wtl": "5/0/0"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.068,
+          "std_a": 0.0297,
+          "mean_b": 0.0413,
+          "std_b": 0.0233,
+          "diff_mean": 0.0267,
+          "ci95_lo": 0.0066,
+          "ci95_hi": 0.0467,
+          "wilcoxon_p_two_sided": 0.125,
+          "wilcoxon_p_greater": 0.0625,
+          "wtl": "4/1/0"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.068,
+          "std_a": 0.0297,
+          "mean_b": 0.032,
+          "std_b": 0.0148,
+          "diff_mean": 0.036,
+          "ci95_lo": 0.02,
+          "ci95_hi": 0.052,
+          "wilcoxon_p_two_sided": 0.0625,
+          "wilcoxon_p_greater": 0.03125,
+          "wtl": "5/0/0"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.068,
+          "std_a": 0.0297,
+          "mean_b": 0.0147,
+          "std_b": 0.005,
+          "diff_mean": 0.0533,
+          "ci95_lo": 0.0307,
+          "ci95_hi": 0.0747,
+          "wilcoxon_p_two_sided": 0.0625,
+          "wilcoxon_p_greater": 0.03125,
+          "wtl": "5/0/0"
+        }
+      },
+      "Global_Wit_Prec": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.2067,
+          "std_a": 0.0422,
+          "mean_b": 0.2,
+          "std_b": 0.0428,
+          "diff_mean": 0.0067,
+          "ci95_lo": -0.0293,
+          "ci95_hi": 0.0427,
+          "wilcoxon_p_two_sided": 0.8125,
+          "wilcoxon_p_greater": 0.40625,
+          "wtl": "3/0/2"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.2067,
+          "std_a": 0.0422,
+          "mean_b": 0.2373,
+          "std_b": 0.0442,
+          "diff_mean": -0.0306,
+          "ci95_lo": -0.064,
+          "ci95_hi": 0.0027,
+          "wilcoxon_p_two_sided": 0.3125,
+          "wilcoxon_p_greater": 0.90625,
+          "wtl": "2/0/3"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.2067,
+          "std_a": 0.0422,
+          "mean_b": 0.2147,
+          "std_b": 0.0176,
+          "diff_mean": -0.008,
+          "ci95_lo": -0.0507,
+          "ci95_hi": 0.0347,
+          "wilcoxon_p_two_sided": 0.875,
+          "wilcoxon_p_greater": 0.6875,
+          "wtl": "2/1/2"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.2067,
+          "std_a": 0.0422,
+          "mean_b": 0.3533,
+          "std_b": 0.0319,
+          "diff_mean": -0.1467,
+          "ci95_lo": -0.1667,
+          "ci95_hi": -0.1213,
+          "wilcoxon_p_two_sided": 0.0625,
+          "wilcoxon_p_greater": 1.0,
+          "wtl": "0/0/5"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.2067,
+          "std_a": 0.0422,
+          "mean_b": 0.1813,
+          "std_b": 0.0268,
+          "diff_mean": 0.0253,
+          "ci95_lo": -0.0213,
+          "ci95_hi": 0.0707,
+          "wilcoxon_p_two_sided": 0.4375,
+          "wilcoxon_p_greater": 0.21875,
+          "wtl": "3/0/2"
+        }
+      },
+      "Marginal_UCov": {
+        "entropy": {
+          "n": 5,
+          "mean_a": 0.0161,
+          "std_a": 0.0143,
+          "mean_b": 0.0153,
+          "std_b": 0.014,
+          "diff_mean": 0.0008,
+          "ci95_lo": 0.0,
+          "ci95_hi": 0.0017,
+          "wilcoxon_p_two_sided": 0.5,
+          "wilcoxon_p_greater": 0.25,
+          "wtl": "2/3/0"
+        },
+        "random": {
+          "n": 5,
+          "mean_a": 0.0161,
+          "std_a": 0.0143,
+          "mean_b": 0.0123,
+          "std_b": 0.0121,
+          "diff_mean": 0.0038,
+          "ci95_lo": 0.0006,
+          "ci95_hi": 0.007,
+          "wilcoxon_p_two_sided": 0.25,
+          "wilcoxon_p_greater": 0.125,
+          "wtl": "3/2/0"
+        },
+        "bald": {
+          "n": 5,
+          "mean_a": 0.0161,
+          "std_a": 0.0143,
+          "mean_b": 0.0128,
+          "std_b": 0.0122,
+          "diff_mean": 0.0033,
+          "ci95_lo": 0.0005,
+          "ci95_hi": 0.0062,
+          "wilcoxon_p_two_sided": 0.25,
+          "wilcoxon_p_greater": 0.125,
+          "wtl": "3/2/0"
+        },
+        "jepa": {
+          "n": 5,
+          "mean_a": 0.0161,
+          "std_a": 0.0143,
+          "mean_b": 0.0147,
+          "std_b": 0.0127,
+          "diff_mean": 0.0014,
+          "ci95_lo": 0.0,
+          "ci95_hi": 0.0029,
+          "wilcoxon_p_two_sided": 0.5,
+          "wilcoxon_p_greater": 0.25,
+          "wtl": "2/3/0"
+        },
+        "go_cbed": {
+          "n": 5,
+          "mean_a": 0.0161,
+          "std_a": 0.0143,
+          "mean_b": 0.0131,
+          "std_b": 0.0129,
+          "diff_mean": 0.003,
+          "ci95_lo": 0.0,
+          "ci95_hi": 0.0061,
+          "wilcoxon_p_two_sided": 0.5,
+          "wilcoxon_p_greater": 0.25,
+          "wtl": "2/3/0"
+        }
+      }
+    },
+    "wm_audit": {
+      "delta_R@10": {
+        "n": 5,
+        "mean_a": 0.5767,
+        "std_a": 0.034,
+        "mean_b": 0.1946,
+        "std_b": 0.0307,
+        "diff_mean": 0.382,
+        "ci95_lo": 0.3241,
+        "ci95_hi": 0.4387,
+        "wilcoxon_p_two_sided": 0.0625,
+        "wilcoxon_p_greater": 0.03125,
+        "wtl": "5/0/0"
+      },
+      "spearman_rho": {
+        "n": 5,
+        "mean_a": 0.6108,
+        "std_a": 0.1304,
+        "mean_b": 0.2251,
+        "std_b": 0.0721,
+        "diff_mean": 0.3858,
+        "ci95_lo": 0.2985,
+        "ci95_hi": 0.5025,
+        "wilcoxon_p_two_sided": 0.0625,
+        "wilcoxon_p_greater": 0.03125,
+        "wtl": "5/0/0"
+      },
+      "outcome_acc": {
+        "n": 5,
+        "mean_a": 0.6317,
+        "std_a": 0.0084,
+        "mean_b": 0.611,
+        "std_b": 0.0119,
+        "diff_mean": 0.0206,
+        "ci95_lo": 0.0163,
+        "ci95_hi": 0.025,
+        "wilcoxon_p_two_sided": 0.0625,
+        "wilcoxon_p_greater": 0.03125,
+        "wtl": "5/0/0"
+      },
+      "effective_rank": {
+        "n": 5,
+        "mean_a": 30.888,
+        "std_a": 0.7953,
+        "mean_b": 47.644,
+        "std_b": 0.6562,
+        "diff_mean": -16.756,
+        "ci95_lo": -17.198,
+        "ci95_hi": -16.25,
+        "wilcoxon_p_two_sided": 0.0625,
+        "wilcoxon_p_greater": 1.0,
+        "wtl": "0/0/5"
+      }
+    },
+    "off_shortlist_ratio": {
+      "cefw_act": {
+        "global_wit": 0.2067,
+        "top50_wit": 0.068,
+        "global_over_top50": 3.04
+      },
+      "entropy": {
+        "global_wit": 0.2,
+        "top50_wit": 0.036,
+        "global_over_top50": 5.55
+      },
+      "random": {
+        "global_wit": 0.2373,
+        "top50_wit": 0.0293,
+        "global_over_top50": 8.09
+      },
+      "bald": {
+        "global_wit": 0.2147,
+        "top50_wit": 0.0413,
+        "global_over_top50": 5.2
+      },
+      "jepa": {
+        "global_wit": 0.3533,
+        "top50_wit": 0.032,
+        "global_over_top50": 11.04
+      },
+      "go_cbed": {
+        "global_wit": 0.1813,
+        "top50_wit": 0.0147,
+        "global_over_top50": 12.37
+      }
+    }
+  }
+}

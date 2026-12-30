@@ -1,0 +1,13 @@
+{
+  "model_id": "facebook/esm2_t33_650M_UR50D",
+  "source": "UniProtKB reviewed human (organism_id:9606 AND reviewed:true)",
+  "go_filter": false,
+  "n_proteins": 7700,
+  "embed_dim": 1280,
+  "dtype": "float16",
+  "n_truncated_1022": 1067,
+  "norm_min": 4.222,
+  "norm_mean": 7.095,
+  "norm_max": 10.1333,
+  "erank_sample_1500": 521.75
+}
