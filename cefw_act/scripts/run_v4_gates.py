@@ -460,9 +460,10 @@ def run_g2_episode(
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
-    obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
-    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)))
-    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)))
+    obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+    cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+    cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
 
     rounds = int(cfg["acquisition"]["rounds"])
     batch_size = int(cfg["acquisition"]["batch_size"])
@@ -523,6 +524,12 @@ def run_g2_episode(
 
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+    cp.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0,
+        cal_degrees=obs_deg[oracle.cal_genes],
+        cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp.calibrate_and_evaluate(
         cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
         cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
@@ -642,9 +649,18 @@ def run_g2_episode(
                 steps=8, device=device,
             )
 
-        cp.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
+        cp.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t,
+            cal_degrees=obs_deg[oracle.cal_genes],
+            cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp.calibrate_and_evaluate(
             cal_logits, oracle.label_2609[oracle.cal_genes], cal_groups,
             cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
