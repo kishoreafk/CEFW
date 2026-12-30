@@ -34,6 +34,11 @@ def _softmax_np(logits: np.ndarray, temp: float = 1.0) -> np.ndarray:
     return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
 
 
+def _ens_probs_from_member_logits(logits_m: np.ndarray, temp: float = 1.0) -> np.ndarray:
+    """logits_m: [M, N, 3] -> mean softmax probability [N, 3] at temperature `temp`."""
+    return _softmax_np(logits_m, temp=temp).mean(axis=0)
+
+
 def compute_ece(probs: np.ndarray, y_bin: np.ndarray, n_bins: int = 10) -> float:
     probs = np.asarray(probs, dtype=np.float64)
     y_bin = np.asarray(y_bin, dtype=np.float64)
@@ -178,8 +183,9 @@ def fit_loto_outcome_temp(
     all_anc = np.concatenate([ancs, na])
     all_y = outcome_val_to_idx(np.concatenate([o_pos, no]))
 
-    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from train_genes
-    train_mean_16 = oracle.node_features[oracle.train_genes, :16].mean(axis=0)
+    # Mirror heldout feature masking (node_features[:16] = train_mean_16) strictly from tr_fit (or train_genes fallback)
+    fit_idx = getattr(oracle, "tr_fit", oracle.train_genes)
+    train_mean_16 = oracle.node_features[fit_idx, :16].mean(axis=0)
     all_xu_masked16 = all_xu.copy()
     if all_xu_masked16.shape[1] >= 16:
         all_xu_masked16[:, :16] = train_mean_16[None, :]
@@ -279,18 +285,22 @@ def fit_loto_outcome_temp_matched(
     seed: int,
     max_pos_edges: int = 3200,
     neg_null_ratio: float = 0.30,
-    loto_epochs: int = 35,
+    loto_epochs: Optional[int] = None,
     tissue_matched_neg: bool = True,
     forbidden_genes: Optional[np.ndarray] = None,
+    num_members: int = 5,
 ) -> Tuple[float, dict]:
     """4-fold Leave-One-Observed-Tissue-Out temperature calibration strictly inside G_0.
 
-    Uses tissue-matched negative sampling (matching replay_dataset.py) so sparse tissues
-    such as van_de_Bunt_islet are not flooded with synthetic negatives.
+    Trains an M-member CEFWProbabilisticEnsemble (matching the deployed 5-member,
+    90-epoch world model) with tissue-matched negative sampling (matching
+    replay_dataset.py) and averages member softmax probabilities before fitting
+    T_out (Guo et al. 2017).
     """
     allowed_genes = validate_allowed_genes(
         allowed_genes, forbidden_genes, context="fit_loto_outcome_temp_matched"
     )
+    epochs = int(wm_cfg.get("epochs", 90)) if loto_epochs is None else int(loto_epochs)
     rng = np.random.default_rng(seed + 777)
     allowed_set = set(int(g) for g in allowed_genes)
     obs = oracle.obs_edges_0
@@ -403,17 +413,19 @@ def fit_loto_outcome_temp_matched(
     Y = np.concatenate(oof_y, axis=0)
 
     def nll(log_t: float) -> float:
-        p = np.clip(_softmax_np(L, float(np.exp(log_t))), 1e-7, 1.0)
+        p = np.clip(_ens_probs_from_member_logits(L_m, float(np.exp(log_t))), 1e-7, 1.0)
         return float(-np.mean(np.log(p[np.arange(len(Y)), Y])))
 
     res = minimize_scalar(nll, bounds=(np.log(0.5), np.log(15.0)), method="bounded")
     t_opt = float(np.exp(res.x))
     return t_opt, {
         "T_out_loto": round(t_opt, 4),
+        "num_members": num_members,
+        "loto_epochs": epochs,
         "tissue_matched_neg": tissue_matched_neg,
         "pos_t_dist": {tid_to_name[t_lo + i]: int((srcs == (t_lo + i)).sum()) for i in range(n_obs_t)},
         "neg_t_dist": {tid_to_name[t_lo + i]: int((ns == (t_lo + i)).sum()) for i in range(n_obs_t)},
-        "before": compute_3class_cal_metrics(_softmax_np(L, 1.0), Y),
-        "after": compute_3class_cal_metrics(_softmax_np(L, t_opt), Y),
+        "before": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, 1.0), Y),
+        "after": compute_3class_cal_metrics(_ens_probs_from_member_logits(L_m, t_opt), Y),
         "per_obs_tissue": per_tissue,
     }

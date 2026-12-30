@@ -19,9 +19,11 @@ Enforces:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
+
+from cefw_act.data.split_transforms import fit_quantile_threshold, split_gene_indices
 
 
 NODE_GENE = 0
@@ -96,7 +98,7 @@ class QueryPoolMetadata:
 class SyntheticConflictOracle:
     """Closed-loop signed-conflict graph environment with MNAR edge hiding."""
 
-    def __init__(self, cfg: dict, seed: int = 42):
+    def __init__(self, cfg: dict, seed: int = 42, val_frac: Optional[float] = None):
         self.cfg = cfg
         self.seed = seed
         self.rng = np.random.default_rng(seed)
@@ -111,13 +113,23 @@ class SyntheticConflictOracle:
         self.num_train_genes = int(cfg.get("num_train_genes", 1200))
         self.num_cal_genes = int(cfg.get("num_cal_genes", 400))
         self.num_candidates = int(cfg.get("num_candidates", 400))
+        self.val_frac = float(cfg.get("val_frac", 0.2) if val_frac is None else val_frac)
         assert self.num_train_genes + self.num_cal_genes + self.num_candidates == self.num_genes
 
-        # Randomly permute genes so train / cal / cand are i.i.d. exchangeable at t=0
-        g_perm = self.rng.permutation(self.num_genes)
-        self.train_genes = np.sort(g_perm[:self.num_train_genes].astype(np.int64))
-        self.cal_genes = np.sort(g_perm[self.num_train_genes:self.num_train_genes + self.num_cal_genes].astype(np.int64))
-        self.cand_genes = np.sort(g_perm[self.num_train_genes + self.num_cal_genes:].astype(np.int64))
+        # Deterministic disjoint 4-way split so train / cal / cand are i.i.d. exchangeable at t=0
+        splits = split_gene_indices(
+            self.num_genes,
+            self.num_candidates,
+            self.num_cal_genes,
+            self.rng,
+            val_frac=self.val_frac,
+            cand_first=False,
+        )
+        self.tr_fit = splits.tr_fit
+        self.tr_val = splits.tr_val
+        self.train_genes = splits.train_genes
+        self.cal_genes = splits.cal_genes
+        self.cand_genes = splits.cand_genes
         from cefw_act.models.split_guards import validate_gene_splits
         validate_gene_splits(self.train_genes, self.cal_genes, self.cand_genes)
 
@@ -344,7 +356,8 @@ class SyntheticConflictOracle:
         noise = self.rng.normal(0.0, float(self.cfg.get("oracle_noise_std", 0.15)), self.num_genes).astype(np.float32)
         raw_logit = base_bio + 0.65 * direct_eff + 0.25 * ppi_eff + noise
         target_prev = float(self.cfg.get("viability_target_prev", 0.42))
-        thresh = float(np.quantile(raw_logit, 1.0 - target_prev))
+        thresh = fit_quantile_threshold(raw_logit, self.tr_fit, 1.0 - target_prev)
+        self.label_threshold = thresh
         self.true_logit = (raw_logit - thresh).astype(np.float32)
         self.true_label = (self.true_logit >= 0.0).astype(np.int64)
 
@@ -390,6 +403,7 @@ class SyntheticConflictOracle:
         # Recompute observed degree feature from G_0 ONLY (zero leakage!)
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, self.feature_dim - 1] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.summary_mask_feat_cols: Tuple[int, ...] = (self.feature_dim - 1,)
 
         sas_or_t = (all_rel == REL_GENE_TISSUE) | (all_anc == ANC_SAS)
         self.hidden_fraction_sas_tissue = float(is_hidden[sas_or_t].mean())

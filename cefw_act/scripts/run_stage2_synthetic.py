@@ -17,6 +17,7 @@ Evaluates all 4 strict PASS/FAIL gate conditions and writes:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -34,11 +35,21 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.multi_gpu import (
+    add_num_gpus_arg,
+    format_device_banner,
+    gpu_telemetry_dict,
+    resolve_worker_devices,
+    run_multi_gpu_pool,
+    seed_worker_rng,
+)
 from cefw_act.acquisition.conformal_shortlist import (
     ConformalShortlistTracker,
     compute_density_ratio_weights,
+    fit_degree_threshold,
     make_group_ids,
 )
+from cefw_act.reproducibility import make_policy_rng, split_train_val_genes
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
@@ -154,7 +165,7 @@ def eval_oracle_posthoc_world_models(
         # JEPA
         jzv = jepa.encode(xvt); jzu = jepa.encode(xut); jzf = jepa.target_encoder(xvft)
         jzm_tgt = jepa.target_encoder(xvt)
-        jzp = jepa.predict_latent(jzv, jzu, rt, at)
+        jzp = jepa.predict_latent(jzv, jzu, rt, at, ot)
         jdh = jepa.probe_delta(jzp - jzv).squeeze(-1).cpu().numpy()
         jfeat = torch.cat([jzv, jzu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
         jacc = float(((jepa.probe_outcome(jfeat).argmax(dim=-1).cpu().numpy() - 1) == outs).mean())
@@ -162,7 +173,7 @@ def eval_oracle_posthoc_world_models(
         if np.isnan(j_rho):
             j_rho = 0.0
         j_r10 = compute_retrieval_recall_at_k(
-            (jzp - jzv).cpu().numpy()[nn_m][:300],
+            jdz.cpu().numpy()[nn_m][:300],
             (jzf - jzm_tgt).cpu().numpy()[nn_m][:300],
             k=10,
         )
@@ -196,7 +207,7 @@ def run_policy_episode(
 ) -> dict:
     """Execute one T-round closed-loop episode from identical G_0 for a single policy."""
     oracle.reset_closed_loop()
-    rng = np.random.default_rng(seed + abs(hash(policy_name)) % 10000)
+    rng = make_policy_rng(seed, policy_name)
 
     ego_cache = EgoSubgraphCache(
         num_nodes=oracle.num_nodes,
@@ -226,11 +237,12 @@ def run_policy_episode(
     cp_tracker.reset(len(oracle.cal_genes))
 
     obs_deg_0 = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+    deg_thr = fit_degree_threshold(obs_deg_0[oracle.cal_genes])
     cal_groups, group_names = make_group_ids(
-        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes))
+        oracle.node_ancestry[oracle.cal_genes], obs_deg_0[oracle.cal_genes], np.zeros(len(oracle.cal_genes)), deg_threshold=deg_thr
     )
     cand_groups, _ = make_group_ids(
-        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes))
+        oracle.node_ancestry[oracle.cand_genes], obs_deg_0[oracle.cand_genes], np.zeros(len(oracle.cand_genes)), deg_threshold=deg_thr
     )
 
     rounds = int(cfg["acquisition"]["rounds"])
@@ -281,11 +293,14 @@ def run_policy_episode(
     # Round 0 snapshot (before any queries)
     cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
     cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-    dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+    cp_tracker.update_density_ratio_weights(
+        cal_logits, cal_groups, cand_logits, cand_groups,
+        round_idx=0, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+    )
     snap = cp_tracker.calibrate_and_evaluate(
         cal_logits, oracle.true_label[oracle.cal_genes], cal_groups,
         cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-        round_idx=0, group_names=group_names, cand_shift_weights=dr_w,
+        round_idx=0, group_names=group_names, cand_shift_weights=None,
     )
     log_round(0, snap, cand_logits, {"surrogate_shift_corr": None})
 
@@ -356,22 +371,30 @@ def run_policy_episode(
 
         # GO-CBED online variational self-update (simulates unanchored joint policy/surrogate training)
         if policy_name == "go_cbed":
+            post_xv = ego_cache.get_ego_summaries(queries.dst[local_sel].tolist())
             online_update_go_cbed(
                 go_model, pre_xv, pre_xu,
                 queries.rel_type[local_sel], queries.ancestry[local_sel], info["outcomes"],
                 steps=int(cfg["go_cbed_baseline"].get("online_updates_per_round", 10)),
                 device=device,
+                post_xv=post_xv,
             )
 
-        # Update propensity importance weights & recompute logits + conformal shortlist
-        cp_tracker.update_propensity_weights(oracle.cal_genes, info["dst_genes"], pi_sel, round_idx=t)
+        # Refresh Mondrian strata & update density-ratio weights + conformal shortlist
+        obs_deg = np.bincount(oracle.obs_edges.dst, minlength=oracle.num_nodes)
+        deg_thresh = float(np.median(obs_deg[oracle.cal_genes])) if len(oracle.cal_genes) > 0 else 0.0
+        cal_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cal_genes], obs_deg[oracle.cal_genes], deg_threshold=deg_thresh)
+        cand_groups, _ = make_group_ids(oracle.node_ancestry[oracle.cand_genes], obs_deg[oracle.cand_genes], deg_threshold=deg_thresh)
         cal_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cal_genes, device)
         cand_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges, oracle.cand_genes, device)
-        dr_w = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+        cp_tracker.update_density_ratio_weights(
+            cal_logits, cal_groups, cand_logits, cand_groups,
+            round_idx=t, cal_degrees=obs_deg[oracle.cal_genes], cand_degrees=obs_deg[oracle.cand_genes],
+        )
         snap = cp_tracker.calibrate_and_evaluate(
             cal_logits, oracle.true_label[oracle.cal_genes], cal_groups,
             cand_logits, oracle.true_label[oracle.cand_genes], cand_groups,
-            round_idx=t, group_names=group_names, cand_shift_weights=dr_w,
+            round_idx=t, group_names=group_names, cand_shift_weights=None,
         )
         log_round(t, snap, cand_logits, {"surrogate_shift_corr": surr_corr})
 
@@ -411,36 +434,55 @@ def run_policy_episode(
     }
 
 
-def main() -> int:
-    cfg_path = ROOT / "cefw_act" / "configs" / "synthetic.yaml"
-    with open(cfg_path) as f:
-        cfg = yaml.safe_load(f)
+def _run_stage2_seed(seed: int, device: torch.device, _shared_data: dict, worker_cfg: dict) -> dict:
+    seed_worker_rng(seed, device)
+    cfg = worker_cfg["cfg"]
+    policies = worker_cfg["policies"]
 
-    seeds = cfg.get("seeds", [42, 123, 2026])
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    policies = ["random", "entropy", "bald", "jepa", "go_cbed", "cefw_act"]
+    oracle = SyntheticConflictOracle(cfg["oracle"], seed=seed)
+    ego_cache_0 = EgoSubgraphCache(
+        num_nodes=oracle.num_nodes,
+        node_features=oracle.node_features,
+        node_type=oracle.node_type,
+        node_ancestry=oracle.node_ancestry,
+        edges=oracle.obs_edges_0,
+        max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
+        max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+    )
 
-    print(f"[Stage 2] Running 3-seed falsification suite ({seeds}) on device={device}")
-    t0 = time.perf_counter()
+    # Train & freeze Signed-HGT base scorer on G_0 (leave cal_genes 100% untouched for CP!)
+    scorer = SignedHGTScorer(
+        in_dim=oracle.feature_dim,
+        hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"],
+        dropout=cfg["base_scorer"]["dropout"],
+    )
+    n_fit = int(len(oracle.train_genes) * 0.8)
+    scorer, scorer_metrics = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.true_label, cfg["base_scorer"], device,
+    )
+    ref_edges = oracle.get_full_reference_edges()
+    cand_logits_full, _ = predict_logits(
+        scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device
+    )
+    cand_logits_0, _ = predict_logits(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device
+    )
+    logs = [
+        f"\n=== Seed {seed} (dev={device}) ===",
+        f"  Scorer G_0 val: {scorer_metrics} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}",
+    ]
 
-    all_seed_results = {}
-    wm_audit_rows = []
-
-    for seed in seeds:
-        print(f"\n=== Seed {seed} ===")
-        np.random.seed(seed)
-        torch.manual_seed(seed)
-
-        oracle = SyntheticConflictOracle(cfg["oracle"], seed=seed)
-        ego_cache_0 = EgoSubgraphCache(
-            num_nodes=oracle.num_nodes,
-            node_features=oracle.node_features,
-            node_type=oracle.node_type,
-            node_ancestry=oracle.node_ancestry,
-            edges=oracle.obs_edges_0,
-            max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
-            max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
-        )
+    # Build offline masked-edge replay dataset from G_0 ONLY (train + cal genes)
+    allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
+    tr_data, va_data = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_cache_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.disease_offset),
+        node_ancestry=oracle.node_ancestry,
+        device=device, seed=seed, max_pos_edges=4500,
+        neg_null_ratio=cfg["world_model"]["neg_null_ratio"],
+    )
 
         # Train & freeze Signed-HGT base scorer on G_0 (leave cal_genes 100% untouched for CP!)
         scorer = SignedHGTScorer(
@@ -449,10 +491,10 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"],
             dropout=cfg["base_scorer"]["dropout"],
         )
-        n_fit = int(len(oracle.train_genes) * 0.8)
+        tr_fit, tr_val = split_train_val_genes(oracle.train_genes, seed)
         scorer, scorer_metrics = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            oracle.train_genes[:n_fit], oracle.train_genes[n_fit:], oracle.true_label, cfg["base_scorer"], device,
+            tr_fit, tr_val, oracle.true_label, cfg["base_scorer"], device,
         )
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(
@@ -476,74 +518,94 @@ def main() -> int:
             forbidden_genes=forbidden_genes,
         )
 
-        # 1) CEFW-Act World Model
-        wm = CEFWWorldModel(
-            ego_dim=ego_cache_0.ego_dim,
-            embed_dim=cfg["world_model"]["embed_dim"],
-            hidden_dim=cfg["world_model"]["hidden_dim"],
-        )
-        wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+    # 3) GO-CBED Variational EIG Proxy
+    go_model = VariationalEIGProxy(
+        ego_dim=ego_cache_0.ego_dim,
+        latent_dim=cfg["go_cbed_baseline"]["latent_dim"],
+        hidden_dim=cfg["go_cbed_baseline"]["hidden_dim"],
+    )
+    tr_gene_ego = ego_cache_0.get_ego_summaries(oracle.train_genes.tolist())
+    go_model = train_go_cbed_proxy(
+        go_model, tr_data, tr_gene_ego, oracle.true_label[oracle.train_genes], cfg["go_cbed_baseline"], device
+    )
+    go_init_state = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
-        # 2) EMA Graph-JEPA Baseline (explicit collapse check)
-        jepa = EMAGraphJEPA(
-            ego_dim=ego_cache_0.ego_dim,
-            embed_dim=cfg["jepa_baseline"]["embed_dim"],
-            hidden_dim=cfg["jepa_baseline"]["hidden_dim"],
-            ema_momentum=cfg["jepa_baseline"]["ema_momentum"],
-        )
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_data, va_data, cfg["jepa_baseline"], device)
+    # Post-hoc oracle world-model accuracy check (evaluation ONLY)
+    oracle_wm_audit = eval_oracle_posthoc_world_models(
+        oracle, ego_cache_0, scorer, wm, jepa, device
+    )
+    wm_audit_row = {
+        "seed": seed,
+        "cefw_val": wm_val,
+        "jepa_val": jepa_val,
+        "oracle_posthoc": oracle_wm_audit,
+    }
+    logs.append(
+        f"  WM Val | CEFW: R@10={wm_val['recall_at_10']} eRank={wm_val['effective_rank']} rho={wm_val['spearman_rho']} acc={wm_val['outcome_acc']} "
+        f"| JEPA: R@10={jepa_val['recall_at_10']} eRank={jepa_val['effective_rank']} rho={jepa_val['spearman_rho']} acc={jepa_val['outcome_acc']}"
+    )
+    logs.append(
+        f"  WM Oracle(post-hoc) | CEFW: R@10={oracle_wm_audit['cefw_oracle_recall10']} rho={oracle_wm_audit['cefw_oracle_rho']} "
+        f"| JEPA: R@10={oracle_wm_audit['jepa_oracle_recall10']} rho={oracle_wm_audit['jepa_oracle_rho']}"
+    )
 
-        # 3) GO-CBED Variational EIG Proxy
-        go_model = VariationalEIGProxy(
-            ego_dim=ego_cache_0.ego_dim,
-            latent_dim=cfg["go_cbed_baseline"]["latent_dim"],
-            hidden_dim=cfg["go_cbed_baseline"]["hidden_dim"],
+    # Run closed-loop episodes for all policies from identical G_0
+    seed_pol = {}
+    for pol in policies:
+        ep = run_policy_episode(
+            pol, oracle, scorer, wm, jepa, go_init_state,
+            delta_res_std=max(wm_val["delta_res_std"], 0.15),
+            cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
         )
-        tr_gene_ego = ego_cache_0.get_ego_summaries(oracle.train_genes.tolist())
-        go_model = train_go_cbed_proxy(
-            go_model, tr_data, tr_gene_ego, oracle.true_label[oracle.train_genes], cfg["go_cbed_baseline"], device
+        seed_pol[pol] = ep
+        logs.append(
+            f"  [{pol:8s}] AUSSC_J50={ep['aussc_jaccard50']:.3f} finJ50={ep['final_jaccard50']:.3f} "
+            f"rJ90={ep['round_to_j90']} rN90={ep['round_to_norm90']} "
+            f"witRec={ep['final_witness_recall']:.3f} cov=[{ep['min_coverage']:.3f},{ep['max_coverage']:.3f}] "
+            f"naiveMin={ep['min_naive_coverage']:.3f} wGap={ep['mean_worst_group_gap']:.3f}"
         )
-        go_init_state = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
-
-        # Post-hoc oracle world-model accuracy check (evaluation ONLY)
-        oracle_wm_audit = eval_oracle_posthoc_world_models(
-            oracle, ego_cache_0, scorer, wm, jepa, device
-        )
-        wm_audit_rows.append({
-            "seed": seed,
-            "cefw_val": wm_val,
-            "jepa_val": jepa_val,
-            "oracle_posthoc": oracle_wm_audit,
-        })
-        print(
-            f"  WM Val | CEFW: R@10={wm_val['recall_at_10']} eRank={wm_val['effective_rank']} rho={wm_val['spearman_rho']} acc={wm_val['outcome_acc']} "
-            f"| JEPA: R@10={jepa_val['recall_at_10']} eRank={jepa_val['effective_rank']} rho={jepa_val['spearman_rho']} acc={jepa_val['outcome_acc']}"
-        )
-        print(
-            f"  WM Oracle(post-hoc) | CEFW: R@10={oracle_wm_audit['cefw_oracle_recall10']} rho={oracle_wm_audit['cefw_oracle_rho']} "
-            f"| JEPA: R@10={oracle_wm_audit['jepa_oracle_recall10']} rho={oracle_wm_audit['jepa_oracle_rho']}"
-        )
-
-        # Run closed-loop episodes for all policies from identical G_0
-        seed_pol = {}
-        for pol in policies:
-            ep = run_policy_episode(
-                pol, oracle, scorer, wm, jepa, go_init_state,
-                delta_res_std=max(wm_val["delta_res_std"], 0.15),
-                cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
-            )
-            seed_pol[pol] = ep
-            print(
-                f"  [{pol:8s}] AUSSC_J50={ep['aussc_jaccard50']:.3f} finJ50={ep['final_jaccard50']:.3f} "
-                f"rJ90={ep['round_to_j90']} rN90={ep['round_to_norm90']} "
-                f"witRec={ep['final_witness_recall']:.3f} cov=[{ep['min_coverage']:.3f},{ep['max_coverage']:.3f}] "
-                f"naiveMin={ep['min_naive_coverage']:.3f} wGap={ep['mean_worst_group_gap']:.3f}"
-            )
-        all_seed_results[str(seed)] = {
+    return {
+        "wm_audit": wm_audit_row,
+        "logs": logs,
+        "seed_result": {
             "oracle_summary": oracle.summary(),
             "scorer_metrics": scorer_metrics,
             "policies": seed_pol,
-        }
+        },
+    }
+
+
+def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seeds", type=str, default=None, help="Optional comma-separated seed override")
+    add_num_gpus_arg(ap)
+    args = ap.parse_args()
+
+    cfg_path = ROOT / "cefw_act" / "configs" / "synthetic.yaml"
+    with open(cfg_path) as f:
+        cfg = yaml.safe_load(f)
+
+    if args.seeds:
+        seeds = [int(x.strip()) for x in args.seeds.split(",") if x.strip()]
+    else:
+        seeds = cfg.get("seeds", [42, 123, 2026])
+    devices = resolve_worker_devices(len(seeds), num_gpus=args.num_gpus)
+    policies = ["random", "entropy", "bald", "jepa", "go_cbed", "cefw_act"]
+
+    print(f"[Stage 2] Running {len(seeds)}-seed falsification suite ({seeds}) | {format_device_banner(devices)}")
+    t0 = time.perf_counter()
+
+    pool_res = run_multi_gpu_pool(
+        seeds,
+        _run_stage2_seed,
+        worker_cfg={"cfg": cfg, "policies": policies},
+        num_gpus=args.num_gpus,
+        on_result=lambda _i, _s, res, _d: print("\n".join(res["logs"]), flush=True),
+    )
+
+    all_seed_results = {str(seed): r["seed_result"] for seed, r in zip(seeds, pool_res.results)}
+    wm_audit_rows = [r["wm_audit"] for r in pool_res.results]
 
     # Aggregate across 3 seeds
     agg = {}
@@ -648,8 +710,9 @@ def main() -> int:
 
     all_pass = bool(gate1_anti_collapse and gate2_cf_accuracy and gate3_efficiency and gate4_calibration)
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
-    vram_gb = (torch.cuda.max_memory_allocated() / (1024 ** 3)) if torch.cuda.is_available() else 0.0
-    dev_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU-only"
+    telemetry = gpu_telemetry_dict(pool_res)
+    vram_gb = telemetry["peak_vram_gb"]
+    dev_name = telemetry["device"]
     elapsed = time.perf_counter() - t0
 
     results_payload = {
@@ -657,8 +720,7 @@ def main() -> int:
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_rss_gb": round(rss_gb, 4),
-        "peak_vram_gb": round(vram_gb, 4),
-        "device": dev_name,
+        **telemetry,
         "world_model_audit": wm_audit_rows,
         "aggregate_by_policy": agg,
         "per_seed_results": all_seed_results,
