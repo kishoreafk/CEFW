@@ -53,6 +53,7 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
+from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
@@ -637,15 +638,17 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
+            oracle.train_genes, seed=seed + 101,
+        )
+        assert_disjoint_splits(
+            tr_fit=tr_fit, tr_val_select=tr_val_select, tr_temp_cal=tr_temp_cal,
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
         )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
 
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -654,15 +657,17 @@ def main() -> int:
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
         # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with TISSUE-MATCHED neg_null!
-        tr_raw, va_raw = build_masked_edge_replay_data(
+        tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_raw_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
             node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, tissue_matched_neg=True,
+            max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
+            tissue_matched_neg=True,
         )
         # On AD, mask the 4 self-count columns identically for ALL world-model/policy baselines
         tr_wm = _mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
-        va_wm = _mask_replay_dict(va_raw, zero_cols) if zero_cols else va_raw
+        va_sel_wm = _mask_replay_dict(va_sel_raw, zero_cols) if zero_cols else va_sel_raw
+        va_cal_wm = _mask_replay_dict(va_cal_raw, zero_cols) if zero_cols else va_cal_raw
 
         # LOTO T_out strictly inside G_0 with matching tissue-matched neg_null
         t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
@@ -670,15 +675,20 @@ def main() -> int:
             seed=seed, loto_epochs=args.loto_epochs, tissue_matched_neg=True,
         )
 
-        # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_wm
+        # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_sel_wm / va_cal_wm
         det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        det_wm, det_val = train_cefw_world_model(det_wm, tr_wm, va_wm, cfg["world_model"], device)
+        det_wm, det_val = train_cefw_world_model(
+            det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
+        )
 
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_wm, va_wm, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,
+            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_wm,
+        )
 
         jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_wm, cfg["jepa_baseline"], device)
+        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_sel_wm, cfg["jepa_baseline"], device)
 
         go_model = VariationalEIGProxy(ego_dim=ego_raw_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
         go_model = train_go_cbed_proxy(
@@ -688,7 +698,7 @@ def main() -> int:
         go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
         # Read-only U_0 calibration audit
-        u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_wm, t_out_loto, device)
+        u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device)
 
         pol_res, traces = {}, {}
         for pol in policies:

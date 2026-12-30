@@ -28,6 +28,7 @@ if str(ROOT) not in sys.path:
 
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
+from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
@@ -115,15 +116,17 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
+            oracle.train_genes, seed=seed + 101,
+        )
+        assert_disjoint_splits(
+            tr_fit=tr_fit, tr_val_select=tr_val_select, tr_temp_cal=tr_temp_cal,
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
         )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
@@ -131,24 +134,29 @@ def main() -> int:
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
         # Build exact true delta_eta targets using UNMASKED scorer + ego_0, then mask shortcut cols for WM
-        tr_raw, va_raw = build_masked_edge_replay_data(
+        tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            node_ancestry=oracle.node_ancestry, device=device, seed=seed,
+            max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
         )
         tr_m = _mask_replay_dict(tr_raw, AD_LEAK_COLS)
-        va_m = _mask_replay_dict(va_raw, AD_LEAK_COLS)
+        va_sel_m = _mask_replay_dict(va_sel_raw, AD_LEAK_COLS)
+        va_cal_m = _mask_replay_dict(va_cal_raw, AD_LEAK_COLS)
 
         t_out_loto, loto_audit = fit_loto_outcome_temp(
             oracle, ego_0_m, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs
         )
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_m, va_m, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_m, va_sel_m, cfg["world_model"], device,
+            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_m,
+        )
 
         # Audit U_0 using MaskedEgoCacheProxy for WM inputs (scorer stays unmasked via ego_0)
         # Note: audit_u0_per_study uses passed ego_cache for both WM and scorer extra_edge shifts;
         # MaskedEgoCacheProxy._base is unmasked so exact_counterfactual_logit_shifts reads _base.node_features!
-        u0_audit = audit_u0_per_study(ens_wm, ego_0_m, oracle, scorer, va_m, t_out_loto, device)
+        u0_audit = audit_u0_per_study(ens_wm, ego_0_m, oracle, scorer, va_cal_m, t_out_loto, device)
 
         # Swap ego_cache inside run_surgical_episode by monkeypatching make_ego_cache locally
         import cefw_act.scripts.run_g2_g3_surgical as surg_mod

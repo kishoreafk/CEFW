@@ -7,12 +7,13 @@ private oracle labels).
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
+from cefw_act.data.splits import assert_disjoint_replay_splits
 from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_TISSUE
 from cefw_act.models.base_scorer import SignedHGTScorer, exact_counterfactual_logit_shifts
 
@@ -29,11 +30,21 @@ def build_masked_edge_replay_data(
     max_pos_edges: int = 2400,
     neg_null_ratio: float = 0.35,
     val_frac: float = 0.20,
+    cal_frac: float = 0.0,
+    return_cal_split: bool = False,
     target_rel_type: int = REL_GENE_TISSUE,
     include_counterfactual_flips: bool = True,
     tissue_matched_neg: bool = False,
-) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-    """Build exact masked-edge replay train/val splits strictly from observed G_0.
+) -> Union[
+    Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]],
+    Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray], Dict[str, np.ndarray]],
+]:
+    """Build exact masked-edge replay splits strictly from observed G_0.
+
+    When cal_frac > 0 or return_cal_split=True, returns a deterministic three-way
+    split (train, val_select, val_cal) with counterfactual flips aligned to their
+    parent split and zero edge overlap. Otherwise returns a backward-compatible
+    two-way (train, val) split.
 
     Also returns exact delta_eta shifts evaluated via the frozen SignedHGTScorer on
     bounded 2-hop ego-subgraphs (zero full-graph re-encoding, zero oracle leakage).
@@ -41,6 +52,14 @@ def build_masked_edge_replay_data(
     proportional to that tissue's observed positive frequency, preventing tissue-density
     prior shortcuts in h_psi (e.g. sparse van_de_Bunt_islet on T2D).
     """
+    if return_cal_split and cal_frac == 0.0:
+        cal_frac = 0.15
+    use_three_way = return_cal_split or (cal_frac > 0.0)
+    if not (0.0 <= val_frac < 1.0) or not (0.0 <= cal_frac < 1.0) or (val_frac + cal_frac >= 1.0):
+        raise ValueError(
+            f"Invalid replay split fractions: val_frac={val_frac}, cal_frac={cal_frac}; "
+            "require 0 <= val_frac, cal_frac < 1 and val_frac + cal_frac < 1."
+        )
     rng = np.random.default_rng(seed)
     allowed_set = set(int(g) for g in allowed_dst_genes)
 
@@ -110,6 +129,9 @@ def build_masked_edge_replay_data(
         )
         f_o = np.where(f_signs >= 0, 1, -1).astype(np.int64)
     else:
+        flip_sub = np.zeros(0, dtype=np.int64)
+        f_srcs = np.zeros(0, dtype=np.int64)
+        f_dsts = np.zeros(0, dtype=np.int64)
         f_xv_masked = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
         f_xv_full = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
         f_xu = np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
@@ -150,27 +172,9 @@ def build_masked_edge_replay_data(
     neg_xv = ego_cache.get_ego_summaries(neg_dsts.tolist()) if len(neg_dsts) > 0 else np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
     neg_xu = ego_cache.get_ego_summaries(neg_srcs.tolist()) if len(neg_srcs) > 0 else np.zeros((0, ego_cache.ego_dim), dtype=np.float32)
 
-    # Split pos, neg, flip deterministically into train/val by random permutation
-    def split_idx(n_items: int) -> Tuple[np.ndarray, np.ndarray]:
-        perm = rng.permutation(n_items)
-        nv = max(1, int(round(n_items * val_frac))) if n_items > 4 else 0
-        return perm[nv:], perm[:nv]
-
-    pos_tr, pos_va = split_idx(n_pos)
-    neg_tr, neg_va = split_idx(len(neg_srcs))
-    # Keep flip validation strictly aligned with validation edges (no edge leakage between train/val!)
-    val_dst_src_set = set(zip(srcs[pos_va].tolist(), dsts[pos_va].tolist()))
-    if include_counterfactual_flips and n_pos > 0:
-        flip_is_val = np.array(
-            [(int(s), int(d)) in val_dst_src_set for s, d in zip(f_srcs, f_dsts)], dtype=bool
-        )
-        flip_tr = np.where(~flip_is_val)[0]
-        flip_va = np.where(flip_is_val)[0]
-    else:
-        flip_tr = np.zeros(0, dtype=np.int64)
-        flip_va = np.zeros(0, dtype=np.int64)
-
     def pack(p_i, n_i, f_i) -> Dict[str, np.ndarray]:
+        cls_src = np.concatenate([srcs[p_i], neg_srcs[n_i]], axis=0)
+        cls_dst = np.concatenate([dsts[p_i], neg_dsts[n_i]], axis=0)
         cls_xv = np.concatenate([x_v_masked[p_i], neg_xv[n_i]], axis=0)
         cls_xu = np.concatenate([x_u[p_i], neg_xu[n_i]], axis=0)
         cls_rel = np.concatenate([rels[p_i], neg_rels[n_i]], axis=0)
@@ -180,6 +184,8 @@ def build_masked_edge_replay_data(
         # Transition dataset: factual masked edges + counterfactual flips + subset of null edges
         n_null_tr = min(len(n_i), max(1, len(p_i) // 3))
         ni_sub = n_i[:n_null_tr]
+        tr_src = np.concatenate([srcs[p_i], f_srcs[f_i], neg_srcs[ni_sub]], axis=0)
+        tr_dst = np.concatenate([dsts[p_i], f_dsts[f_i], neg_dsts[ni_sub]], axis=0)
         tr_xv = np.concatenate([x_v_masked[p_i], f_xv_masked[f_i], neg_xv[ni_sub]], axis=0)
         tr_xv_full = np.concatenate([x_v_full[p_i], f_xv_full[f_i], neg_xv[ni_sub]], axis=0)
         tr_xu = np.concatenate([x_u[p_i], f_xu[f_i], neg_xu[ni_sub]], axis=0)
@@ -189,9 +195,67 @@ def build_masked_edge_replay_data(
         tr_delta = np.concatenate([delta_true[p_i], d_flip_true[f_i], np.zeros(n_null_tr, dtype=np.float32)], axis=0)
 
         return {
+            "cls_src": cls_src, "cls_dst": cls_dst,
             "cls_xv": cls_xv, "cls_xu": cls_xu, "cls_rel": cls_rel, "cls_anc": cls_anc, "cls_outcome": cls_o,
+            "tr_src": tr_src, "tr_dst": tr_dst,
             "tr_xv": tr_xv, "tr_xv_full": tr_xv_full, "tr_xu": tr_xu, "tr_rel": tr_rel,
             "tr_anc": tr_anc, "tr_outcome": tr_o, "tr_delta_eta": tr_delta,
         }
 
-    return pack(pos_tr, neg_tr, flip_tr), pack(pos_va, neg_va, flip_va)
+    if use_three_way:
+        def split_idx_3(n_items: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            perm = rng.permutation(n_items)
+            if n_items <= 4:
+                return perm, np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
+            nv = max(1, int(round(n_items * val_frac)))
+            nc = max(1, int(round(n_items * cal_frac)))
+            if nv + nc >= n_items:
+                nv = max(1, (n_items - 1) // 2)
+                nc = max(1, n_items - 1 - nv)
+            return perm[nv + nc :], perm[:nv], perm[nv : nv + nc]
+
+        pos_tr, pos_va_sel, pos_va_cal = split_idx_3(n_pos)
+        neg_tr, neg_va_sel, neg_va_cal = split_idx_3(len(neg_srcs))
+
+        # Keep counterfactual flips strictly aligned with their parent positive edge's split
+        if include_counterfactual_flips and n_pos > 0:
+            pos_split = np.zeros(n_pos, dtype=np.int64)
+            pos_split[pos_va_sel] = 1
+            pos_split[pos_va_cal] = 2
+            flip_split = pos_split[flip_sub]
+            flip_tr = np.where(flip_split == 0)[0]
+            flip_va_sel = np.where(flip_split == 1)[0]
+            flip_va_cal = np.where(flip_split == 2)[0]
+        else:
+            flip_tr = np.zeros(0, dtype=np.int64)
+            flip_va_sel = np.zeros(0, dtype=np.int64)
+            flip_va_cal = np.zeros(0, dtype=np.int64)
+
+        tr_pack = pack(pos_tr, neg_tr, flip_tr)
+        va_sel_pack = pack(pos_va_sel, neg_va_sel, flip_va_sel)
+        va_cal_pack = pack(pos_va_cal, neg_va_cal, flip_va_cal)
+        assert_disjoint_replay_splits(train=tr_pack, val_select=va_sel_pack, val_cal=va_cal_pack)
+        return tr_pack, va_sel_pack, va_cal_pack
+
+    # Backward-compatible two-way split (train, val)
+    def split_idx_2(n_items: int) -> Tuple[np.ndarray, np.ndarray]:
+        perm = rng.permutation(n_items)
+        nv = max(1, int(round(n_items * val_frac))) if n_items > 4 else 0
+        return perm[nv:], perm[:nv]
+
+    pos_tr, pos_va = split_idx_2(n_pos)
+    neg_tr, neg_va = split_idx_2(len(neg_srcs))
+    if include_counterfactual_flips and n_pos > 0:
+        pos_is_val = np.zeros(n_pos, dtype=bool)
+        pos_is_val[pos_va] = True
+        flip_is_val = pos_is_val[flip_sub]
+        flip_tr = np.where(~flip_is_val)[0]
+        flip_va = np.where(flip_is_val)[0]
+    else:
+        flip_tr = np.zeros(0, dtype=np.int64)
+        flip_va = np.zeros(0, dtype=np.int64)
+
+    tr_pack = pack(pos_tr, neg_tr, flip_tr)
+    va_pack = pack(pos_va, neg_va, flip_va)
+    assert_disjoint_replay_splits(train=tr_pack, val=va_pack)
+    return tr_pack, va_pack

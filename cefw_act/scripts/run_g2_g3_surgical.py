@@ -49,10 +49,12 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES, load_esm2_lookup
+from cefw_act.data.splits import assert_disjoint_splits, split_train_genes_three_way
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
+    filter_inductive_edges,
     predict_logits,
     train_base_scorer,
 )
@@ -148,12 +150,26 @@ def compute_3class_cal_metrics(probs3: np.ndarray, y_idx: np.ndarray) -> dict:
     }
 
 
-def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.device) -> Tuple[float, dict]:
-    """Fit single scalar T_scorer minimizing BCE NLL on train_val (strictly inside train_genes)."""
+def fit_scorer_temperature(
+    scorer,
+    oracle,
+    tr_temp_cal: np.ndarray,
+    device: torch.device,
+    allowed_genes: Optional[np.ndarray] = None,
+) -> Tuple[float, dict]:
+    """Fit single scalar T_scorer minimizing BCE NLL on tr_temp_cal (disjoint from tr_fit and tr_val_select)."""
+    tr_temp_cal = np.asarray(tr_temp_cal, dtype=np.int64).ravel()
+    if allowed_genes is not None:
+        inductive_genes = np.union1d(np.asarray(allowed_genes, dtype=np.int64).ravel(), tr_temp_cal)
+    elif hasattr(oracle, "train_genes"):
+        inductive_genes = np.union1d(np.asarray(oracle.train_genes, dtype=np.int64).ravel(), tr_temp_cal)
+    else:
+        inductive_genes = tr_temp_cal
+    cal_edges = filter_inductive_edges(oracle.obs_edges_0, oracle.node_type, inductive_genes)
     va_logits, _ = predict_logits(
-        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, tr_val, device
+        scorer, oracle.node_features, oracle.node_type, cal_edges, tr_temp_cal, device
     )
-    y_va = oracle.label_2609[tr_val].astype(np.float64)
+    y_va = oracle.label_2609[tr_temp_cal].astype(np.float64)
 
     def nll(log_t: float) -> float:
         t = float(np.exp(log_t))
@@ -166,7 +182,8 @@ def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.dev
     p_aft = _sigmoid_np(va_logits / t_opt)
     return t_opt, {
         "T_scorer": round(t_opt, 4),
-        "n_train_val": int(len(tr_val)),
+        "n_train_val": int(len(tr_temp_cal)),
+        "n_temp_cal": int(len(tr_temp_cal)),
         "nll_before": round(nll(0.0), 4),
         "nll_after": round(float(res.fun), 4),
         "ece_before": compute_ece(p_bef, y_va),
@@ -820,16 +837,18 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
+            oracle.train_genes, seed=seed + 101,
+        )
+        assert_disjoint_splits(
+            tr_fit=tr_fit, tr_val_select=tr_val_select, tr_temp_cal=tr_temp_cal,
+        )
         scorer, sm = train_base_scorer(
             scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
         )
-        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on train_val NLL
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_val, device)
+        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on disjoint tr_temp_cal NLL
+        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
 
         ref_edges = oracle.get_full_reference_edges()
         cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -837,10 +856,11 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         allowed = np.concatenate([oracle.train_genes, oracle.cal_genes])
-        tr_data, va_data = build_masked_edge_replay_data(
+        tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
             tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+            node_ancestry=oracle.node_ancestry, device=device, seed=seed,
+            max_pos_edges=4000, neg_null_ratio=0.30, val_frac=0.15, cal_frac=0.15,
         )
         # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
         t_out_loto, loto_audit = fit_loto_outcome_temp(
@@ -848,10 +868,13 @@ def main() -> int:
         )
         # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=args.beta_nll)
+        ens_wm, ens_val = train_cefw_ensemble(
+            ens_wm, tr_data, va_sel_data, cfg["world_model"], device,
+            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_data,
+        )
 
-        # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_data
-        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_data, t_out_loto, device)
+        # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_cal_data
+        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device)
 
         if disease == "ad":
             pol_specs = {

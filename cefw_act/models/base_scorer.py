@@ -16,7 +16,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.splits import assert_disjoint_splits
+from cefw_act.data.synthetic_oracle import EdgeArray, NODE_GENE
 
 
 class SignedHGTLayer(nn.Module):
@@ -418,6 +419,28 @@ def build_full_graph_tensors(
     }
 
 
+def filter_inductive_edges(
+    edges: EdgeArray,
+    node_type: np.ndarray,
+    allowed_genes: np.ndarray,
+) -> EdgeArray:
+    """Filter edges inductively using EdgeArray.subset.
+
+    Retains only edges whose endpoints are both either non-gene context nodes
+    (node_type != NODE_GENE) or explicitly listed in allowed_genes. This prevents
+    1-hop and 2-hop message passing through held-out genes.
+    """
+    node_type_arr = np.asarray(node_type)
+    allowed_nodes = node_type_arr != NODE_GENE
+    allowed_genes_arr = np.asarray(allowed_genes, dtype=np.int64).ravel()
+    if allowed_genes_arr.size > 0:
+        allowed_nodes[allowed_genes_arr] = True
+    if len(edges) == 0:
+        return edges.subset(np.zeros(0, dtype=bool))
+    edge_mask = allowed_nodes[edges.src] & allowed_nodes[edges.dst]
+    return edges.subset(edge_mask)
+
+
 def train_base_scorer(
     model: SignedHGTScorer,
     node_features: np.ndarray,
@@ -429,12 +452,20 @@ def train_base_scorer(
     cfg: dict,
     device: torch.device,
 ) -> Tuple[SignedHGTScorer, dict]:
-    """Train the 2-layer Signed-HGT base scorer on observed graph G_0 and freeze it."""
+    """Train the 2-layer Signed-HGT base scorer inductively on observed graph G_0 and freeze it."""
+    train_genes = np.asarray(train_genes, dtype=np.int64).ravel()
+    val_genes = np.asarray(val_genes, dtype=np.int64).ravel()
+    assert_disjoint_splits(train_genes=train_genes, val_genes=val_genes)
+
     model = model.to(device)
-    g = build_full_graph_tensors(node_features, node_type, edges, device)
+    train_edges = filter_inductive_edges(edges, node_type, train_genes)
+    val_edges = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))
+    g_tr = build_full_graph_tensors(node_features, node_type, train_edges, device)
+    g_val = build_full_graph_tensors(node_features, node_type, val_edges, device)
+
     y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
-    tr_idx = torch.from_numpy(train_genes.astype(np.int64)).to(device)
-    va_idx = torch.from_numpy(val_genes.astype(np.int64)).to(device)
+    tr_idx = torch.from_numpy(train_genes).to(device)
+    va_idx = torch.from_numpy(val_genes).to(device)
 
     opt = torch.optim.AdamW(
         model.parameters(),
@@ -450,8 +481,8 @@ def train_base_scorer(
         model.train()
         opt.zero_grad()
         logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
         )
         loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
         loss.backward()
@@ -462,8 +493,8 @@ def train_base_scorer(
             model.eval()
             with torch.no_grad():
                 val_logits, _ = model.forward_subgraph(
-                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                    g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
+                    g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
                 )
                 v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
                 v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
@@ -479,17 +510,22 @@ def train_base_scorer(
 
     from sklearn.metrics import average_precision_score, roc_auc_score
     with torch.no_grad():
-        logits, _ = model.forward_subgraph(
-            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        val_logits, _ = model.forward_subgraph(
+            g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
+            g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
         )
-        probs = torch.sigmoid(logits).cpu().numpy()
+        val_probs = torch.sigmoid(val_logits).cpu().numpy()
+        tr_logits, _ = model.forward_subgraph(
+            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+        )
+        tr_probs = torch.sigmoid(tr_logits).cpu().numpy()
     metrics = {
         "val_bce": round(best_loss, 4),
-        "val_auprc": round(float(average_precision_score(labels[val_genes], probs[val_genes])), 4),
-        "val_auroc": round(float(roc_auc_score(labels[val_genes], probs[val_genes])), 4),
-        "val_acc": round(float(((probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
-        "train_auroc": round(float(roc_auc_score(labels[train_genes], probs[train_genes])), 4),
+        "val_auprc": round(float(average_precision_score(labels[val_genes], val_probs[val_genes])), 4),
+        "val_auroc": round(float(roc_auc_score(labels[val_genes], val_probs[val_genes])), 4),
+        "val_acc": round(float(((val_probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
+        "train_auroc": round(float(roc_auc_score(labels[train_genes], tr_probs[train_genes])), 4),
     }
     return model, metrics
 
