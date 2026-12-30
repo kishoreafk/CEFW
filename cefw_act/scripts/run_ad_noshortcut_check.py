@@ -31,7 +31,11 @@ from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
 from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
-from cefw_act.models.calibration import fit_loto_outcome_temp
+from cefw_act.models.loto_calibration import (
+    MaskedEgoCacheProxy,
+    fit_loto_ensemble_outcome_temp,
+    mask_replay_dict,
+)
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.scripts.run_g2_g3_surgical import (
@@ -41,6 +45,13 @@ from cefw_act.scripts.run_g2_g3_surgical import (
 )
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle
 
+# AD (esm2_pca_dim=0): feat_dim=45, rel_stat_dim=40 -> nbr_mean starts at 85.
+# Leaking self-count columns identified by surgical Step 1a:
+#   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
+#   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
+AD_LEAK_COLS = [9, 43, 94, 128]
+_mask_replay_dict = mask_replay_dict
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -48,8 +59,10 @@ def main() -> int:
     ap.add_argument("--out-name", required=True)
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
-    ap.add_argument("--loto-epochs", type=int, default=35)
-    add_num_gpus_arg(ap)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=60)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
@@ -108,9 +121,17 @@ def main() -> int:
         va_sel_m = _mask_replay_dict(va_sel_raw, AD_LEAK_COLS)
         va_cal_m = _mask_replay_dict(va_cal_raw, AD_LEAK_COLS)
 
-        t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs,
-            forbidden_genes=forbidden_genes,
+        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+            oracle, ego_0, scorer, allowed, cfg["world_model"], device,
+            seed=seed,
+            loto_num_members=args.loto_num_members,
+            loto_epochs=args.loto_epochs,
+            beta_nll=args.beta_nll,
+            tissue_matched_neg=True,
+            zero_cols=AD_LEAK_COLS,
+            nll_weighting=args.loto_nll_weighting,
+            class_prior_bias=args.loto_class_prior_bias,
+            include_masked16_diag=True,
         )
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
         ens_wm, ens_val = train_cefw_ensemble(
@@ -172,7 +193,11 @@ def main() -> int:
     telemetry = gpu_telemetry_dict(pool_res)
     out = {
         "experiment": "ad_noshortcut_check",
-        "masked_cols": masked_cols,
+        "masked_cols": AD_LEAK_COLS,
+        "loto_num_members": args.loto_num_members,
+        "loto_epochs": args.loto_epochs,
+        "loto_nll_weighting": args.loto_nll_weighting,
+        "loto_class_prior_bias": args.loto_class_prior_bias,
         "seeds": seeds,
         "elapsed_sec": round(elapsed, 2),
         "peak_rss_gb": round(rss_gb, 4),

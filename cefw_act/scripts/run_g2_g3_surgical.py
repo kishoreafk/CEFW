@@ -30,7 +30,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import psutil
 import torch
-import torch.nn.functional as F
 import yaml
 from scipy.optimize import minimize_scalar
 from scipy.stats import spearmanr
@@ -61,8 +60,6 @@ from cefw_act.multi_gpu import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES, load_esm2_lookup
-from cefw_act.data.split_verifier import verify_oracle_integrity
-from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
@@ -72,18 +69,16 @@ from cefw_act.models.base_scorer import (
 )
 from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
-    CEFWProbabilisticMember,
-    compute_vicreg_reg,
     outcome_val_to_idx,
     train_cefw_ensemble,
 )
-from cefw_act.models.calibration import (
-    _sigmoid_np,
+from cefw_act.models.loto_calibration import (
     _softmax_np,
     compute_3class_cal_metrics,
-    fit_loto_outcome_temp,
+    compute_ece,
+    ensemble_probs_from_member_logits_np,
+    fit_loto_ensemble_outcome_temp,
 )
-from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import (
@@ -100,27 +95,15 @@ RANK_BIN_EDGES = [(1, 25), (26, 40), (41, 50), (51, 60), (61, 75), (76, 100), (1
 RANK_BIN_LABELS = ["1-25", "26-40", "41-50", "51-60", "61-75", "76-100", "101-150", "151+"]
 
 
-def _ens_probs_from_member_logits(logits_m: np.ndarray, temp: float = 1.0) -> np.ndarray:
-    """Exact match to CEFWProbabilisticEnsemble.predict_batch: mean_m softmax(logits_m / T)."""
-    return _softmax_np(logits_m, temp=temp).mean(axis=0)
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
 
 
-def fit_scorer_temperature(
-    scorer,
-    oracle,
-    tr_temp_cal: np.ndarray,
-    device: torch.device,
-    allowed_genes: Optional[np.ndarray] = None,
-) -> Tuple[float, dict]:
-    """Fit single scalar T_scorer minimizing BCE NLL on tr_temp_cal (disjoint from tr_fit and tr_val_select)."""
-    tr_temp_cal = np.asarray(tr_temp_cal, dtype=np.int64).ravel()
-    if allowed_genes is not None:
-        inductive_genes = np.union1d(np.asarray(allowed_genes, dtype=np.int64).ravel(), tr_temp_cal)
-    elif hasattr(oracle, "train_genes"):
-        inductive_genes = np.union1d(np.asarray(oracle.train_genes, dtype=np.int64).ravel(), tr_temp_cal)
-    else:
-        inductive_genes = tr_temp_cal
-    cal_edges = filter_inductive_edges(oracle.obs_edges_0, oracle.node_type, inductive_genes)
+_ens_probs_from_member_logits = ensemble_probs_from_member_logits_np
+
+
+def fit_scorer_temperature(scorer, oracle, tr_val: np.ndarray, device: torch.device) -> Tuple[float, dict]:
+    """Fit single scalar T_scorer minimizing BCE NLL on train_val (strictly inside train_genes)."""
     va_logits, _ = predict_logits(
         scorer, oracle.node_features, oracle.node_type, cal_edges, tr_temp_cal, device
     )
@@ -164,6 +147,7 @@ def fit_scorer_temperature(
     }
 
 
+@torch.no_grad()
 def audit_u0_per_study(
     ens_wm: CEFWProbabilisticEnsemble,
     ego_0,
@@ -748,8 +732,10 @@ def main() -> int:
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--esm2-pca-dim", type=int, default=0)
-    ap.add_argument("--loto-epochs", type=int, default=35)
-    add_num_gpus_arg(ap)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=60)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
     args = ap.parse_args()
 
     cfg = yaml.safe_load((ROOT / "cefw_act/configs/proxy_replay.yaml").read_text())
@@ -808,10 +794,17 @@ def main() -> int:
             target_rel_types=CAUSAL_REL_TYPES,
             forbidden_genes=forbidden_genes,
         )
-        # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
-        t_out_loto, loto_audit = fit_loto_outcome_temp(
-            oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=args.loto_epochs,
-            forbidden_genes=forbidden_genes,
+        # Step 2 (G2): Matched multi-task ensemble LOTO temperature T_out strictly inside G_0
+        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+            oracle, ego_0, scorer, allowed, cfg["world_model"], device,
+            seed=seed,
+            loto_num_members=args.loto_num_members,
+            loto_epochs=args.loto_epochs,
+            beta_nll=args.beta_nll,
+            tissue_matched_neg=True,
+            nll_weighting=args.loto_nll_weighting,
+            class_prior_bias=args.loto_class_prior_bias,
+            include_masked16_diag=True,
         )
         # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
         ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
@@ -896,7 +889,10 @@ def main() -> int:
         "seeds": seeds,
         "beta_nll": args.beta_nll,
         "diversity_rho": args.diversity_rho,
+        "loto_num_members": args.loto_num_members,
         "loto_epochs": args.loto_epochs,
+        "loto_nll_weighting": args.loto_nll_weighting,
+        "loto_class_prior_bias": args.loto_class_prior_bias,
         "elapsed_sec": round(elapsed, 2),
         "peak_rss_gb": round(rss_gb, 4),
         **telemetry,

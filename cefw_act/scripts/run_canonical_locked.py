@@ -31,9 +31,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import psutil
 import torch
-import torch.nn.functional as F
 import yaml
-from scipy.optimize import minimize_scalar
 from scipy.stats import spearmanr
 from sklearn.metrics import average_precision_score, roc_auc_score
 
@@ -59,8 +57,6 @@ from cefw_act.acquisition.witness_policy import (
 from cefw_act.data.ego_cache import compute_leak_mask_cols
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
-from cefw_act.data.split_verifier import verify_oracle_integrity
-from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     exact_counterfactual_logit_shifts,
@@ -78,23 +74,18 @@ from cefw_act.models.baselines_wm import (
 )
 from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
-    CEFWProbabilisticMember,
     CEFWWorldModel,
-    compute_vicreg_reg,
-    outcome_val_to_idx,
     train_cefw_ensemble,
     train_cefw_world_model,
 )
-from cefw_act.models.calibration import (
-    _sigmoid_np,
-    _softmax_np,
-    compute_3class_cal_metrics,
+from cefw_act.models.loto_calibration import (
+    MaskedEgoCacheProxy,
+    fit_loto_ensemble_outcome_temp,
+    mask_replay_dict,
 )
-from cefw_act.models.factorized import compute_observed_support
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.models.split_guards import validate_gene_splits
-from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_g2_g3_surgical import (
+    _sigmoid_np,
     audit_u0_per_study,
     fit_scorer_temperature,
 )
@@ -113,59 +104,7 @@ from cefw_act.scripts.run_v4_gates import (
 #   dim 9 = obs_t_counts, dim 43 = node_ancestry (= obs_t_counts <= 1),
 #   dim 94 (85+9) and dim 128 (85+43) = their neighbor means.
 AD_LEAK_COLS = [9, 43, 94, 128]
-
-
-class MaskedEgoCacheProxy:
-    """Masks self-count shortcut columns strictly in get_ego_summaries/get_masked_summary.
-
-    Shared identically by CEFW-Act, det_wm, EMA-JEPA, and GO-CBED on AD.
-    Frozen scorer calls extract_local_2hop_tensors -> forwarded unmasked to _base.
-    """
-
-    def __init__(self, base_cache, zero_cols):
-        self._base = base_cache
-        self._zero_cols = list(zero_cols)
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def _mask(self, arr: np.ndarray) -> np.ndarray:
-        out = arr.copy()
-        out[..., self._zero_cols] = 0.0
-        return out
-
-    def get_ego_summaries(self, node_ids):
-        return self._mask(self._base.get_ego_summaries(node_ids))
-
-    def get_masked_summary(self, node_id, skip_src, skip_rel, skip_anc):
-        return self._mask(self._base.get_masked_summary(node_id, skip_src, skip_rel, skip_anc))
-
-    def get_masked_summaries(self, dst_nodes, src_nodes, rel_types, ancestries):
-        return self._mask(self._base.get_masked_summaries(dst_nodes, src_nodes, rel_types, ancestries))
-
-    def get_augmented_summary(self, dst_node, src_node, rel_type, ancestry, sign, beta):
-        return self._mask(self._base.get_augmented_summary(dst_node, src_node, rel_type, ancestry, sign, beta))
-
-    def get_augmented_summaries(self, dst_nodes, src_nodes, rel_types, ancestries, signs, betas):
-        return self._mask(self._base.get_augmented_summaries(dst_nodes, src_nodes, rel_types, ancestries, signs, betas))
-
-    def clone(self):
-        return MaskedEgoCacheProxy(self._base.clone(), self._zero_cols)
-
-    def add_edges(self, new_edges):
-        return self._base.add_edges(new_edges)
-
-
-def _mask_replay_dict(d: dict, zero_cols) -> dict:
-    out = {}
-    for k, v in d.items():
-        if k in ("cls_xv", "cls_xu", "tr_xv", "tr_xv_full", "tr_xu"):
-            a = v.copy()
-            a[:, zero_cols] = 0.0
-            out[k] = a
-        else:
-            out[k] = v
-    return out
+_mask_replay_dict = mask_replay_dict
 
 
 def run_locked_episode(
@@ -562,11 +501,11 @@ def main() -> int:
     ap.add_argument("--out-name", required=True)
     ap.add_argument("--beta-nll", type=float, default=0.3)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
-    ap.add_argument("--primary-gamma", type=float, default=None)
-    ap.add_argument("--use-mvcp", action=argparse.BooleanOptionalAction, default=None)
-    ap.add_argument("--use-mondrian-tv", action=argparse.BooleanOptionalAction, default=None)
-    ap.add_argument("--loto-epochs", type=int, default=None)
-    ap.add_argument("--go-epochs", type=int, default=None)
+    ap.add_argument("--primary-gamma", type=float, default=0.80)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=60)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
@@ -653,10 +592,17 @@ def main() -> int:
         va_sel_wm = _mask_replay_dict(va_sel_raw, zero_cols) if zero_cols else va_sel_raw
         va_cal_wm = _mask_replay_dict(va_cal_raw, zero_cols) if zero_cols else va_cal_raw
 
-        # LOTO T_out strictly inside G_0 with matching tissue-matched neg_null
-        t_out_loto, loto_audit = fit_loto_outcome_temp_matched(
-            oracle, ego_wm_0, allowed, cfg["world_model"], device,
-            seed=seed, loto_epochs=eff["loto_epochs"], tissue_matched_neg=True,
+        # Matched multi-task ensemble LOTO T_out strictly inside G_0
+        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+            oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
+            seed=seed,
+            loto_num_members=args.loto_num_members,
+            loto_epochs=args.loto_epochs,
+            beta_nll=args.beta_nll,
+            tissue_matched_neg=True,
+            zero_cols=zero_cols,
+            nll_weighting=args.loto_nll_weighting,
+            class_prior_bias=args.loto_class_prior_bias,
         )
 
         # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_sel_wm / va_cal_wm
@@ -749,14 +695,12 @@ def main() -> int:
         "disease": disease,
         "masked_cols": masked_cols,
         "tissue_matched_neg": True,
-        "config_path": str(cfg_path),
-        "cli_overrides": overrides,
-        "primary_alpha": float(cfg["conformal"]["alpha"]),
-        "primary_gamma": eff["tv_gamma"],
-        "use_mvcp": eff["use_mvcp"],
-        "use_mondrian_tv": eff["use_mondrian_tv"],
-        "loto_epochs": eff["loto_epochs"],
-        "go_epochs": eff["go_epochs"],
+        "primary_alpha": 0.10,
+        "primary_gamma": args.primary_gamma,
+        "loto_num_members": args.loto_num_members,
+        "loto_epochs": args.loto_epochs,
+        "loto_nll_weighting": args.loto_nll_weighting,
+        "loto_class_prior_bias": args.loto_class_prior_bias,
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),

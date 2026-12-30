@@ -12,7 +12,7 @@ and non-null existence / driver magnitude via |b| and b^2 without memorizing nod
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import torch
@@ -964,6 +964,28 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         raise ValueError(f"Unknown CEFWProbabilisticMember.forward mode: {_mode}")
 
 
+def ensemble_outcome_probs_from_logits(
+    logits_members: torch.Tensor,
+    outcome_temp: float = 1.0,
+    logit_bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Exact ensemble probability aggregation: mean_m softmax(logits_m / T [+ logit_bias]).
+
+    Args:
+        logits_members: Per-member outcome logits of shape [M, B, 3].
+        outcome_temp: Positive scalar temperature applied before softmax.
+        logit_bias: Optional class logit bias of shape [3] (or broadcastable to [M, B, 3]).
+    Returns:
+        Ensemble-averaged 3-class probabilities of shape [B, 3].
+    """
+    t_out = max(float(outcome_temp), 1e-4)
+    scaled = logits_members / t_out if t_out != 1.0 else logits_members
+    if logit_bias is not None:
+        bias_t = logit_bias.to(device=scaled.device, dtype=scaled.dtype)
+        scaled = scaled + bias_t
+    return F.softmax(scaled, dim=-1).mean(dim=0)
+
+
 class CEFWProbabilisticEnsemble:
     """Compact M-member heteroscedastic beta-NLL ensemble (sigma_tot^2 = sigma_al^2 + sigma_ep^2)."""
 
@@ -1102,7 +1124,7 @@ class CEFWProbabilisticEnsemble:
         rel: torch.Tensor,
         anc: torch.Tensor,
         outcome_temp: float = 1.0,
-        use_amp: bool = True,
+        logit_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Predict from pre-encoded member latents [M, B, D] -> (probs, mu, sigma_tot, var_al, var_ep)."""
         self.eval()
@@ -1112,21 +1134,25 @@ class CEFWProbabilisticEnsemble:
             z = torch.zeros((0, 3), device=device, dtype=torch.float32)
             return z, z.clone(), z.clone(), z.clone(), z.clone()
         t_out = max(float(outcome_temp), 1e-4)
-        params, buffers = self._get_stacked_state(device)
-        template = self.members[0]
-        template.eval()
-
-        def _pred_one(p, b, zv, zu, r, a):
-            return functional_call(
-                template,
-                (p, b),
-                (zv, zu, r, a),
-                {"_mode": "predict_from_latents", "outcome_temp": t_out},
-            )
-
-        p_all, mu_all, va_all = vmap(_pred_one, in_dims=(0, 0, 0, 0, None, None))(
-            params, buffers, zv_all, zu_all, rel, anc
-        )
+        bias_t = logit_bias.to(device=device, dtype=torch.float32) if logit_bias is not None else None
+        p_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
+        mu_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
+        va_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
+        for mi, m in enumerate(self.members):
+            m.eval()
+            zv = m.encode(xv)
+            zu = m.encode(xu)
+            o_logits = m.predict_outcome_logits(zv, zu, rel, anc)
+            scaled = o_logits / t_out if t_out != 1.0 else o_logits
+            if bias_t is not None:
+                scaled = scaled + bias_t
+            p_all[mi] = F.softmax(scaled, dim=-1)
+            for k_idx in range(3):
+                ok = torch.full((B,), k_idx, dtype=torch.long, device=device)
+                _, mu_k, lv_k = m.rollout_dist(zv, zu, rel, anc, ok)
+                mu_all[mi, :, k_idx] = mu_k
+                if k_idx != 1:
+                    va_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
         p_bar = p_all.mean(dim=0)
         mu_bar = mu_all.mean(dim=0)
         var_al = va_all.mean(dim=0)
@@ -1250,14 +1276,9 @@ def _train_prob_member(
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
     rng = np.random.default_rng(member_seed)
-    boot_tr_size = min(n_tr, max(16, int(0.85 * n_tr)))
-    boot_cls_size = min(n_cls, max(16, int(0.85 * n_cls)))
-    boot_tr = torch.from_numpy(rng.choice(n_tr, size=boot_tr_size, replace=False)).to(device)
-    boot_cls = torch.from_numpy(rng.choice(n_cls, size=boot_cls_size, replace=False)).to(device)
-    steps_per_ep = max(1, (max(len(boot_cls), len(boot_tr)) + bs - 1) // bs)
-
-    if val_tensors is None:
-        val_tensors = prepare_val_tensors(val_data, device)
+    boot_tr = torch.from_numpy(rng.choice(n_tr, size=min(n_tr, max(16, int(0.85 * n_tr))), replace=False)).to(device)
+    boot_cls = torch.from_numpy(rng.choice(n_cls, size=min(n_cls, max(16, int(0.85 * n_cls))), replace=False)).to(device)
+    steps_per_ep = max(1, max(len(boot_cls), len(boot_tr)) // bs)
 
     best_score = -1e9
     best_state = None
