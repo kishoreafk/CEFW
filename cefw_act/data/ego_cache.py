@@ -9,12 +9,13 @@ caching.
 from __future__ import annotations
 
 from collections import deque
-from typing import Dict, List, Optional, Sequence, Tuple
+import weakref
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
-from cefw_act.data.synthetic_oracle import EdgeArray
+from cefw_act.data.synthetic_oracle import EdgeArray, NODE_TISSUE
 
 
 def _to_device_async(arr: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -248,256 +249,91 @@ class EgoSubgraphCache:
         max_neighbors_hop1: int = 32,
         max_neighbors_hop2: int = 16,
         causal_rel_types: Optional[Sequence[int]] = None,
-        device: Optional[torch.device] = None,
-        _shared_base: Optional[_BaseCSRGraph] = None,
+        summary_mask_feat_cols: Optional[Sequence[int]] = None,
     ):
-        target_device = torch.device(device) if device is not None else torch.device("cpu")
-        if _shared_base is not None:
-            self._base = _shared_base
-        else:
-            causal_set = set(int(r) for r in causal_rel_types) if causal_rel_types is not None else None
-            self._base = _BaseCSRGraph(
-                num_nodes=num_nodes,
-                node_features=node_features,
-                node_type=node_type,
-                node_ancestry=node_ancestry,
-                edges=edges,
-                num_rel_types=num_rel_types,
-                max_h1=max_neighbors_hop1,
-                max_h2=max_neighbors_hop2,
-                causal_rel_types=causal_set,
-                device=target_device,
-            )
+        self.num_nodes = num_nodes
+        self.node_features = node_features.astype(np.float32)
+        self.node_type = node_type.astype(np.int64)
+        self.node_ancestry = node_ancestry.astype(np.int64)
+        self.num_rel_types = num_rel_types
+        self.max_h1 = max_neighbors_hop1
+        self.max_h2 = max_neighbors_hop2
+        self.causal_rel_types = set(int(r) for r in causal_rel_types) if causal_rel_types is not None else None
 
-        self.num_nodes = self._base.num_nodes
-        self.node_features = self._base.node_features
-        self.node_type = self._base.node_type
-        self.node_ancestry = self._base.node_ancestry
-        self.num_rel_types = self._base.num_rel_types
-        self.max_h1 = self._base.max_h1
-        self.max_h2 = self._base.max_h2
-        self.causal_rel_types = self._base.causal_rel_types
+        # Incoming adjacency: dst -> list of (src, rel_type, ancestry, sign, beta)
+        self.in_adj: List[List[Tuple[int, int, int, float, float]]] = [[] for _ in range(num_nodes)]
+        # Outgoing adjacency (used ONLY for 2-hop cache invalidation traversal)
+        self.out_adj: List[List[int]] = [[] for _ in range(num_nodes)]
+        self.edges = edges.subset(np.arange(len(edges)))
+        self._edge_counts_by_rel: Dict[int, int] = {}
+        for s, d, r, a, sg, bt in zip(
+            edges.src, edges.dst, edges.rel_type, edges.ancestry, edges.sign, edges.beta
+        ):
+            si, di, ri = int(s), int(d), int(r)
+            self.in_adj[di].append((si, ri, int(a), float(sg), float(bt)))
+            self.out_adj[si].append(di)
+            self._edge_counts_by_rel[ri] = self._edge_counts_by_rel.get(ri, 0) + 1
 
-        # Raw ego feature dimension:
-        # node_feat + per-rel-anc signed stats (num_rel_types*2*5) + weighted 1-hop neighbor feat mean + conflict/deg stats
-        self.feat_dim = int(self.node_features.shape[1])
-        self.rel_stat_dim = self.num_rel_types * 2 * 5  # count, pos_beta, neg_beta, net_beta, conflict_idx
-        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 6
-
-        # Summary caches
+        # Compact ego summary cache: node_id -> np.ndarray [ego_feat_dim]
         self._summary_cache: Dict[int, np.ndarray] = {}
-        self._masked_summary_cache: Dict[Tuple[int, int, int, int], np.ndarray] = {}
+        # Raw ego feature dimension: node_feat + per-rel-anc signed stats + weighted 1-hop neighbor feat mean + conflict/deg/tissue stats
+        self.feat_dim = self.node_features.shape[1]
+        self.rel_stat_dim = self.num_rel_types * 2 * 5  # count, pos_beta, neg_beta, net_beta, conflict_idx
+        self.ego_dim = self.feat_dim + self.rel_stat_dim + self.feat_dim + 8
 
-        # Copy-on-write delta overlay state (empty for G_0)
-        self._delta_edge_arrays: List[EdgeArray] = []
-        self._num_delta_edges: int = 0
-        self._max_delta_deg: int = 0
-        self._delta_in_by_dst: Dict[int, List[Tuple[int, int, int, float, float]]] = {}
-        self._delta_out_adj: Dict[int, List[int]] = {}
+    def total_edge_count(self) -> int:
+        return sum(self._edge_counts_by_rel.values())
 
-        # Per-instance delta CSR tensors on device (None when _num_delta_edges == 0)
-        self._delta_ptr: Optional[torch.Tensor] = None
-        self._delta_deg: Optional[torch.Tensor] = None
-        self._delta_src: Optional[torch.Tensor] = None
-        self._delta_rel: Optional[torch.Tensor] = None
-        self._delta_anc: Optional[torch.Tensor] = None
-        self._delta_sign: Optional[torch.Tensor] = None
-        self._delta_beta: Optional[torch.Tensor] = None
-        self._delta_is_causal: Optional[torch.Tensor] = None
+    def count_edges_for_rels(self, rel_types: Iterable[int]) -> int:
+        return sum(self._edge_counts_by_rel.get(int(r), 0) for r in rel_types)
 
-        # Copy-on-write H2 original-order summary overrides (None -> use self._base)
-        self._cow_in_deg_np: Optional[np.ndarray] = None
-        self._cow_h2_orig_val_np: Optional[np.ndarray] = None
-        self._cow_h2_orig_cnt_np: Optional[np.ndarray] = None
-        self._cow_h2_orig_val: Optional[torch.Tensor] = None
-        self._cow_h2_orig_cnt: Optional[torch.Tensor] = None
+    def get_struct_cache_entry(self, model: object, device: torch.device) -> Optional[dict]:
+        key = (id(model), str(device))
+        entry = self._struct_embed_cache.get(key)
+        if entry is None:
+            return None
+        if entry["model_ref"]() is not model:
+            self._struct_embed_cache.pop(key, None)
+            return None
+        return entry
 
-        # Copy-on-write H2 sorted-by-abs(beta) overrides for dirty nodes (None -> use self._base)
-        self._h2_ov_idx: Optional[torch.Tensor] = None
-        self._h2_ov_len: Optional[torch.Tensor] = None
-        self._h2_ov_src: Optional[torch.Tensor] = None
-        self._h2_ov_rel: Optional[torch.Tensor] = None
-        self._h2_ov_anc: Optional[torch.Tensor] = None
-        self._h2_ov_sign: Optional[torch.Tensor] = None
-        self._h2_ov_beta: Optional[torch.Tensor] = None
+    def set_struct_cache_entry(
+        self,
+        model: object,
+        device: torch.device,
+        causal_rel_types: Iterable[int],
+        h0: torch.Tensor,
+        h_struct: torch.Tensor,
+        node_type: torch.Tensor,
+    ) -> dict:
+        key = (id(model), str(device))
+        entry = {
+            "model_ref": weakref.ref(model),
+            "causal_rel_types": frozenset(int(r) for r in causal_rel_types),
+            "h0": h0,
+            "h_struct": h_struct,
+            "node_type": node_type,
+        }
+        self._struct_embed_cache[key] = entry
+        return entry
 
-    @property
-    def device(self) -> torch.device:
-        return self._base.device
+        if summary_mask_feat_cols is not None:
+            raw_mask_cols = sorted(set(int(c) for c in summary_mask_feat_cols))
+            for c in raw_mask_cols:
+                if c < 0 or c >= self.feat_dim:
+                    raise ValueError(
+                        f"summary_mask_feat_cols index {c} out of bounds for feat_dim={self.feat_dim}"
+                    )
+            self.summary_mask_feat_cols: Tuple[int, ...] = tuple(raw_mask_cols)
+        else:
+            self.summary_mask_feat_cols = ()
 
-    @property
-    def edges(self) -> EdgeArray:
-        if not self._delta_edge_arrays:
-            return self._base.edges
-        cur = self._base.edges
-        for ea in self._delta_edge_arrays:
-            cur = cur.concat(ea)
-        return cur
-
-    def to(self, device: torch.device) -> "EgoSubgraphCache":
-        """Move base and delta CSR tensors to `device`."""
-        device = torch.device(device)
-        self._base.to(device)
-        if self._delta_ptr is not None:
-            self._delta_ptr = self._delta_ptr.to(device)
-            self._delta_deg = self._delta_deg.to(device)
-            self._delta_src = self._delta_src.to(device)
-            self._delta_rel = self._delta_rel.to(device)
-            self._delta_anc = self._delta_anc.to(device)
-            self._delta_sign = self._delta_sign.to(device)
-            self._delta_beta = self._delta_beta.to(device)
-            self._delta_is_causal = self._delta_is_causal.to(device)
-        if self._cow_h2_orig_val is not None:
-            self._cow_h2_orig_val = self._cow_h2_orig_val.to(device)
-            self._cow_h2_orig_cnt = self._cow_h2_orig_cnt.to(device)
-        if self._h2_ov_idx is not None:
-            self._h2_ov_idx = self._h2_ov_idx.to(device)
-            self._h2_ov_len = self._h2_ov_len.to(device)
-            self._h2_ov_src = self._h2_ov_src.to(device)
-            self._h2_ov_rel = self._h2_ov_rel.to(device)
-            self._h2_ov_anc = self._h2_ov_anc.to(device)
-            self._h2_ov_sign = self._h2_ov_sign.to(device)
-            self._h2_ov_beta = self._h2_ov_beta.to(device)
-        return self
-
-    def clone(self) -> "EgoSubgraphCache":
-        """Create a copy-on-write clone sharing the immutable base CSR buffers."""
-        cloned = EgoSubgraphCache(
-            num_nodes=self.num_nodes,
-            node_features=self.node_features,
-            node_type=self.node_type,
-            node_ancestry=self.node_ancestry,
-            edges=self._base.edges,
-            num_rel_types=self.num_rel_types,
-            max_neighbors_hop1=self.max_h1,
-            max_neighbors_hop2=self.max_h2,
-            causal_rel_types=self.causal_rel_types,
-            device=self.device,
-            _shared_base=self._base,
+        offset_nbr = self.feat_dim + self.rel_stat_dim
+        self.summary_mask_cols: Tuple[int, ...] = tuple(
+            list(self.summary_mask_feat_cols)
+            + [offset_nbr + c for c in self.summary_mask_feat_cols]
         )
-        # Shallow copy of summary cache dict (arrays are never mutated in-place)
-        cloned._summary_cache = dict(self._summary_cache)
-        # Isolate masked summary cache for clones
-        cloned._masked_summary_cache = dict(self._masked_summary_cache)
-
-        # If source already has delta overlays, copy them so nested clones stay isolated
-        if self._num_delta_edges > 0:
-            cloned._delta_edge_arrays = [ea.subset(np.arange(len(ea))) for ea in self._delta_edge_arrays]
-            cloned._num_delta_edges = self._num_delta_edges
-            cloned._max_delta_deg = self._max_delta_deg
-            cloned._delta_in_by_dst = {k: list(v) for k, v in self._delta_in_by_dst.items()}
-            cloned._delta_out_adj = {k: list(v) for k, v in self._delta_out_adj.items()}
-            cloned._delta_ptr = self._delta_ptr.clone()
-            cloned._delta_deg = self._delta_deg.clone()
-            cloned._delta_src = self._delta_src.clone()
-            cloned._delta_rel = self._delta_rel.clone()
-            cloned._delta_anc = self._delta_anc.clone()
-            cloned._delta_sign = self._delta_sign.clone()
-            cloned._delta_beta = self._delta_beta.clone()
-            cloned._delta_is_causal = self._delta_is_causal.clone()
-            cloned._cow_in_deg_np = self._cow_in_deg_np.copy()
-            cloned._cow_h2_orig_val_np = self._cow_h2_orig_val_np.copy()
-            cloned._cow_h2_orig_cnt_np = self._cow_h2_orig_cnt_np.copy()
-            cloned._cow_h2_orig_val = self._cow_h2_orig_val.clone()
-            cloned._cow_h2_orig_cnt = self._cow_h2_orig_cnt.clone()
-            cloned._h2_ov_idx = self._h2_ov_idx.clone()
-            cloned._h2_ov_len = self._h2_ov_len.clone()
-            cloned._h2_ov_src = self._h2_ov_src.clone()
-            cloned._h2_ov_rel = self._h2_ov_rel.clone()
-            cloned._h2_ov_anc = self._h2_ov_anc.clone()
-            cloned._h2_ov_sign = self._h2_ov_sign.clone()
-            cloned._h2_ov_beta = self._h2_ov_beta.clone()
-        return cloned
-
-    def _rebuild_delta_tensors(self) -> None:
-        """Build compact GPU/CPU delta CSR and H2 override tables from `_delta_in_by_dst`."""
-        d = self.device
-        dirty_dsts = sorted(self._delta_in_by_dst.keys())
-        num_dirty = len(dirty_dsts)
-
-        # Build delta incoming CSR (preserving insertion order within each dst)
-        delta_ptr_np = np.zeros(self.num_nodes + 1, dtype=np.int64)
-        max_d_deg = 0
-        for dst_id in dirty_dsts:
-            deg = len(self._delta_in_by_dst[dst_id])
-            delta_ptr_np[dst_id + 1] = deg
-            if deg > max_d_deg:
-                max_d_deg = deg
-        np.cumsum(delta_ptr_np, out=delta_ptr_np)
-        total_d = int(delta_ptr_np[-1])
-        self._max_delta_deg = max_d_deg
-
-        d_src = np.empty(total_d, dtype=np.int64)
-        d_rel = np.empty(total_d, dtype=np.int64)
-        d_anc = np.empty(total_d, dtype=np.int64)
-        d_sign = np.empty(total_d, dtype=np.float32)
-        d_beta = np.empty(total_d, dtype=np.float32)
-        d_causal = np.empty(total_d, dtype=bool)
-
-        # Also build exact top-max_h2 sorted overrides for each dirty node
-        ov_idx_np = np.full(self.num_nodes, -1, dtype=np.int64)
-        ov_len_np = np.zeros(num_dirty, dtype=np.int64)
-        ov_src_np = np.zeros((num_dirty, self.max_h2), dtype=np.int64)
-        ov_rel_np = np.zeros((num_dirty, self.max_h2), dtype=np.int64)
-        ov_anc_np = np.zeros((num_dirty, self.max_h2), dtype=np.int64)
-        ov_sign_np = np.zeros((num_dirty, self.max_h2), dtype=np.float32)
-        ov_beta_np = np.zeros((num_dirty, self.max_h2), dtype=np.float32)
-
-        b = self._base
-        pos = 0
-        for row_i, dst_id in enumerate(dirty_dsts):
-            ov_idx_np[dst_id] = row_i
-            entries = self._delta_in_by_dst[dst_id]
-            for s, r, a, sg, bt in entries:
-                d_src[pos] = s
-                d_rel[pos] = r
-                d_anc[pos] = a
-                d_sign[pos] = sg
-                d_beta[pos] = bt
-                d_causal[pos] = True if self.causal_rel_types is None else (r in self.causal_rel_types)
-                pos += 1
-
-            # Merge base top-max_h2 with delta entries for dst_id, sort stably by -abs(beta)
-            b_start = int(b.h2_ptr_np[dst_id])
-            b_end = int(b.h2_ptr_np[dst_id + 1])
-            merged: List[Tuple[int, int, int, float, float]] = [
-                (
-                    int(b.h2_src_np[j]),
-                    int(b.h2_rel_np[j]),
-                    int(b.h2_anc_np[j]),
-                    float(b.h2_sign_np[j]),
-                    float(b.h2_beta_np[j]),
-                )
-                for j in range(b_start, b_end)
-            ]
-            merged.extend(entries)
-            if len(merged) > self.max_h2:
-                merged.sort(key=lambda x: -abs(x[4]))
-                merged = merged[: self.max_h2]
-            ov_len_np[row_i] = len(merged)
-            for k, (s, r, a, sg, bt) in enumerate(merged):
-                ov_src_np[row_i, k] = s
-                ov_rel_np[row_i, k] = r
-                ov_anc_np[row_i, k] = a
-                ov_sign_np[row_i, k] = sg
-                ov_beta_np[row_i, k] = bt
-
-        self._delta_ptr = _to_device_async(delta_ptr_np, d)
-        self._delta_deg = self._delta_ptr[1:] - self._delta_ptr[:-1]
-        self._delta_src = _to_device_async(d_src, d)
-        self._delta_rel = _to_device_async(d_rel, d)
-        self._delta_anc = _to_device_async(d_anc, d)
-        self._delta_sign = _to_device_async(d_sign, d)
-        self._delta_beta = _to_device_async(d_beta, d)
-        self._delta_is_causal = _to_device_async(d_causal, d)
-
-        self._h2_ov_idx = _to_device_async(ov_idx_np, d)
-        self._h2_ov_len = _to_device_async(ov_len_np, d)
-        self._h2_ov_src = _to_device_async(ov_src_np, d)
-        self._h2_ov_rel = _to_device_async(ov_rel_np, d)
-        self._h2_ov_anc = _to_device_async(ov_anc_np, d)
-        self._h2_ov_sign = _to_device_async(ov_sign_np, d)
-        self._h2_ov_beta = _to_device_async(ov_beta_np, d)
+        self._summary_mask_idx = np.array(self.summary_mask_cols, dtype=np.int64)
 
     def add_edges(self, new_edges: EdgeArray) -> List[int]:
         """Incrementally insert revealed edges into copy-on-write delta overlays and invalidate affected <=2-hop nodes."""
@@ -514,6 +350,7 @@ class EgoSubgraphCache:
             self._cow_h2_orig_cnt_np = self._base.h2_orig_cnt_np.copy()
 
         seeds = set()
+        added_rels = set()
         for s, d, r, a, sg, bt in zip(
             new_edges.src,
             new_edges.dst,
@@ -522,29 +359,24 @@ class EgoSubgraphCache:
             new_edges.sign,
             new_edges.beta,
         ):
-            si, di, ri, ai = int(s), int(d), int(r), int(a)
-            sgf, btf = float(sg), float(bt)
-            self._delta_in_by_dst.setdefault(di, []).append((si, ri, ai, sgf, btf))
-            self._delta_out_adj.setdefault(si, []).append(di)
-
-            # Update original-order 2-hop summary contribution if within first max_h2 edges
-            if self._cow_in_deg_np[di] < self.max_h2:
-                if self.causal_rel_types is None or ri in self.causal_rel_types:
-                    self._cow_h2_orig_val_np[di] += np.float32(sgf * btf * 0.25)
-                    self._cow_h2_orig_cnt_np[di] += np.float32(1.0)
-            self._cow_in_deg_np[di] += 1
-
+            si, di, ri = int(s), int(d), int(r)
+            self.in_adj[di].append((si, ri, int(a), float(sg), float(bt)))
+            self.out_adj[si].append(di)
+            self._edge_counts_by_rel[ri] = self._edge_counts_by_rel.get(ri, 0) + 1
+            added_rels.add(ri)
             seeds.add(di)
             seeds.add(si)
 
-        # Refresh compact delta tensors on device
-        self._cow_h2_orig_val = _to_device_async(self._cow_h2_orig_val_np, self.device)
-        self._cow_h2_orig_cnt = _to_device_async(self._cow_h2_orig_cnt_np, self.device)
-        self._rebuild_delta_tensors()
+        # Invalidate cached full-graph structural embeddings only if any added edge is non-causal
+        if self._struct_embed_cache:
+            stale_keys = [
+                k for k, entry in self._struct_embed_cache.items()
+                if not added_rels.issubset(entry["causal_rel_types"])
+            ]
+            for k in stale_keys:
+                del self._struct_embed_cache[k]
 
-        # BFS forward up to 2 hops from endpoints using base CPU outgoing CSR + delta outgoing adj
-        out_ptr = self._base.out_ptr_np
-        out_dst = self._base.out_dst_np
+        # BFS forward up to 2 hops from endpoints to invalidate stale summaries
         affected = set(seeds)
         q = deque((n, 0) for n in seeds)
         while q:
@@ -731,14 +563,18 @@ class EgoSubgraphCache:
         if B == 0:
             return np.zeros((0, self.ego_dim), dtype=np.float32)
 
-        device = self.device
-        b = self._base
-        centers_np = np.asarray(node_ids, dtype=np.int64)
-        centers_t = _to_device_async(centers_np, device)
-
-        valid, src, rel, anc, sign, beta, is_causal = self._gather_capped_h1(
-            centers_t, extra_edges=extra_edges, skip_edges=skip_edges
-        )
+        Supports exact hypothetical single-edge addition (`extra_edge`) or
+        removal (`skip_edge`) without mutating the underlying graph cache.
+        """
+        nbrs = self.in_adj[node_id]
+        if skip_edge is not None:
+            sk_s, sk_r, sk_a = skip_edge
+            nbrs = [e for e in nbrs if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)]
+        if extra_edge is not None:
+            nbrs = list(nbrs) + [extra_edge]
+        total_deg = len(nbrs)
+        obs_tissue_count = len({s for s, *_ in nbrs if self.node_type[s] == NODE_TISSUE})
+        nbrs = self._cap_h1(nbrs)
 
         out = torch.zeros((B, self.ego_dim), dtype=torch.float32, device=device)
         out[:, : self.feat_dim] = b.x_t[centers_t]
@@ -756,68 +592,59 @@ class EgoSubgraphCache:
             neg_b = torch.where(valid & (sign < 0), beta, zero_f)
             signed_b = torch.where(valid, sign * beta, zero_f)
 
-            cnt = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
-            pb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
-            nb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
-            sb = torch.zeros((B, num_slots), dtype=torch.float32, device=device)
-            cnt.scatter_add_(1, slot, valid_f)
-            pb.scatter_add_(1, slot, pos_b)
-            nb.scatter_add_(1, slot, neg_b)
-            sb.scatter_add_(1, slot, signed_b)
+            # When causal_rel_types is enabled, keep global causal balance & neighbor
+            # mean strictly un-diluted by unsigned PrimeKG PPI / context edges!
+            if self.causal_rel_types is not None and r not in self.causal_rel_types:
+                continue
+            causal_count += 1
+            if sg >= 0:
+                pos_total += bt
+            else:
+                neg_total += bt
+            if a == 1:
+                sas_net += signed_b
+            else:
+                eur_net += signed_b
+            nbr_acc += signed_b * self.node_features[s]
+            nbr_w_sum += abs(bt)
 
-            conflict = (2.0 * torch.minimum(pb, nb)) / (pb + nb + 1e-6)
-            log_cnt = torch.log1p(cnt)
-            rel_stats = torch.stack([log_cnt, pb, nb, sb, conflict], dim=-1).reshape(B, self.rel_stat_dim)
-            out[:, offset_stats:offset_nbr] = rel_stats
+            # 2-hop aggregate signal: uncapped for causal_rel_types; deterministic -abs(beta) ranking otherwise
+            h2_nbrs = self.in_adj[s]
+            if skip_edge is not None:
+                sk_s, sk_r, sk_a = skip_edge
+                h2_nbrs = [
+                    e for e in h2_nbrs
+                    if not (e[0] == sk_s and e[1] == sk_r and e[2] == sk_a)
+                ]
+            if len(h2_nbrs) > self.max_h2:
+                h2_nbrs = h2_nbrs[:self.max_h2]
+            for _, r2, _, sg2, bt2 in h2_nbrs:
+                if self.causal_rel_types is not None and r2 not in self.causal_rel_types:
+                    continue
+                h2_signed_sum += sg * sg2 * bt2 * 0.25
+                h2_count += 1.0
 
-            # Global causal balance & weighted 1-hop neighbor feature mean
-            c_valid = valid & is_causal
-            c_pos_b = torch.where(c_valid & (sign >= 0), beta, zero_f)
-            c_neg_b = torch.where(c_valid & (sign < 0), beta, zero_f)
-            c_signed_b = torch.where(c_valid, sign * beta, zero_f)
+        # Per-(rel, anc) conflict index = 2*min(pos, neg)/(pos+neg+eps)
+        for idx in range(self.num_rel_types * 2):
+            base = offset_stats + idx * 5
+            p_b = out[base + 1]
+            n_b = out[base + 2]
+            out[base + 4] = (2.0 * min(p_b, n_b)) / (p_b + n_b + 1e-6)
+            out[base] = np.log1p(out[base])
 
-            pos_total = c_pos_b.sum(dim=1)
-            neg_total = c_neg_b.sum(dim=1)
-            sas_net = torch.where(c_valid & (anc == 1), c_signed_b, zero_f).sum(dim=1)
-            eur_net = torch.where(c_valid & (anc != 1), c_signed_b, zero_f).sum(dim=1)
-            nbr_w_sum = torch.where(c_valid, beta.abs(), zero_f).sum(dim=1)
+        if nbr_w_sum > 1e-6:
+            out[offset_nbr:offset_glob] = nbr_acc / nbr_w_sum
 
-            nbr_feats = b.x_t[src]  # [B, M, feat_dim]
-            nbr_acc = (c_signed_b.unsqueeze(-1) * nbr_feats).sum(dim=1)
-            has_nbr = nbr_w_sum > 1e-6
-            out[:, offset_nbr:offset_glob] = torch.where(
-                has_nbr.unsqueeze(-1),
-                nbr_acc / nbr_w_sum.clamp(min=1e-6).unsqueeze(-1),
-                torch.zeros_like(nbr_acc),
-            )
-
-            # Bounded 2-hop aggregate signal (original insertion order of h2_nbrs[:max_h2])
-            h2_val_tbl = self._cow_h2_orig_val if self._cow_h2_orig_val is not None else b.h2_orig_val
-            h2_cnt_tbl = self._cow_h2_orig_cnt if self._cow_h2_orig_cnt is not None else b.h2_orig_cnt
-            h2_signed_sum = torch.where(c_valid, sign * h2_val_tbl[src], zero_f).sum(dim=1)
-            h2_count = torch.where(c_valid, h2_cnt_tbl[src], zero_f).sum(dim=1)
-
-            causal_count = c_valid.to(torch.float32).sum(dim=1)
-            tot_b = pos_total + neg_total + 1e-6
-            out[:, offset_glob + 0] = torch.log1p(causal_count)
-            out[:, offset_glob + 1] = pos_total - neg_total
-            out[:, offset_glob + 2] = (2.0 * torch.minimum(pos_total, neg_total)) / tot_b
-            out[:, offset_glob + 3] = sas_net
-            out[:, offset_glob + 4] = eur_net
-            out[:, offset_glob + 5] = h2_signed_sum / torch.sqrt(h2_count).clamp(min=1.0)
-
-        return out.cpu().numpy()
-
-    def _compute_node_summary(
-        self,
-        node_id: int,
-        extra_edge: Optional[Tuple[int, int, int, float, float]] = None,
-        skip_edge: Optional[Tuple[int, int, int]] = None,
-    ) -> np.ndarray:
-        """Build a compact 2-hop ego descriptor for a single node_id."""
-        ex_list = [extra_edge] if extra_edge is not None else None
-        sk_list = [skip_edge] if skip_edge is not None else None
-        return self.compute_node_summaries_batch([int(node_id)], extra_edges=ex_list, skip_edges=sk_list)[0]
+        tot_b = pos_total + neg_total + 1e-6
+        out[offset_glob + 0] = np.log1p(causal_count if self.causal_rel_types is not None else len(nbrs))
+        out[offset_glob + 1] = pos_total - neg_total
+        out[offset_glob + 2] = (2.0 * min(pos_total, neg_total)) / tot_b
+        out[offset_glob + 3] = sas_net
+        out[offset_glob + 4] = eur_net
+        out[offset_glob + 5] = h2_signed_sum / max(np.sqrt(h2_count), 1.0)
+        if len(self._summary_mask_idx) > 0:
+            out[self._summary_mask_idx] = 0.0
+        return out
 
     def get_ego_summaries(self, node_ids: Sequence[int]) -> np.ndarray:
         """Return cached 2-hop ego summary vectors [N, ego_dim], batch-computing misses."""
@@ -914,123 +741,188 @@ class EgoSubgraphCache:
         ]
         return self.compute_node_summaries_batch(dst_nodes, extra_edges=extra_list)
 
-    @torch.no_grad()
+    def extract_causal_1hop_tensors(
+        self,
+        center_nodes: Sequence[int],
+        causal_rel_types: Sequence[int],
+        extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
+        skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
+        device: torch.device = torch.device("cpu"),
+    ) -> Tuple[dict, np.ndarray]:
+        """Extract uncapped 1-hop incoming causal edges for center_nodes without mutating in_adj."""
+        causal_set = set(int(r) for r in causal_rel_types)
+        c_src_global: List[int] = []
+        c_dst_local: List[int] = []
+        c_rel: List[int] = []
+        c_anc: List[int] = []
+        c_sign: List[float] = []
+        c_beta: List[float] = []
+        net_causal_delta = np.zeros(len(center_nodes), dtype=np.int64)
+
+        for idx, c_node in enumerate(center_nodes):
+            c = int(c_node)
+            sk = skip_edges[idx] if skip_edges is not None else None
+            ex = extra_edges[idx] if extra_edges is not None else None
+            removed = 0
+            for s, r, a, sg, bt in self.in_adj[c]:
+                if r not in causal_set:
+                    continue
+                if sk is not None and s == sk[0] and r == sk[1] and a == sk[2]:
+                    removed += 1
+                    continue
+                c_src_global.append(s)
+                c_dst_local.append(idx)
+                c_rel.append(r)
+                c_anc.append(a)
+                c_sign.append(sg)
+                c_beta.append(bt)
+            added = 0
+            if ex is not None and int(ex[1]) in causal_set:
+                added = 1
+                c_src_global.append(int(ex[0]))
+                c_dst_local.append(idx)
+                c_rel.append(int(ex[1]))
+                c_anc.append(int(ex[2]))
+                c_sign.append(float(ex[3]))
+                c_beta.append(float(ex[4]))
+            net_causal_delta[idx] = added - removed
+
+        if c_src_global:
+            tensors = {
+                "c_src_global": torch.tensor(c_src_global, dtype=torch.long, device=device),
+                "c_dst_local": torch.tensor(c_dst_local, dtype=torch.long, device=device),
+                "c_rel": torch.tensor(c_rel, dtype=torch.long, device=device),
+                "c_anc": torch.tensor(c_anc, dtype=torch.long, device=device),
+                "c_sign": torch.tensor(c_sign, dtype=torch.float32, device=device),
+                "c_beta": torch.tensor(c_beta, dtype=torch.float32, device=device),
+            }
+        else:
+            tensors = {
+                "c_src_global": torch.zeros(0, dtype=torch.long, device=device),
+                "c_dst_local": torch.zeros(0, dtype=torch.long, device=device),
+                "c_rel": torch.zeros(0, dtype=torch.long, device=device),
+                "c_anc": torch.zeros(0, dtype=torch.long, device=device),
+                "c_sign": torch.zeros(0, dtype=torch.float32, device=device),
+                "c_beta": torch.zeros(0, dtype=torch.float32, device=device),
+            }
+        return tensors, net_causal_delta
+
+    def estimate_local_2hop_edge_count(
+        self,
+        center_node: int,
+        extra_edge: Optional[Tuple[int, int, int, float, float]] = None,
+        skip_edge: Optional[Tuple[int, int, int]] = None,
+    ) -> int:
+        """Estimate uncapped 2-hop incoming edge count for adaptive memory-bounded chunking."""
+        c = int(center_node)
+        seen = {c}
+        total = 0
+        for s, r, a, _, _ in self.in_adj[c]:
+            if skip_edge is not None and s == skip_edge[0] and r == skip_edge[1] and a == skip_edge[2]:
+                continue
+            total += 1
+            if s not in seen:
+                seen.add(s)
+                total += len(self.in_adj[s])
+        if extra_edge is not None:
+            total += 1
+            es = int(extra_edge[0])
+            if es not in seen:
+                seen.add(es)
+                total += len(self.in_adj[es])
+        return total
+
+    def get_swapped_summary(
+        self,
+        dst_node: int,
+        skip_edge: Tuple[int, int, int],
+        extra_edge: Tuple[int, int, int, float, float],
+    ) -> np.ndarray:
+        """Compute node summary with one edge removed and a replacement edge added."""
+        return self._compute_node_summary(dst_node, extra_edge=extra_edge, skip_edge=skip_edge)
+
     def extract_local_2hop_tensors(
         self,
         center_nodes: Sequence[int],
         extra_edges: Optional[List[Optional[Tuple[int, int, int, float, float]]]] = None,
         skip_edges: Optional[List[Optional[Tuple[int, int, int]]]] = None,
         device: torch.device = torch.device("cpu"),
+        cap_neighbors: bool = False,
     ) -> dict:
         """Extract a batched disjoint union of local 2-hop ego-subgraphs on `device`.
 
-        Uses GPU/CPU CSR gather, mask, unique, and searchsorted operations to produce
-        the exact same disjoint local 2-hop subgraphs as the reference Python loop.
+        When cap_neighbors=False (default), extracts the full uncapped 2-hop incoming
+        neighborhood so a 2-layer SignedHGT forward pass matches full-graph predict_logits
+        exactly without neighbor eviction.
         """
-        target_device = torch.device(device)
-        if target_device != self.device:
-            self.to(target_device)
+        node_x_list: List[np.ndarray] = []
+        node_type_list: List[int] = []
+        edge_src: List[int] = []
+        edge_dst: List[int] = []
+        edge_rel: List[int] = []
+        edge_anc: List[int] = []
+        edge_sign: List[float] = []
+        edge_beta: List[float] = []
+        center_local_idx: List[int] = []
 
-        B = len(center_nodes)
-        if B == 0:
-            empty_l = torch.zeros(0, dtype=torch.long, device=target_device)
-            empty_f = torch.zeros(0, dtype=torch.float32, device=target_device)
-            return {
-                "x": torch.zeros((0, self.feat_dim), dtype=torch.float32, device=target_device),
-                "node_type": empty_l,
-                "edge_src": empty_l,
-                "edge_dst": empty_l,
-                "edge_rel": empty_l,
-                "edge_anc": empty_l,
-                "edge_sign": empty_f,
-                "edge_beta": empty_f,
-                "center_idx": empty_l,
-            }
+        for idx, c_node in enumerate(center_nodes):
+            c = int(c_node)
+            local_map: Dict[int, int] = {}
 
-        b = self._base
-        N = self.num_nodes
-        centers_np = np.asarray(center_nodes, dtype=np.int64)
-        centers_t = _to_device_async(centers_np, target_device)
+            def get_local(nid: int) -> int:
+                li = local_map.get(nid)
+                if li is None:
+                    li = len(node_type_list)
+                    local_map[nid] = li
+                    node_x_list.append(self.node_features[nid])
+                    node_type_list.append(int(self.node_type[nid]))
+                return li
 
-        # Step 1: Gather & cap 1-hop incoming edges for all B centers
-        valid1, src1, rel1, anc1, sign1, beta1, _ = self._gather_capped_h1(
-            centers_t, extra_edges=extra_edges, skip_edges=skip_edges
-        )
+            c_local = get_local(c)
+            center_local_idx.append(c_local)
 
-        q_grid1 = torch.arange(B, dtype=torch.long, device=target_device).unsqueeze(1).expand_as(valid1)
-        h1_q = q_grid1[valid1]
-        h1_src = src1[valid1]
-        h1_rel = rel1[valid1]
-        h1_anc = anc1[valid1]
-        h1_sign = sign1[valid1]
-        h1_beta = beta1[valid1]
+            # 1-hop incoming neighbors of center c
+            h1 = self.in_adj[c]
+            sk = skip_edges[idx] if skip_edges is not None else None
+            ex = extra_edges[idx] if extra_edges is not None else None
+            if sk is not None:
+                h1 = [e for e in h1 if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])]
+            if ex is not None:
+                h1 = list(h1) + [ex]
+            if cap_neighbors:
+                h1 = self._cap_h1(h1)
 
-        center_keys = torch.arange(B, dtype=torch.long, device=target_device) * N + centers_t
+            h1_nodes_seen = {c}
+            for s, r, a, sg, bt in h1:
+                sl = get_local(s)
+                edge_src.append(sl); edge_dst.append(c_local)
+                edge_rel.append(r); edge_anc.append(a)
+                edge_sign.append(sg); edge_beta.append(bt)
+                if s not in h1_nodes_seen:
+                    h1_nodes_seen.add(s)
+                    h2 = self.in_adj[s]
+                    if sk is not None:
+                        h2 = [
+                            e for e in h2
+                            if not (e[0] == sk[0] and e[1] == sk[1] and e[2] == sk[2])
+                        ]
+                    if len(h2) > self.max_h2:
+                        h2 = sorted(h2, key=lambda x: -abs(x[4]))[:self.max_h2]
+                    for s2, r2, a2, sg2, bt2 in h2:
+                        s2l = get_local(s2)
+                        edge_src.append(s2l); edge_dst.append(sl)
+                        edge_rel.append(r2); edge_anc.append(a2)
+                        edge_sign.append(sg2); edge_beta.append(bt2)
 
-        if h1_src.numel() == 0:
-            empty_l = torch.zeros(0, dtype=torch.long, device=target_device)
-            empty_f = torch.zeros(0, dtype=torch.float32, device=target_device)
-            return {
-                "x": b.x_t[centers_t],
-                "node_type": b.nt_t[centers_t],
-                "edge_src": empty_l,
-                "edge_dst": empty_l,
-                "edge_rel": empty_l,
-                "edge_anc": empty_l,
-                "edge_sign": empty_f,
-                "edge_beta": empty_f,
-                "center_idx": torch.arange(B, dtype=torch.long, device=target_device),
-            }
-
-        # Step 2: Deduplicate (query_idx, h1_src) to match h1_nodes_seen
-        h1_src_keys = h1_q * N + h1_src
-        uniq_u1_keys = torch.unique(h1_src_keys)
-        u1_q = torch.div(uniq_u1_keys, N, rounding_mode="floor")
-        u1_node = uniq_u1_keys - u1_q * N
-
-        # Step 3: Gather pre-sorted top-max_h2 2-hop incoming edges for all unique 1-hop nodes
-        has_h2_edges = (b.num_h2_edges > 0) or (self._h2_ov_idx is not None)
-        if has_h2_edges and self.max_h2 > 0:
-            offsets2 = torch.arange(self.max_h2, dtype=torch.long, device=target_device)
-            if b.num_h2_edges > 0:
-                h2_start = b.h2_ptr[u1_node]
-                h2_deg = b.h2_deg[u1_node]
-                valid2 = offsets2.unsqueeze(0) < h2_deg.unsqueeze(1)
-                idx2 = (h2_start.unsqueeze(1) + offsets2.unsqueeze(0)).clamp(max=b.num_h2_edges - 1)
-                src2 = b.h2_src[idx2]
-                rel2 = b.h2_rel[idx2]
-                anc2 = b.h2_anc[idx2]
-                sign2 = b.h2_sign[idx2]
-                beta2 = b.h2_beta[idx2]
-            else:
-                U1 = int(u1_node.shape[0])
-                valid2 = torch.zeros((U1, self.max_h2), dtype=torch.bool, device=target_device)
-                src2 = torch.zeros((U1, self.max_h2), dtype=torch.long, device=target_device)
-                rel2 = torch.zeros((U1, self.max_h2), dtype=torch.long, device=target_device)
-                anc2 = torch.zeros((U1, self.max_h2), dtype=torch.long, device=target_device)
-                sign2 = torch.zeros((U1, self.max_h2), dtype=torch.float32, device=target_device)
-                beta2 = torch.zeros((U1, self.max_h2), dtype=torch.float32, device=target_device)
-
-            # Apply copy-on-write H2 overrides for nodes that received delta edges
-            if self._h2_ov_idx is not None:
-                ov_i = self._h2_ov_idx[u1_node]
-                has_ov = (ov_i >= 0).unsqueeze(1)
-                ov_i_safe = ov_i.clamp(min=0)
-                ov_valid = offsets2.unsqueeze(0) < self._h2_ov_len[ov_i_safe].unsqueeze(1)
-                valid2 = torch.where(has_ov, ov_valid, valid2)
-                src2 = torch.where(has_ov, self._h2_ov_src[ov_i_safe], src2)
-                rel2 = torch.where(has_ov, self._h2_ov_rel[ov_i_safe], rel2)
-                anc2 = torch.where(has_ov, self._h2_ov_anc[ov_i_safe], anc2)
-                sign2 = torch.where(has_ov, self._h2_ov_sign[ov_i_safe], sign2)
-                beta2 = torch.where(has_ov, self._h2_ov_beta[ov_i_safe], beta2)
-
-            h2_q = u1_q.unsqueeze(1).expand_as(valid2)[valid2]
-            h2_dst = u1_node.unsqueeze(1).expand_as(valid2)[valid2]
-            h2_src = src2[valid2]
-            h2_rel = rel2[valid2]
-            h2_anc = anc2[valid2]
-            h2_sign = sign2[valid2]
-            h2_beta = beta2[valid2]
+        x_t = torch.from_numpy(np.stack(node_x_list, axis=0)).to(device)
+        nt_t = torch.tensor(node_type_list, dtype=torch.long, device=device)
+        if edge_src:
+            e_src = torch.tensor(edge_src, dtype=torch.long, device=device)
+            e_dst = torch.tensor(edge_dst, dtype=torch.long, device=device)
+            e_rel = torch.tensor(edge_rel, dtype=torch.long, device=device)
+            e_anc = torch.tensor(edge_anc, dtype=torch.long, device=device)
+            e_sign = torch.tensor(edge_sign, dtype=torch.float32, device=device)
+            e_beta = torch.tensor(edge_beta, dtype=torch.float32, device=device)
         else:
             empty_l = torch.zeros(0, dtype=torch.long, device=target_device)
             empty_f = torch.zeros(0, dtype=torch.float32, device=target_device)
@@ -1091,3 +983,27 @@ class EgoSubgraphCache:
 
     def masked_cache_size(self) -> int:
         return len(self._masked_summary_cache)
+
+
+def compute_leak_mask_cols(
+    disease: str,
+    core_dim: int,
+    feat_dim: int,
+    rel_stat_dim: int,
+) -> List[int]:
+    """Derive ego-summary column indices to mask for world-model inputs.
+
+    Masks static G_0 in-degree `obs_deg` (`core_dim + 4`) and its neighbor mean
+    (`feat_dim + rel_stat_dim + core_dim + 4`) on both AD and T2D. On AD, also
+    masks `obs_t_counts` (`9`), `node_ancestry` (`core_dim + 3`), and their
+    neighbor means.
+    """
+    nbr_offset = int(feat_dim) + int(rel_stat_dim)
+    self_cols = [int(core_dim) + 4]
+    if disease.lower() == "ad":
+        self_cols.extend([9, int(core_dim) + 3])
+    mask_cols = set()
+    for c in self_cols:
+        mask_cols.add(c)
+        mask_cols.add(nbr_offset + c)
+    return sorted(mask_cols)
