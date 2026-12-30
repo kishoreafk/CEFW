@@ -22,8 +22,12 @@ All 31 negative csa_missing_frac outliers clipped to [0, 1] before z-scoring.
 from __future__ import annotations
 
 import gzip
+import hashlib
+import os
+import pickle
+import uuid
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import polars as pl
@@ -89,28 +93,57 @@ def _zscore_cols(x: np.ndarray) -> np.ndarray:
 
 
 def load_gtex_v10_matrix(
-    gtex_path: Path, target_ensg_ids: List[str]
+    gtex_path: Path,
+    target_ensg_ids: List[str],
+    cache_dir: Optional[str | Path] = None,
 ) -> Tuple[np.ndarray, List[str], Dict[str, int]]:
     """Stream GTEx v10 median TPM .gct.gz and extract log1p(TPM) matrix [G, T_all]."""
+    gtex_path = Path(gtex_path)
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st = gtex_path.stat()
+        key = _hash_cache_key(["gtex_v10", gtex_path.name, st.st_size, st.st_mtime_ns, target_ensg_ids])
+        cache_path = disk_cache / f"gtex_v10_{key}.npz"
+        if cache_path.exists():
+            try:
+                with np.load(cache_path, allow_pickle=False) as z:
+                    t_mat = np.array(z["t_mat"], dtype=np.float32)
+                    tissues = [str(t) for t in z["tissues"].tolist()]
+                tissue_to_col = {t: i for i, t in enumerate(tissues)}
+                return t_mat, tissues, tissue_to_col
+            except Exception:
+                pass
+
     id_to_row = {g: i for i, g in enumerate(target_ensg_ids)}
     with gzip.open(gtex_path, "rt") as f:
         _v = f.readline()
         _dims = f.readline()
-        hdr = f.readline().rstrip("\n").split("\t")
+        hdr = f.readline().rstrip("\r\n").split("\t")
         tissues = hdr[2:]
         t_mat = np.zeros((len(target_ensg_ids), len(tissues)), dtype=np.float32)
         filled = 0
         for line in f:
-            parts = line.rstrip("\n").split("\t")
-            ensg = parts[0].split(".")[0]
+            tab_idx = line.find("\t")
+            if tab_idx <= 0:
+                continue
+            first = line[:tab_idx]
+            dot_idx = first.find(".")
+            ensg = first[:dot_idx] if dot_idx != -1 else first
             r_idx = id_to_row.get(ensg)
             if r_idx is None:
                 continue
+            parts = line.rstrip("\r\n").split("\t")
             vals = np.array([float(x) if x else 0.0 for x in parts[2:]], dtype=np.float32)
             t_mat[r_idx] = np.log1p(np.maximum(vals, 0.0))
             filled += 1
     tissue_to_col = {t: i for i, t in enumerate(tissues)}
     print(f"  [GTEx v10] Matched {filled}/{len(target_ensg_ids)} genes across {len(tissues)} tissues")
+    if cache_path is not None:
+        try:
+            _atomic_write_npz(cache_path, t_mat=t_mat, tissues=np.asarray(tissues))
+        except OSError:
+            pass
     return t_mat, tissues, tissue_to_col
 
 
@@ -120,9 +153,37 @@ def load_primekg_stripped_context(
     max_context_nodes: int = 450,
     max_ppi_edges: int = 45000,
     max_ctx_edges: int = 22000,
+    cache_dir: Optional[str | Path] = None,
 ) -> dict:
     """Load PrimeKG nodes.csv + edges.csv and strip ALL direct T2D disease edges."""
-    nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
+    primekg_dir = Path(primekg_dir)
+    nodes_path = primekg_dir / "nodes.csv"
+    edges_path = primekg_dir / "edges.csv"
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st_n = nodes_path.stat()
+        st_e = edges_path.stat()
+        key = _hash_cache_key([
+            "primekg_t2d",
+            st_n.st_size,
+            st_n.st_mtime_ns,
+            st_e.st_size,
+            st_e.st_mtime_ns,
+            max_context_nodes,
+            max_ppi_edges,
+            max_ctx_edges,
+            gene_symbols,
+        ])
+        cache_path = disk_cache / f"primekg_t2d_{key}.pkl"
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as fh:
+                    return pickle.load(fh)
+            except Exception:
+                pass
+
+    nodes = pl.read_csv(nodes_path, infer_schema=False)
     # Identify ALL direct T2D disease nodes (MONDO:0005148, 5408, 5443 + regex guard)
     t2d_nodes_df = nodes.filter(
         (pl.col("node_type") == "disease")
@@ -150,22 +211,23 @@ def load_primekg_stripped_context(
     node_type_map = dict(zip(nodes["node_index"].to_list(), nodes["node_type"].to_list()))
 
     # Read edges.csv (columns: relation, display_relation, x_index, y_index)
-    edges = pl.read_csv(primekg_dir / "edges.csv", infer_schema=False)
+    edges = pl.read_csv(edges_path, infer_schema=False)
     ecols = edges.columns
     x_col = "x_index" if "x_index" in ecols else ecols[2]
     y_col = "y_index" if "y_index" in ecols else ecols[3]
     r_col = "relation" if "relation" in ecols else ecols[0]
 
     n_raw = len(edges)
+    t2d_list = list(t2d_node_idx)
     # Strip EVERY edge touching a direct T2D node
     edges_clean = edges.filter(
-        (~pl.col(x_col).is_in(list(t2d_node_idx))) & (~pl.col(y_col).is_in(list(t2d_node_idx)))
+        (~pl.col(x_col).is_in(t2d_list)) & (~pl.col(y_col).is_in(t2d_list))
     )
     n_stripped = n_raw - len(edges_clean)
 
     # Double-check zero direct T2D edges remain
     rem_t2d = edges_clean.filter(
-        pl.col(x_col).is_in(list(t2d_node_idx)) | pl.col(y_col).is_in(list(t2d_node_idx))
+        pl.col(x_col).is_in(t2d_list) | pl.col(y_col).is_in(t2d_list)
     )
     assert len(rem_t2d) == 0, f"LEAKAGE: {len(rem_t2d)} direct T2D edges remained in PrimeKG!"
 
@@ -179,11 +241,13 @@ def load_primekg_stripped_context(
     ctx_adj: Dict[str, List[int]] = {}
     ctx_type: Dict[str, str] = {}
 
-    for rel, x_id, y_id in edges_clean.select([r_col, x_col, y_col]).iter_rows():
+    universe_pkg_list = list(universe_pkg_set)
+    edges_rel = edges_clean.filter(
+        pl.col(x_col).is_in(universe_pkg_list) | pl.col(y_col).is_in(universe_pkg_list)
+    )
+    for rel, x_id, y_id in edges_rel.select([r_col, x_col, y_col]).iter_rows():
         in_x = x_id in universe_pkg_set
         in_y = y_id in universe_pkg_set
-        if not (in_x or in_y):
-            continue
         if in_x:
             gx = universe_pkg_to_gid[x_id]
             ty = node_type_map.get(y_id, "")
@@ -234,7 +298,7 @@ def load_primekg_stripped_context(
         f"  [PrimeKG] Stripped {n_stripped} direct T2D edges across {len(t2d_node_idx)} T2D nodes ({t2d_names}); "
         f"kept {len(ppi_list)} PPI edges, {len(ranked_ctx)} non-T2D ctx nodes, {len(ctx_edges_out)} ctx edges"
     )
-    return {
+    result = {
         "n_raw_edges": n_raw,
         "n_stripped_t2d_edges": n_stripped,
         "t2d_nodes_stripped": t2d_names,
@@ -244,6 +308,12 @@ def load_primekg_stripped_context(
         "num_ctx_nodes": len(ranked_ctx),
         "ctx_edges": ctx_edges_out,
     }
+    if cache_path is not None:
+        try:
+            _atomic_write_pickle(cache_path, result)
+        except OSError:
+            pass
+    return result
 
 
 class RealT2DPrimeKGReplayOracle:
@@ -304,7 +374,8 @@ class RealT2DPrimeKGReplayOracle:
         self.gene_ids = joined["targetId"].to_list()
         self.gene_symbols = joined["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         # Random symmetric train / cal / cand split FIRST (so GTEx PCA-16 fits strictly on train_genes!)
         self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(

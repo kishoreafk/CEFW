@@ -125,7 +125,8 @@ class RealT2DProxyReplayOracle:
         self.gene_ids = joined_meta["targetId"].to_list()
         self.gene_symbols = joined_meta["symbol"].to_list()
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         # Split genes FIRST so all medians, quantiles, scaling, and node aggregation are strictly train-only
         self.train_genes, self.cal_genes, self.cand_genes = split_gene_universe(

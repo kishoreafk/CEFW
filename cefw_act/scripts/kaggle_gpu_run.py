@@ -22,8 +22,9 @@ Usage:
   python3 kaggle_gpu_run.py --dir . --save-version            # also save results as a Kaggle version
   python3 kaggle_gpu_run.py --dir . --save-files              # download /kaggle/working -> dir/output/
   python3 kaggle_gpu_run.py --dir . --save-files /kaggle/working/model.pt --save-vars
-  python3 kaggle_gpu_run.py --dir . --accelerator NvidiaTeslaT4
-  python3 kaggle_gpu_run.py --dir . --accelerator cpu         # CPU session (no accelerator)
+  python3 kaggle_gpu_run.py --dir . --accelerator NvidiaTeslaT4X2   # dual T4 (also: t4x2, dual-t4)
+  python3 kaggle_gpu_run.py --dir . --accelerator NvidiaTeslaT4     # single T4 (also: t4)
+  python3 kaggle_gpu_run.py --dir . --accelerator cpu               # CPU session (no accelerator)
   python3 kaggle_gpu_run.py --dir . --dataset owner/slug      # override datasets (repeatable)
   python3 kaggle_gpu_run.py --dir . --title "My Run 42"       # name the notebook on Kaggle
   python3 kaggle_gpu_run.py --dir . --slug my-run-42          # set the URL slug (and the name)
@@ -169,18 +170,45 @@ def sync_metadata(d, meta):
     return path
 
 
+MACHINE_SHAPE_ALIASES = {
+    "t4x2": "NvidiaTeslaT4X2",
+    "dual-t4": "NvidiaTeslaT4X2",
+    "dual_t4": "NvidiaTeslaT4X2",
+    "2xt4": "NvidiaTeslaT4X2",
+    "nvidiateslat4x2": "NvidiaTeslaT4X2",
+    "t4": "NvidiaTeslaT4",
+    "t4x1": "NvidiaTeslaT4",
+    "single-t4": "NvidiaTeslaT4",
+    "single_t4": "NvidiaTeslaT4",
+    "nvidiateslat4": "NvidiaTeslaT4",
+    "p100": "NvidiaTeslaP100",
+    "nvidiateslap100": "NvidiaTeslaP100",
+    "l4": "NvidiaL4X1",
+    "l4x1": "NvidiaL4X1",
+    "nvidial4x1": "NvidiaL4X1",
+}
+
+
+def normalize_machine_shape(shape):
+    """Normalize friendly accelerator aliases (e.g. 't4x2', 'dual-t4') to Kaggle machine_shape names."""
+    s = str(shape or "").strip()
+    if not s:
+        return ""
+    return MACHINE_SHAPE_ALIASES.get(s.lower(), s)
+
+
 def resolve_shape(meta, accelerator):
     """Pick the machine_shape for the session: CLI flag > metadata > defaults from enable_gpu/tpu."""
     if accelerator:
         if accelerator.strip().lower() in ("cpu", "none", "off"):
             return ""
-        return accelerator.strip()
+        return normalize_machine_shape(accelerator)
     if meta.get("machine_shape"):
-        return meta["machine_shape"]
+        return normalize_machine_shape(meta["machine_shape"])
     if meta.get("enable_tpu"):
         return "TpuV5E8"
     if meta.get("enable_gpu", True):
-        return "NvidiaTeslaT4"
+        return "NvidiaTeslaT4X2"
     return ""
 
 
@@ -459,7 +487,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", default=".", help="folder with kernel-metadata.json")
     ap.add_argument("--accelerator", default=None,
-                    help="machine shape, e.g. NvidiaTeslaT4, NvidiaL4X1, or 'cpu' for a CPU session")
+                    help="machine shape, e.g. NvidiaTeslaT4X2 (or t4x2/dual-t4), NvidiaTeslaT4 (or t4), NvidiaL4X1, or 'cpu'")
     ap.add_argument("--dataset", action="append", default=None,
                     help="dataset source owner/slug (repeatable); overrides dataset_sources in metadata")
     ap.add_argument("--save-version", action="store_true",
