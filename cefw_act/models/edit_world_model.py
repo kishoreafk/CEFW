@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.stats import spearmanr
+from scipy.stats import pearsonr, spearmanr
 
 from cefw_act.models.amp_utils import (
     PaddedSequential,
@@ -470,43 +470,54 @@ def train_cefw_world_model(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    # Decoupled outcome-head polish (encoder & transition frozen -> zero interference with VICReg / R@10!)
+    if not final_logs:
+        final_logs = evaluate_cefw_world_model(model, val_data, device)
+
+    # Decoupled outcome-head polish (only outcome-exclusive params trainable -> zero drift on rollout/transition/delta_head!)
     best_acc = float(final_logs.get("outcome_acc", 0.0))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    model.eval()
     with torch.no_grad():
         with amp_autocast(device, use_amp=use_amp):
             zv_tr_all = model.encode(cls_xv).float()
             zu_tr_all = model.encode(cls_xu).float()
     head_params = (
-        list(model.bil_v.parameters()) + list(model.bil_u.parameters())
-        + list(model.bil_mat.parameters()) + list(model.compat_v.parameters()) + list(model.compat_u.parameters())
+        list(model.bil_v.parameters())
+        + list(model.bil_u.parameters())
         + list(model.outcome_head.parameters())
     )
-    opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
-    scaler_h = create_grad_scaler(device, use_amp=use_amp)
-    for p_ep in range(40):
-        model.train()
-        for _ in range(max(1, n_cls // bs)):
-            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
-            opt_h.zero_grad()
-            with amp_autocast(device, use_amp=use_amp):
+    orig_requires_grad = {name: p.requires_grad for name, p in model.named_parameters()}
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for p in head_params:
+        p.requires_grad_(True)
+    polish_epochs = int(cfg.get("polish_epochs", 40))
+    try:
+        opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
+        for p_ep in range(polish_epochs):
+            model.train()
+            for _ in range(max(1, n_cls // bs)):
+                ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
+                opt_h.zero_grad()
                 o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
                 l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
-            if scaler_h is not None:
-                scaler_h.scale(l_ce).backward()
-                scaler_h.unscale_(opt_h)
-                scaler_h.step(opt_h)
-                scaler_h.update()
-            else:
                 l_ce.backward()
                 opt_h.step()
-        if (p_ep + 1) % 10 == 0:
-            vm_p = evaluate_cefw_world_model(model, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
-            # Only keep polish if outcome improves AND delta-R@10 / rho stay strong!
-            if vm_p["outcome_acc"] > best_acc and vm_p["spearman_rho"] >= final_logs["spearman_rho"] - 0.05:
-                best_acc = vm_p["outcome_acc"]
-                best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                final_logs.update(vm_p)
+            if (p_ep + 1) % 10 == 0:
+                vm_p = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
+                # Only keep polish if outcome improves with zero regression on rho, R@10, and delta_rmse!
+                if (
+                    vm_p["outcome_acc"] > best_acc
+                    and vm_p["spearman_rho"] >= final_logs["spearman_rho"]
+                    and vm_p["recall_at_10"] >= final_logs["recall_at_10"]
+                    and vm_p["delta_rmse"] <= final_logs["delta_rmse"]
+                ):
+                    best_acc = vm_p["outcome_acc"]
+                    best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    final_logs.update(vm_p)
+    finally:
+        for name, p in model.named_parameters():
+            p.requires_grad_(orig_requires_grad[name])
     model.load_state_dict(best_out_state)
     model.eval()
     return model, final_logs
@@ -845,6 +856,54 @@ class CEFWProbabilisticEnsemble:
         return p_bar, mu_bar, sigma_tot, var_al, var_ep
 
 
+@torch.no_grad()
+def _evaluate_prob_member_calibration(
+    model: CEFWProbabilisticMember,
+    val_data: Dict[str, np.ndarray],
+    device: torch.device,
+    val_tensors: Optional[Dict[str, torch.Tensor]] = None,
+) -> Tuple[Dict[str, float], float]:
+    """Evaluate heteroscedastic Gaussian NLL and |err|-sigma correlation on non-null validation transitions."""
+    model.eval()
+    vt = val_tensors if val_tensors is not None else prepare_val_tensors(val_data, device)
+    txv = vt["tr_xv"]
+    txu = vt["tr_xu"]
+    trel = vt["tr_rel"]
+    tanc = vt["tr_anc"]
+    toid = vt["tr_oidx"]
+    tdelta = torch.from_numpy(val_data["tr_delta_eta"]).to(device)
+
+    zt_v = model.encode(txv)
+    zt_u = model.encode(txu)
+    _, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, trel, tanc, toid)
+
+    nn_mask = toid != 1
+    if not bool(nn_mask.any()):
+        return {"val_nll": 0.0, "err_sigma_pearson": 0.0, "err_sigma_spearman": 0.0}, 0.0
+
+    mu_nn = mu_hat[nn_mask]
+    lv_nn = lv_hat[nn_mask]
+    target_nn = tdelta[nn_mask]
+    raw_val_nll = float(beta_nll_loss(mu_nn, lv_nn, target_nn, beta=0.0).item())
+
+    sig_nn = torch.sqrt(torch.exp(lv_nn).clamp(min=1e-4, max=25.0)).cpu().numpy()
+    abs_err_nn = torch.abs(target_nn - mu_nn).cpu().numpy()
+
+    def _safe_corr(fn, a: np.ndarray, b: np.ndarray) -> float:
+        if len(a) < 5 or np.std(a) < 1e-8 or np.std(b) < 1e-8:
+            return 0.0
+        val = fn(a, b).statistic
+        return 0.0 if (val is None or np.isnan(val)) else float(val)
+
+    err_sigma_pearson = _safe_corr(pearsonr, abs_err_nn, sig_nn)
+    err_sigma_spearman = _safe_corr(spearmanr, abs_err_nn, sig_nn)
+    return {
+        "val_nll": round(raw_val_nll, 4),
+        "err_sigma_pearson": round(err_sigma_pearson, 4),
+        "err_sigma_spearman": round(err_sigma_spearman, 4),
+    }, raw_val_nll
+
+
 def _train_prob_member(
     model: CEFWProbabilisticMember,
     train_data: Dict[str, np.ndarray],
@@ -870,14 +929,13 @@ def _train_prob_member(
     epochs = int(cfg.get("ens_epochs", 60))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
     bs = int(cfg.get("ens_batch_size", 512))
-    eval_every = int(cfg.get("ens_eval_every", 30))
+    eval_every = max(1, int(cfg.get("ens_eval_every", 10)))
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 1.0))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
-    use_amp = bool(cfg.get("use_amp", True))
-    scaler = create_grad_scaler(device, use_amp=use_amp)
+    val_nll_weight = float(cfg.get("ens_val_nll_weight", 0.25))
 
     cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
     cls_xu = torch.from_numpy(train_data["cls_xu"]).to(device)
@@ -961,13 +1019,16 @@ def _train_prob_member(
 
         scheduler.step()
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
-            vm = evaluate_cefw_world_model(model, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
+            vm = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
+            cal, raw_val_nll = _evaluate_prob_member_calibration(model, val_data, device, val_tensors=val_tensors)
+            vm.update(cal)
             score = (
                 0.7 * vm["spearman_rho"]
                 + 0.6 * vm["spearman_rho_expected"]
                 + 1.2 * vm["recall_at_10"]
                 + 0.6 * vm["outcome_acc"]
                 - 0.4 * vm["delta_rmse"]
+                - val_nll_weight * raw_val_nll
             )
             if score > best_score:
                 best_score = score
@@ -1011,6 +1072,8 @@ def train_cefw_ensemble(
     audit["beta_nll"] = beta_nll
     audit["num_members"] = ensemble.num_members
     audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in member_logs]
+    audit["member_selected_epochs"] = [ml["epoch"] for ml in member_logs]
+    audit["member_val_nll"] = [ml["val_nll"] for ml in member_logs]
     return ensemble, audit
 
 
