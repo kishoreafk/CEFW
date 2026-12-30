@@ -110,9 +110,9 @@ def test_outcome_polish_freezes_shared_compat_and_preserves_rollout_outputs(
     observed_trainable_during_polish = []
     call_count = {"n": 0}
 
-    def wrapped_eval(m, vd, dev):
+    def wrapped_eval(m, vd, dev, val_tensors=None):
         call_count["n"] += 1
-        res = real_eval(m, vd, dev)
+        res = real_eval(m, vd, dev, val_tensors=val_tensors)
         if call_count["n"] == 1:
             # First eval is at end of main training (epoch 10)
             pre_polish_weights.update(_clone_frozen_weights(m))
@@ -186,9 +186,9 @@ def test_outcome_polish_rejects_regression_on_rho_recall_or_rmse(
     pre_polish_state = {}
     pre_polish_metrics = {}
 
-    def wrapped_eval(m, vd, dev):
+    def wrapped_eval(m, vd, dev, val_tensors=None):
         call_count["n"] += 1
-        res = real_eval(m, vd, dev)
+        res = real_eval(m, vd, dev, val_tensors=val_tensors)
         if call_count["n"] == 1:
             pre_polish_state.update({k: v.detach().cpu().clone() for k, v in m.state_dict().items()})
             pre_polish_metrics.update(res)
@@ -243,12 +243,12 @@ def test_prob_member_evaluates_at_epoch_10_and_logs_calibration(
     real_cal = _evaluate_prob_member_calibration
     cal_calls = []
 
-    def tracked_eval(m, vd, dev):
+    def tracked_eval(m, vd, dev, val_tensors=None):
         eval_calls.append(True)
-        return evaluate_cefw_world_model(m, vd, dev)
+        return evaluate_cefw_world_model(m, vd, dev, val_tensors=val_tensors)
 
-    def tracked_cal(m, vd, dev):
-        cal, raw_nll = real_cal(m, vd, dev)
+    def tracked_cal(m, vd, dev, val_tensors=None):
+        cal, raw_nll = real_cal(m, vd, dev, val_tensors=val_tensors)
         cal_calls.append((cal, raw_nll))
         return cal, raw_nll
 
@@ -296,7 +296,7 @@ def test_prob_member_selects_lower_nll_checkpoint_when_point_metrics_tie(
     real_rollout_dist = CEFWProbabilisticMember.rollout_dist
     nll_by_epoch = {}
 
-    def fixed_eval(m, vd, dev):
+    def fixed_eval(m, vd, dev, val_tensors=None):
         eval_step["n"] += 1
         return dict(tied_point_metrics)
 
@@ -315,8 +315,8 @@ def test_prob_member_selects_lower_nll_checkpoint_when_point_metrics_tie(
 
     real_cal = _evaluate_prob_member_calibration
 
-    def record_cal(m, vd, dev):
-        cal, raw_nll = real_cal(m, vd, dev)
+    def record_cal(m, vd, dev, val_tensors=None):
+        cal, raw_nll = real_cal(m, vd, dev, val_tensors=val_tensors)
         nll_by_epoch[eval_step["n"] * 10] = raw_nll
         return cal, raw_nll
 
