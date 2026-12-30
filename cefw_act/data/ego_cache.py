@@ -249,8 +249,7 @@ class EgoSubgraphCache:
         max_neighbors_hop1: int = 32,
         max_neighbors_hop2: int = 16,
         causal_rel_types: Optional[Sequence[int]] = None,
-        device: Optional[torch.device] = None,
-        _shared_base: Optional[_BaseCSRGraph] = None,
+        allow_anc_delta: Optional[bool] = None,
     ):
         self.num_nodes = num_nodes
         self.node_features = node_features.astype(np.float32)
