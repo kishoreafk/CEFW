@@ -29,6 +29,7 @@ import numpy as np
 import polars as pl
 from sklearn.decomposition import PCA
 
+from cefw_act.data.universe_selection import select_temporal_gene_universe
 from cefw_act.data.synthetic_oracle import (
     ANC_EUR,
     ANC_SAS,
@@ -284,42 +285,25 @@ class RealT2DPrimeKGReplayOracle:
         pan = pan.with_columns(pl.col("csa_missing_frac").clip(0.0, 1.0).alias("csa_missing_frac"))
         self.clipped_csa_outliers = {"lt_0": n_neg_csa, "gt_1": n_gt1_csa}
 
-        gn_ens = gn.filter(pl.col("gene_id").str.starts_with("ENSG")).unique(subset=["gene_id"], keep="first")
-
-        # Intersect OT ∩ eQTL r8 ∩ Pan-UKBB (prefer genes with gnomAD v4.1)
-        common_ids = sorted(
-            set(ot["targetId"].to_list())
-            & set(eq["gene_id"].to_list())
-            & set(pan["gene_id"].to_list())
+        universe = select_temporal_gene_universe(
+            ot=ot,
+            eq=eq,
+            gn=gn,
+            obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
+            ot_columns=[
+                "targetId", "symbol", "score_2609", "score_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
+            ],
+            pan=pan,
+            min_gnomad_genes=2500,
         )
-        gn_set = set(gn_ens["gene_id"].to_list())
-        common_gn = [g for g in common_ids if g in gn_set]
-        if len(common_gn) >= 2500:
-            common_ids = common_gn
-
-        eq_counts = eq.filter(pl.col("gene_id").is_in(common_ids)).group_by("gene_id").agg(
-            pl.col("tissue").n_unique().alias("nt"),
-            pl.len().alias("ne"),
-        )
-        ot_sub = ot.filter(pl.col("targetId").is_in(common_ids)).select(
-            ["targetId", "symbol", "score_2609", "score_2612", "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612"]
-        )
-        joined = (
-            ot_sub.join(eq_counts, left_on="targetId", right_on="gene_id", how="inner")
-            .join(pan, left_on="targetId", right_on="gene_id", how="inner")
-            .join(gn_ens.drop("gene"), left_on="targetId", right_on="gene_id", how="left")
-            .sort(["nt", "score_2612", "ne"], descending=[True, True, True])
-        )
-        if len(joined) > self.max_genes:
-            new_2612 = joined.filter((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0))
-            rest = joined.filter(~((pl.col("score_2609").fill_null(0.0) == 0.0) & (pl.col("score_2612") > 0.0)))
-            keep_rest = max(self.max_genes - len(new_2612), 1000)
-            joined = pl.concat([rest.head(keep_rest), new_2612.head(self.max_genes - keep_rest)])
-
-        self.gene_ids = joined["targetId"].to_list()
-        self.gene_symbols = joined["symbol"].to_list()
+        joined = universe.joined
+        self.gene_ids = universe.gene_ids
+        self.gene_symbols = universe.gene_symbols
         self.num_genes = len(self.gene_ids)
-        gene_to_idx = {g: i for i, g in enumerate(self.gene_ids)}
+        self.gene_to_idx = universe.gene_to_idx
+        gene_to_idx = self.gene_to_idx
 
         # Random symmetric train / cal / cand split FIRST (so GTEx PCA-16 fits strictly on train_genes!)
         g_perm = self.rng.permutation(self.num_genes)
