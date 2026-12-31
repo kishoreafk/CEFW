@@ -3,45 +3,27 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import io
 import json
-import tarfile
+import sys
 from pathlib import Path
+from typing import Optional, Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = ROOT.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
-CODE_FILES = [
-    "multi_gpu.py",
-    "configs/proxy_replay.yaml",
-    "configs/synthetic.yaml",
-    "data/__init__.py",
-    "data/synthetic_oracle.py",
-    "data/ego_cache.py",
-    "data/proxy_replay_v3.py",
-    "data/proxy_replay_ad.py",
-    "data/proxy_replay_v4.py",
-    "models/__init__.py",
-    "models/base_scorer.py",
-    "models/edit_world_model.py",
-    "models/baselines_wm.py",
-    "models/replay_dataset.py",
-    "acquisition/__init__.py",
-    "acquisition/conformal_shortlist.py",
-    "acquisition/witness_policy.py",
-    "scripts/run_v4_gates.py",
-]
+from cefw_act.scripts.kaggle_bundle_utils import (
+    DEFAULT_MACHINE_SHAPE,
+    discover_code_files,
+    pack_cefw_tar_b64 as _pack_cefw_tar_b64,
+)
+
+CODE_FILES = discover_code_files(ROOT)
 
 
-def pack_cefw_tar_b64() -> str:
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for rel in CODE_FILES:
-            p = ROOT / rel
-            if not p.exists():
-                continue
-            tf.add(str(p), arcname=f"cefw_act/{rel}")
-    return base64.b64encode(buf.getvalue()).decode("ascii")
+def pack_cefw_tar_b64(code_files: Optional[Sequence[str]] = None) -> str:
+    return _pack_cefw_tar_b64(root=ROOT, code_files=code_files)
 
 
 def main() -> int:
@@ -50,7 +32,7 @@ def main() -> int:
     ap.add_argument("--nb-name", default="run_v4_gate.ipynb")
     ap.add_argument("--cmd-args", required=True, help="CLI args passed to run_v4_gates.py")
     ap.add_argument("--out-json", required=True, help="Filename written in reports/")
-    ap.add_argument("--machine-shape", default="NvidiaTeslaT4X2",
+    ap.add_argument("--machine-shape", default=DEFAULT_MACHINE_SHAPE,
                     help="Kaggle machine_shape (default: NvidiaTeslaT4X2; use NvidiaTeslaT4 for single T4)")
     args = ap.parse_args()
 
@@ -87,7 +69,7 @@ print("GTEx path:", gtex_p, os.path.getsize(gtex_p), "bytes")
 print("Bundle bytes:", len(raw))
 '''
 
-    cell_1 = f'''import glob, os, shutil, subprocess, sys
+    cell_1 = f'''import glob, os, shutil, subprocess, sys, torch
 work = "/kaggle/working/proj"
 def find_dir(pattern):
     hits = sorted(glob.glob(f"/kaggle/input/**/{{pattern}}", recursive=True))
@@ -122,7 +104,11 @@ env["PYTHONUNBUFFERED"] = "1"
 print("ENV:", {{k: env[k] for k in ["CEFW_OVERLAY_DIR", "CEFW_AD_OVERLAY_DIR", "CEFW_PRIMEKG_DIR", "CEFW_ESM2_DIR"]}})
 print("AD_OV files:", os.listdir(ad_ov))
 
-cmd = [sys.executable, "-u", os.path.join(work, "cefw_act/scripts/run_v4_gates.py")] + {args.cmd_args.split()!r}
+extra_args = list({args.cmd_args.split()!r})
+n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+if n_gpus > 0 and not any(a == "--num-gpus" or a.startswith("--num-gpus=") for a in extra_args):
+    extra_args.extend(["--num-gpus", str(n_gpus)])
+cmd = [sys.executable, "-u", os.path.join(work, "cefw_act/scripts/run_v4_gates.py")] + extra_args
 proc = subprocess.Popen(cmd, env=env, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
 for line in proc.stdout:
     print(line, end="", flush=True)
