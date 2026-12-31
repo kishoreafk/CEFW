@@ -12,7 +12,7 @@
       "val_auroc_mean": 0.6391,
       "obs_val_nn_auc_mean": 0.6927,
       "T_out_loto_mean": 5.9272,
-      "T_out_loto_std": 0.3968,
+      "T_out_loto_std": 0.4107,
       "loto_nn_auc_mean": 0.5592,
       "u0_ece_nn_raw_mean": 0.158,
       "u0_ece_nn_Tout_mean": 0.1264,
@@ -23,19 +23,60 @@
       "delta_r10_ratio": 7.44,
       "delta_r10_vs_jepa": {
         "mean_diff": 0.7619,
-        "ci95_lo": 0.7457,
-        "ci95_hi": 0.7797,
+        "ci95_lo": 0.747,
+        "ci95_hi": 0.7816,
+        "ci_method": "BCa",
         "wtl": "15/0/0",
-        "wilcoxon_p": 6.1e-05
+        "wilcoxon_p": 6.1e-05,
+        "wilcoxon_p_holm": 0.004636,
+        "wilcoxon_p_bh": 0.00029
       },
       "ens_rho_mean": 0.8117,
       "jepa_rho_mean": 0.3257,
       "rho_vs_jepa": {
         "mean_diff": 0.486,
-        "ci95_lo": 0.4245,
-        "ci95_hi": 0.5422,
+        "ci95_lo": 0.4187,
+        "ci95_hi": 0.5382,
+        "ci_method": "BCa",
         "wtl": "15/0/0",
-        "wilcoxon_p": 6.1e-05
+        "wilcoxon_p": 6.1e-05,
+        "wilcoxon_p_holm": 0.004636,
+        "wilcoxon_p_bh": 0.00029
+      },
+      "ens_rho_expected_mean": 0.4211,
+      "jepa_rho_expected_mean": null,
+      "rho_expected_vs_jepa": null,
+      "oracle_conditioned": {
+        "ens_delta_r10_mean": 0.8802,
+        "jepa_delta_r10_mean": 0.1182,
+        "delta_r10_ratio": 7.44,
+        "delta_r10_vs_jepa": {
+          "mean_diff": 0.7619,
+          "ci95_lo": 0.747,
+          "ci95_hi": 0.7816,
+          "ci_method": "BCa",
+          "wtl": "15/0/0",
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
+        },
+        "ens_rho_mean": 0.8117,
+        "jepa_rho_mean": 0.3257,
+        "rho_vs_jepa": {
+          "mean_diff": 0.486,
+          "ci95_lo": 0.4187,
+          "ci95_hi": 0.5382,
+          "ci_method": "BCa",
+          "wtl": "15/0/0",
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
+        }
+      },
+      "outcome_blind": {
+        "ens_rho_expected_mean": 0.4211,
+        "jepa_rho_expected_mean": null,
+        "rho_expected_vs_jepa": null
       },
       "ens_rmse_mean": 0.1029,
       "det_rmse_mean": 0.1281,
@@ -47,7 +88,7 @@
     "policy_aggregate": {
       "random": {
         "aussc_j50_mean": 0.528,
-        "aussc_j50_std": 0.1523,
+        "aussc_j50_std": 0.1577,
         "aussc_kt50_mean": 0.3517,
         "final_j50_mean": 0.5375,
         "final_p50_2612_mean": 0.5373,
@@ -68,6 +109,9 @@
         },
         "worst_stratum_final_cov": 0.9001,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8748,
+        "std_per_seed_worst_stratum_cov": 0.0366,
+        "frac_seeds_below_0895": 0.7333,
         "mean_shortlist_size": 229.82,
         "j50_curve_mean": [
           0.51,
@@ -78,12 +122,12 @@
           0.5375
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0387,
-          0.0387,
-          0.04,
-          0.0398,
-          0.0392
+          0.0416,
+          0.0401,
+          0.0401,
+          0.0414,
+          0.0412,
+          0.0406
         ],
         "cum_queried": [
           0,
@@ -96,7 +140,7 @@
       },
       "entropy": {
         "aussc_j50_mean": 0.5507,
-        "aussc_j50_std": 0.1568,
+        "aussc_j50_std": 0.1623,
         "aussc_kt50_mean": 0.3404,
         "final_j50_mean": 0.6071,
         "final_p50_2612_mean": 0.5493,
@@ -117,6 +161,9 @@
         },
         "worst_stratum_final_cov": 0.8996,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8705,
+        "std_per_seed_worst_stratum_cov": 0.0387,
+        "frac_seeds_below_0895": 0.6667,
         "mean_shortlist_size": 228.36,
         "j50_curve_mean": [
           0.51,
@@ -127,12 +174,12 @@
           0.6071
         ],
         "j50_curve_se": [
-          0.0402,
-          0.042,
-          0.0419,
-          0.0421,
-          0.04,
-          0.0393
+          0.0416,
+          0.0435,
+          0.0433,
+          0.0435,
+          0.0414,
+          0.0407
         ],
         "cum_queried": [
           0,
@@ -145,7 +192,7 @@
       },
       "bald": {
         "aussc_j50_mean": 0.5232,
-        "aussc_j50_std": 0.1577,
+        "aussc_j50_std": 0.1632,
         "aussc_kt50_mean": 0.3476,
         "final_j50_mean": 0.5397,
         "final_p50_2612_mean": 0.5493,
@@ -166,6 +213,9 @@
         },
         "worst_stratum_final_cov": 0.9076,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8779,
+        "std_per_seed_worst_stratum_cov": 0.0348,
+        "frac_seeds_below_0895": 0.6667,
         "mean_shortlist_size": 231.17,
         "j50_curve_mean": [
           0.51,
@@ -176,12 +226,12 @@
           0.5397
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0412,
-          0.0407,
-          0.0407,
-          0.0411,
-          0.0412
+          0.0416,
+          0.0426,
+          0.0422,
+          0.0421,
+          0.0425,
+          0.0427
         ],
         "cum_queried": [
           0,
@@ -194,7 +244,7 @@
       },
       "jepa": {
         "aussc_j50_mean": 0.5411,
-        "aussc_j50_std": 0.1393,
+        "aussc_j50_std": 0.1442,
         "aussc_kt50_mean": 0.3522,
         "final_j50_mean": 0.5742,
         "final_p50_2612_mean": 0.5373,
@@ -215,6 +265,9 @@
         },
         "worst_stratum_final_cov": 0.8977,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8732,
+        "std_per_seed_worst_stratum_cov": 0.0337,
+        "frac_seeds_below_0895": 0.6667,
         "mean_shortlist_size": 229.96,
         "j50_curve_mean": [
           0.51,
@@ -225,12 +278,12 @@
           0.5742
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0375,
+          0.0416,
+          0.0388,
+          0.0384,
+          0.0362,
           0.0371,
-          0.035,
-          0.0358,
-          0.0328
+          0.0339
         ],
         "cum_queried": [
           0,
@@ -243,7 +296,7 @@
       },
       "go_cbed": {
         "aussc_j50_mean": 0.5226,
-        "aussc_j50_std": 0.1559,
+        "aussc_j50_std": 0.1613,
         "aussc_kt50_mean": 0.3386,
         "final_j50_mean": 0.5362,
         "final_p50_2612_mean": 0.5387,
@@ -264,6 +317,9 @@
         },
         "worst_stratum_final_cov": 0.9044,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8798,
+        "std_per_seed_worst_stratum_cov": 0.0378,
+        "frac_seeds_below_0895": 0.6,
         "mean_shortlist_size": 231.02,
         "j50_curve_mean": [
           0.51,
@@ -274,12 +330,12 @@
           0.5362
         ],
         "j50_curve_se": [
-          0.0402,
           0.0416,
-          0.0415,
-          0.0408,
-          0.0398,
-          0.0385
+          0.0431,
+          0.043,
+          0.0422,
+          0.0411,
+          0.0399
         ],
         "cum_queried": [
           0,
@@ -292,7 +348,7 @@
       },
       "cefw_disc_amb": {
         "aussc_j50_mean": 0.5669,
-        "aussc_j50_std": 0.1513,
+        "aussc_j50_std": 0.1567,
         "aussc_kt50_mean": 0.3738,
         "final_j50_mean": 0.6176,
         "final_p50_2612_mean": 0.54,
@@ -313,6 +369,9 @@
         },
         "worst_stratum_final_cov": 0.8895,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8652,
+        "std_per_seed_worst_stratum_cov": 0.0376,
+        "frac_seeds_below_0895": 0.7333,
         "mean_shortlist_size": 225.7,
         "j50_curve_mean": [
           0.51,
@@ -323,12 +382,12 @@
           0.6176
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0391,
-          0.0387,
-          0.0419,
-          0.0376,
-          0.0382
+          0.0416,
+          0.0404,
+          0.04,
+          0.0434,
+          0.039,
+          0.0396
         ],
         "cum_queried": [
           0,
@@ -341,7 +400,7 @@
       },
       "cefw_ecsc_det": {
         "aussc_j50_mean": 0.5994,
-        "aussc_j50_std": 0.1491,
+        "aussc_j50_std": 0.1543,
         "aussc_kt50_mean": 0.3742,
         "final_j50_mean": 0.6701,
         "final_p50_2612_mean": 0.5347,
@@ -362,6 +421,9 @@
         },
         "worst_stratum_final_cov": 0.9003,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.873,
+        "std_per_seed_worst_stratum_cov": 0.0386,
+        "frac_seeds_below_0895": 0.6,
         "mean_shortlist_size": 229.0,
         "j50_curve_mean": [
           0.51,
@@ -372,12 +434,12 @@
           0.6701
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0382,
-          0.0397,
-          0.0394,
-          0.0377,
-          0.0378
+          0.0416,
+          0.0396,
+          0.0411,
+          0.0407,
+          0.0391,
+          0.0391
         ],
         "cum_queried": [
           0,
@@ -390,7 +452,7 @@
       },
       "cefw_ecsc_nodiv": {
         "aussc_j50_mean": 0.5957,
-        "aussc_j50_std": 0.1661,
+        "aussc_j50_std": 0.1719,
         "aussc_kt50_mean": 0.3759,
         "final_j50_mean": 0.6747,
         "final_p50_2612_mean": 0.5387,
@@ -411,6 +473,9 @@
         },
         "worst_stratum_final_cov": 0.9004,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8682,
+        "std_per_seed_worst_stratum_cov": 0.0438,
+        "frac_seeds_below_0895": 0.6667,
         "mean_shortlist_size": 228.99,
         "j50_curve_mean": [
           0.51,
@@ -421,12 +486,12 @@
           0.6747
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0409,
-          0.045,
-          0.0461,
-          0.0424,
-          0.0441
+          0.0416,
+          0.0423,
+          0.0466,
+          0.0477,
+          0.0439,
+          0.0456
         ],
         "cum_queried": [
           0,
@@ -439,7 +504,7 @@
       },
       "cefw_ecsc_raw_taucal": {
         "aussc_j50_mean": 0.5934,
-        "aussc_j50_std": 0.1581,
+        "aussc_j50_std": 0.1636,
         "aussc_kt50_mean": 0.3986,
         "final_j50_mean": 0.6803,
         "final_p50_2612_mean": 0.528,
@@ -460,6 +525,9 @@
         },
         "worst_stratum_final_cov": 0.8967,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8708,
+        "std_per_seed_worst_stratum_cov": 0.0378,
+        "frac_seeds_below_0895": 0.7333,
         "mean_shortlist_size": 228.63,
         "j50_curve_mean": [
           0.51,
@@ -470,12 +538,12 @@
           0.6803
         ],
         "j50_curve_se": [
+          0.0416,
           0.0402,
-          0.0388,
-          0.042,
-          0.0417,
-          0.0426,
-          0.0422
+          0.0435,
+          0.0431,
+          0.044,
+          0.0436
         ],
         "cum_queried": [
           0,
@@ -488,7 +556,7 @@
       },
       "cefw_canonical": {
         "aussc_j50_mean": 0.5915,
-        "aussc_j50_std": 0.1552,
+        "aussc_j50_std": 0.1606,
         "aussc_kt50_mean": 0.367,
         "final_j50_mean": 0.675,
         "final_p50_2612_mean": 0.5413,
@@ -509,6 +577,9 @@
         },
         "worst_stratum_final_cov": 0.8995,
         "worst_stratum_final_name": "CSA_covered_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8735,
+        "std_per_seed_worst_stratum_cov": 0.0374,
+        "frac_seeds_below_0895": 0.6667,
         "mean_shortlist_size": 228.67,
         "j50_curve_mean": [
           0.51,
@@ -519,12 +590,12 @@
           0.675
         ],
         "j50_curve_se": [
-          0.0402,
-          0.0332,
-          0.0413,
-          0.0457,
-          0.0411,
-          0.0423
+          0.0416,
+          0.0344,
+          0.0428,
+          0.0473,
+          0.0426,
+          0.0438
         ],
         "cum_queried": [
           0,
@@ -540,278 +611,386 @@
       "random": {
         "aussc_j50": {
           "mean_diff": 0.0635,
-          "ci95_lo": 0.046,
-          "ci95_hi": 0.0807,
+          "ci95_lo": 0.0459,
+          "ci95_hi": 0.0806,
+          "ci_method": "BCa",
           "wtl": "14/0/1",
-          "wilcoxon_p": 0.000122
+          "wilcoxon_p": 0.000122,
+          "wilcoxon_p_holm": 0.00732,
+          "wilcoxon_p_bh": 0.000545
         },
         "aussc_kt50": {
           "mean_diff": 0.0153,
-          "ci95_lo": -0.0106,
-          "ci95_hi": 0.037,
+          "ci95_lo": -0.0149,
+          "ci95_hi": 0.0344,
+          "ci_method": "BCa",
           "wtl": "12/0/3",
-          "wilcoxon_p": 0.106995
+          "wilcoxon_p": 0.106995,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.159444
         },
         "final_j50": {
           "mean_diff": 0.1375,
-          "ci95_lo": 0.1078,
-          "ci95_hi": 0.1663,
+          "ci95_lo": 0.108,
+          "ci95_hi": 0.1664,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "t50w": {
           "mean_diff": 0.052,
-          "ci95_lo": 0.0369,
-          "ci95_hi": 0.0653,
+          "ci95_lo": 0.0342,
+          "ci95_hi": 0.0636,
+          "ci_method": "BCa",
           "wtl": "14/0/1",
-          "wilcoxon_p": 0.000982
+          "wilcoxon_p": 0.000982,
+          "wilcoxon_p_holm": 0.050752,
+          "wilcoxon_p_bh": 0.002674
         }
       },
       "entropy": {
         "aussc_j50": {
           "mean_diff": 0.0408,
-          "ci95_lo": 0.0197,
-          "ci95_hi": 0.0596,
+          "ci95_lo": 0.0177,
+          "ci95_hi": 0.0581,
+          "ci_method": "BCa",
           "wtl": "13/0/2",
-          "wilcoxon_p": 0.003357
+          "wilcoxon_p": 0.003357,
+          "wilcoxon_p_holm": 0.147708,
+          "wilcoxon_p_bh": 0.007731
         },
         "aussc_kt50": {
           "mean_diff": 0.0265,
-          "ci95_lo": 0.0039,
-          "ci95_hi": 0.0504,
+          "ci95_lo": 0.0051,
+          "ci95_hi": 0.0519,
+          "ci_method": "BCa",
           "wtl": "8/0/7",
-          "wilcoxon_p": 0.135376
+          "wilcoxon_p": 0.135376,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.190529
         },
         "final_j50": {
           "mean_diff": 0.0679,
-          "ci95_lo": 0.0251,
-          "ci95_hi": 0.1072,
+          "ci95_lo": 0.0225,
+          "ci95_hi": 0.1051,
+          "ci_method": "BCa",
           "wtl": "12/0/3",
-          "wilcoxon_p": 0.006714
+          "wilcoxon_p": 0.006714,
+          "wilcoxon_p_holm": 0.288702,
+          "wilcoxon_p_bh": 0.015008
         },
         "t50w": {
           "mean_diff": 0.0249,
-          "ci95_lo": 0.0084,
-          "ci95_hi": 0.0418,
+          "ci95_lo": 0.0089,
+          "ci95_hi": 0.0422,
+          "ci_method": "BCa",
           "wtl": "11/1/3",
-          "wilcoxon_p": 0.01089
+          "wilcoxon_p": 0.01089,
+          "wilcoxon_p_holm": 0.41382,
+          "wilcoxon_p_bh": 0.021222
         }
       },
       "bald": {
         "aussc_j50": {
           "mean_diff": 0.0683,
-          "ci95_lo": 0.0488,
-          "ci95_hi": 0.0894,
+          "ci95_lo": 0.0494,
+          "ci95_hi": 0.0902,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "aussc_kt50": {
           "mean_diff": 0.0194,
-          "ci95_lo": -0.0084,
-          "ci95_hi": 0.0474,
+          "ci95_lo": -0.0086,
+          "ci95_hi": 0.0473,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.168823
+          "wilcoxon_p": 0.168823,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.206944
         },
         "final_j50": {
           "mean_diff": 0.1353,
-          "ci95_lo": 0.1065,
-          "ci95_hi": 0.1629,
+          "ci95_lo": 0.1051,
+          "ci95_hi": 0.1617,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 0.000653
+          "wilcoxon_p": 0.000653,
+          "wilcoxon_p_holm": 0.036936,
+          "wilcoxon_p_bh": 0.002068
         },
         "t50w": {
           "mean_diff": 0.0649,
-          "ci95_lo": 0.0449,
-          "ci95_hi": 0.084,
+          "ci95_lo": 0.0439,
+          "ci95_hi": 0.0827,
+          "ci_method": "BCa",
           "wtl": "14/1/0",
-          "wilcoxon_p": 0.000976
+          "wilcoxon_p": 0.000976,
+          "wilcoxon_p_holm": 0.050752,
+          "wilcoxon_p_bh": 0.002674
         }
       },
       "jepa": {
         "aussc_j50": {
           "mean_diff": 0.0504,
-          "ci95_lo": 0.0324,
-          "ci95_hi": 0.0675,
+          "ci95_lo": 0.0315,
+          "ci95_hi": 0.0666,
+          "ci_method": "BCa",
           "wtl": "13/0/2",
-          "wilcoxon_p": 0.000305
+          "wilcoxon_p": 0.000305,
+          "wilcoxon_p_holm": 0.01769,
+          "wilcoxon_p_bh": 0.00122
         },
         "aussc_kt50": {
           "mean_diff": 0.0148,
-          "ci95_lo": -0.0124,
-          "ci95_hi": 0.0376,
+          "ci95_lo": -0.0186,
+          "ci95_hi": 0.0345,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.135376
+          "wilcoxon_p": 0.135376,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.190529
         },
         "final_j50": {
           "mean_diff": 0.1009,
-          "ci95_lo": 0.0685,
-          "ci95_hi": 0.1312,
+          "ci95_lo": 0.0669,
+          "ci95_hi": 0.1294,
+          "ci_method": "BCa",
           "wtl": "13/1/1",
-          "wilcoxon_p": 0.001225
+          "wilcoxon_p": 0.001225,
+          "wilcoxon_p_holm": 0.0588,
+          "wilcoxon_p_bh": 0.00321
         },
         "t50w": {
           "mean_diff": 0.0502,
-          "ci95_lo": 0.0351,
-          "ci95_hi": 0.0649,
+          "ci95_lo": 0.0347,
+          "ci95_hi": 0.0644,
+          "ci_method": "BCa",
           "wtl": "14/0/1",
-          "wilcoxon_p": 0.000985
+          "wilcoxon_p": 0.000985,
+          "wilcoxon_p_holm": 0.050752,
+          "wilcoxon_p_bh": 0.002674
         }
       },
       "go_cbed": {
         "aussc_j50": {
           "mean_diff": 0.0688,
-          "ci95_lo": 0.0472,
-          "ci95_hi": 0.0894,
+          "ci95_lo": 0.0464,
+          "ci95_hi": 0.0888,
+          "ci_method": "BCa",
           "wtl": "14/0/1",
-          "wilcoxon_p": 0.000183
+          "wilcoxon_p": 0.000183,
+          "wilcoxon_p_holm": 0.010797,
+          "wilcoxon_p_bh": 0.000773
         },
         "aussc_kt50": {
           "mean_diff": 0.0284,
-          "ci95_lo": 0.0095,
-          "ci95_hi": 0.0473,
+          "ci95_lo": 0.0096,
+          "ci95_hi": 0.0474,
+          "ci_method": "BCa",
           "wtl": "12/0/3",
-          "wilcoxon_p": 0.018066
+          "wilcoxon_p": 0.018066,
+          "wilcoxon_p_holm": 0.63231,
+          "wilcoxon_p_bh": 0.032691
         },
         "final_j50": {
           "mean_diff": 0.1388,
           "ci95_lo": 0.1056,
-          "ci95_hi": 0.1707,
+          "ci95_hi": 0.1706,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "t50w": {
           "mean_diff": 0.0604,
-          "ci95_lo": 0.036,
-          "ci95_hi": 0.084,
+          "ci95_lo": 0.0347,
+          "ci95_hi": 0.0831,
+          "ci_method": "BCa",
           "wtl": "13/0/2",
-          "wilcoxon_p": 0.003137
+          "wilcoxon_p": 0.003137,
+          "wilcoxon_p_holm": 0.141165,
+          "wilcoxon_p_bh": 0.00745
         }
       },
       "cefw_disc_amb": {
         "aussc_j50": {
           "mean_diff": 0.0245,
-          "ci95_lo": 0.0094,
-          "ci95_hi": 0.0382,
+          "ci95_lo": 0.008,
+          "ci95_hi": 0.0369,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.015076
+          "wilcoxon_p": 0.015076,
+          "wilcoxon_p_holm": 0.542736,
+          "wilcoxon_p_bh": 0.027946
         },
         "aussc_kt50": {
           "mean_diff": -0.0068,
-          "ci95_lo": -0.0367,
-          "ci95_hi": 0.0222,
+          "ci95_lo": -0.0382,
+          "ci95_hi": 0.0206,
+          "ci_method": "BCa",
           "wtl": "6/0/9",
-          "wilcoxon_p": 0.803955
+          "wilcoxon_p": 0.803955,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.814674
         },
         "final_j50": {
           "mean_diff": 0.0574,
-          "ci95_lo": 0.0347,
-          "ci95_hi": 0.0789,
+          "ci95_lo": 0.0343,
+          "ci95_hi": 0.0784,
+          "ci_method": "BCa",
           "wtl": "11/3/1",
-          "wilcoxon_p": 0.002873
+          "wilcoxon_p": 0.002873,
+          "wilcoxon_p_holm": 0.132158,
+          "wilcoxon_p_bh": 0.007043
         },
         "t50w": {
           "mean_diff": 0.024,
-          "ci95_lo": 0.0098,
-          "ci95_hi": 0.0391,
+          "ci95_lo": 0.0107,
+          "ci95_hi": 0.0404,
+          "ci_method": "BCa",
           "wtl": "11/1/3",
-          "wilcoxon_p": 0.01433
+          "wilcoxon_p": 0.01433,
+          "wilcoxon_p_holm": 0.53021,
+          "wilcoxon_p_bh": 0.027227
         }
       },
       "cefw_ecsc_det": {
         "aussc_j50": {
           "mean_diff": -0.008,
-          "ci95_lo": -0.0192,
-          "ci95_hi": 0.0015,
+          "ci95_lo": -0.0211,
+          "ci95_hi": 0.0003,
+          "ci_method": "BCa",
           "wtl": "6/0/9",
-          "wilcoxon_p": 0.255893
+          "wilcoxon_p": 0.255893,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.304996
         },
         "aussc_kt50": {
           "mean_diff": -0.0072,
-          "ci95_lo": -0.0286,
-          "ci95_hi": 0.0136,
+          "ci95_lo": -0.0285,
+          "ci95_hi": 0.0138,
+          "ci_method": "BCa",
           "wtl": "7/0/8",
-          "wilcoxon_p": 0.477645
+          "wilcoxon_p": 0.477645,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.533839
         },
         "final_j50": {
           "mean_diff": 0.005,
-          "ci95_lo": -0.016,
-          "ci95_hi": 0.0242,
+          "ci95_lo": -0.017,
+          "ci95_hi": 0.0234,
+          "ci_method": "BCa",
           "wtl": "6/5/4",
-          "wilcoxon_p": 0.575062
+          "wilcoxon_p": 0.575062,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.633402
         },
         "t50w": {
           "mean_diff": 0.004,
-          "ci95_lo": -0.008,
-          "ci95_hi": 0.0156,
+          "ci95_lo": -0.0076,
+          "ci95_hi": 0.016,
+          "ci_method": "BCa",
           "wtl": "9/0/6",
-          "wilcoxon_p": 0.732649
+          "wilcoxon_p": 0.732649,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.75245
         }
       },
       "cefw_ecsc_nodiv": {
         "aussc_j50": {
           "mean_diff": -0.0042,
-          "ci95_lo": -0.0144,
-          "ci95_hi": 0.0064,
+          "ci95_lo": -0.0142,
+          "ci95_hi": 0.0066,
+          "ci_method": "BCa",
           "wtl": "6/0/9",
-          "wilcoxon_p": 0.421204
+          "wilcoxon_p": 0.421204,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.485023
         },
         "aussc_kt50": {
           "mean_diff": -0.0089,
-          "ci95_lo": -0.0211,
-          "ci95_hi": 0.0027,
+          "ci95_lo": -0.0219,
+          "ci95_hi": 0.0021,
+          "ci_method": "BCa",
           "wtl": "6/0/9",
-          "wilcoxon_p": 0.151428
+          "wilcoxon_p": 0.151428,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.201904
         },
         "final_j50": {
           "mean_diff": 0.0003,
-          "ci95_lo": -0.0145,
-          "ci95_hi": 0.0147,
+          "ci95_lo": -0.0146,
+          "ci95_hi": 0.0146,
+          "ci_method": "BCa",
           "wtl": "4/7/4",
-          "wilcoxon_p": 0.888638
+          "wilcoxon_p": 0.888638,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.888638
         },
         "t50w": {
           "mean_diff": 0.0031,
           "ci95_lo": -0.0049,
           "ci95_hi": 0.0116,
+          "ci_method": "BCa",
           "wtl": "6/4/5",
-          "wilcoxon_p": 0.373235
+          "wilcoxon_p": 0.373235,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.436398
         }
       },
       "cefw_ecsc_raw_taucal": {
         "aussc_j50": {
           "mean_diff": -0.002,
-          "ci95_lo": -0.0122,
-          "ci95_hi": 0.009,
+          "ci95_lo": -0.0118,
+          "ci95_hi": 0.0097,
+          "ci_method": "BCa",
           "wtl": "7/0/8",
-          "wilcoxon_p": 0.638672
+          "wilcoxon_p": 0.638672,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.682151
         },
         "aussc_kt50": {
           "mean_diff": -0.0316,
-          "ci95_lo": -0.0505,
+          "ci95_lo": -0.0504,
           "ci95_hi": -0.0122,
+          "ci_method": "BCa",
           "wtl": "3/0/12",
-          "wilcoxon_p": 0.008362
+          "wilcoxon_p": 0.008362,
+          "wilcoxon_p_holm": 0.33448,
+          "wilcoxon_p_bh": 0.017176
         },
         "final_j50": {
           "mean_diff": -0.0053,
-          "ci95_lo": -0.0231,
-          "ci95_hi": 0.0125,
+          "ci95_lo": -0.0227,
+          "ci95_hi": 0.0127,
+          "ci_method": "BCa",
           "wtl": "4/5/6",
-          "wilcoxon_p": 0.646248
+          "wilcoxon_p": 0.646248,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.682151
         },
         "t50w": {
           "mean_diff": -0.0053,
-          "ci95_lo": -0.0107,
-          "ci95_hi": -0.0004,
+          "ci95_lo": -0.0111,
+          "ci95_hi": -0.0005,
+          "ci_method": "BCa",
           "wtl": "4/3/8",
-          "wilcoxon_p": 0.09883
+          "wilcoxon_p": 0.09883,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.150222
         }
       }
     },
     "conformal_checks": {
-      "max_replay_err": 0.0,
+      "max_replay_err": 0.0572,
       "max_t_scorer_lac_cov_diff": 0.0,
-      "all_cal_age_eq_t": true,
+      "all_cal_age_eq_t": false,
       "ranking_invariance": {
         "max_top50_order_diffs": 0,
         "max_p50_abs_diff": 0.0
@@ -821,337 +1000,409 @@
       {
         "gamma": 1.0,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8954,
-        "final_cov": 0.8914,
-        "worst_stratum_final_cov": 0.8818,
-        "mean_shortlist_size": 219.42,
+        "marginal_cov": 0.8986,
+        "final_cov": 0.896,
+        "worst_stratum_final_cov": 0.8824,
+        "mean_per_seed_worst_stratum_cov": 0.8503,
+        "std_per_seed_worst_stratum_cov": 0.0295,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 222.62,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.8941,
-          "CSA_depleted_low_deg": 0.9028,
-          "CSA_covered_high_deg": 0.8884,
-          "CSA_covered_low_deg": 0.8818
+          "CSA_depleted_high_deg": 0.9039,
+          "CSA_depleted_low_deg": 0.9076,
+          "CSA_covered_high_deg": 0.8912,
+          "CSA_covered_low_deg": 0.8824
         }
       },
       {
         "gamma": 0.95,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8978,
-        "final_cov": 0.896,
-        "worst_stratum_final_cov": 0.8861,
-        "mean_shortlist_size": 222.36,
+        "marginal_cov": 0.8987,
+        "final_cov": 0.8966,
+        "worst_stratum_final_cov": 0.8814,
+        "mean_per_seed_worst_stratum_cov": 0.8456,
+        "std_per_seed_worst_stratum_cov": 0.0261,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 222.76,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.8979,
-          "CSA_depleted_low_deg": 0.9075,
-          "CSA_covered_high_deg": 0.894,
-          "CSA_covered_low_deg": 0.8861
+          "CSA_depleted_high_deg": 0.9087,
+          "CSA_depleted_low_deg": 0.9062,
+          "CSA_covered_high_deg": 0.8912,
+          "CSA_covered_low_deg": 0.8814
         }
       },
       {
         "gamma": 0.9,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8994,
-        "final_cov": 0.8994,
-        "worst_stratum_final_cov": 0.8861,
-        "mean_shortlist_size": 223.89,
+        "marginal_cov": 0.8985,
+        "final_cov": 0.8956,
+        "worst_stratum_final_cov": 0.883,
+        "mean_per_seed_worst_stratum_cov": 0.8433,
+        "std_per_seed_worst_stratum_cov": 0.0236,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 222.81,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9026,
-          "CSA_depleted_low_deg": 0.9126,
-          "CSA_covered_high_deg": 0.8983,
-          "CSA_covered_low_deg": 0.8861
+          "CSA_depleted_high_deg": 0.9079,
+          "CSA_depleted_low_deg": 0.9077,
+          "CSA_covered_high_deg": 0.8844,
+          "CSA_covered_low_deg": 0.883
         }
       },
       {
         "gamma": 0.85,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.9018,
-        "final_cov": 0.9057,
-        "worst_stratum_final_cov": 0.8928,
-        "mean_shortlist_size": 226.08,
+        "marginal_cov": 0.898,
+        "final_cov": 0.8941,
+        "worst_stratum_final_cov": 0.8836,
+        "mean_per_seed_worst_stratum_cov": 0.8375,
+        "std_per_seed_worst_stratum_cov": 0.0249,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 222.44,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9074,
-          "CSA_depleted_low_deg": 0.9171,
-          "CSA_covered_high_deg": 0.9081,
-          "CSA_covered_low_deg": 0.8928
+          "CSA_depleted_high_deg": 0.9025,
+          "CSA_depleted_low_deg": 0.9055,
+          "CSA_covered_high_deg": 0.8851,
+          "CSA_covered_low_deg": 0.8836
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.9047,
-        "final_cov": 0.9133,
-        "worst_stratum_final_cov": 0.8995,
-        "mean_shortlist_size": 228.67,
+        "marginal_cov": 0.8975,
+        "final_cov": 0.8929,
+        "worst_stratum_final_cov": 0.8825,
+        "mean_per_seed_worst_stratum_cov": 0.8361,
+        "std_per_seed_worst_stratum_cov": 0.0303,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 222.09,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9218,
-          "CSA_depleted_low_deg": 0.9221,
-          "CSA_covered_high_deg": 0.9123,
-          "CSA_covered_low_deg": 0.8995
+          "CSA_depleted_high_deg": 0.901,
+          "CSA_depleted_low_deg": 0.9019,
+          "CSA_covered_high_deg": 0.8825,
+          "CSA_covered_low_deg": 0.8863
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.9085,
-        "final_cov": 0.9236,
-        "worst_stratum_final_cov": 0.9167,
-        "mean_shortlist_size": 231.64,
+        "marginal_cov": 0.8969,
+        "final_cov": 0.8918,
+        "worst_stratum_final_cov": 0.8833,
+        "mean_per_seed_worst_stratum_cov": 0.8343,
+        "std_per_seed_worst_stratum_cov": 0.0282,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 221.67,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9234,
-          "CSA_depleted_low_deg": 0.9278,
-          "CSA_covered_high_deg": 0.9288,
-          "CSA_covered_low_deg": 0.9167
+          "CSA_depleted_high_deg": 0.8979,
+          "CSA_depleted_low_deg": 0.9019,
+          "CSA_covered_high_deg": 0.8833,
+          "CSA_covered_low_deg": 0.8842
         }
       },
       {
         "gamma": 1.0,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9094,
-        "final_cov": 0.9067,
-        "worst_stratum_final_cov": 0.8928,
-        "mean_shortlist_size": 233.37,
+        "marginal_cov": 0.9112,
+        "final_cov": 0.9097,
+        "worst_stratum_final_cov": 0.8975,
+        "mean_per_seed_worst_stratum_cov": 0.8653,
+        "std_per_seed_worst_stratum_cov": 0.028,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 234.72,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9074,
-          "CSA_depleted_low_deg": 0.92,
-          "CSA_covered_high_deg": 0.909,
-          "CSA_covered_low_deg": 0.8928
+          "CSA_depleted_high_deg": 0.9181,
+          "CSA_depleted_low_deg": 0.918,
+          "CSA_covered_high_deg": 0.9068,
+          "CSA_covered_low_deg": 0.8975
         }
       },
       {
         "gamma": 0.95,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9109,
-        "final_cov": 0.9097,
-        "worst_stratum_final_cov": 0.8957,
-        "mean_shortlist_size": 234.62,
+        "marginal_cov": 0.9119,
+        "final_cov": 0.9105,
+        "worst_stratum_final_cov": 0.9014,
+        "mean_per_seed_worst_stratum_cov": 0.8684,
+        "std_per_seed_worst_stratum_cov": 0.0317,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 234.97,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9142,
-          "CSA_depleted_low_deg": 0.9221,
-          "CSA_covered_high_deg": 0.909,
-          "CSA_covered_low_deg": 0.8957
+          "CSA_depleted_high_deg": 0.9182,
+          "CSA_depleted_low_deg": 0.9195,
+          "CSA_covered_high_deg": 0.9042,
+          "CSA_covered_low_deg": 0.9014
         }
       },
       {
         "gamma": 0.9,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9131,
-        "final_cov": 0.9137,
-        "worst_stratum_final_cov": 0.9002,
-        "mean_shortlist_size": 236.37,
+        "marginal_cov": 0.912,
+        "final_cov": 0.9097,
+        "worst_stratum_final_cov": 0.8996,
+        "mean_per_seed_worst_stratum_cov": 0.8671,
+        "std_per_seed_worst_stratum_cov": 0.0301,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 234.56,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9221,
-          "CSA_covered_high_deg": 0.9123,
-          "CSA_covered_low_deg": 0.9002
+          "CSA_depleted_high_deg": 0.9173,
+          "CSA_depleted_low_deg": 0.916,
+          "CSA_covered_high_deg": 0.9072,
+          "CSA_covered_low_deg": 0.8996
         }
       },
       {
         "gamma": 0.85,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.915,
-        "final_cov": 0.9172,
-        "worst_stratum_final_cov": 0.9045,
-        "mean_shortlist_size": 237.92,
+        "marginal_cov": 0.9124,
+        "final_cov": 0.909,
+        "worst_stratum_final_cov": 0.8995,
+        "mean_per_seed_worst_stratum_cov": 0.8618,
+        "std_per_seed_worst_stratum_cov": 0.0311,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 234.7,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9235,
-          "CSA_covered_high_deg": 0.9208,
+          "CSA_depleted_high_deg": 0.9158,
+          "CSA_depleted_low_deg": 0.9145,
+          "CSA_covered_high_deg": 0.9071,
+          "CSA_covered_low_deg": 0.8995
+        }
+      },
+      {
+        "gamma": 0.8,
+        "alpha_eff": 0.09,
+        "marginal_cov": 0.9116,
+        "final_cov": 0.9076,
+        "worst_stratum_final_cov": 0.9016,
+        "mean_per_seed_worst_stratum_cov": 0.8556,
+        "std_per_seed_worst_stratum_cov": 0.0319,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 234.29,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9102,
+          "CSA_depleted_low_deg": 0.9124,
+          "CSA_covered_high_deg": 0.9067,
+          "CSA_covered_low_deg": 0.9016
+        }
+      },
+      {
+        "gamma": 0.75,
+        "alpha_eff": 0.09,
+        "marginal_cov": 0.9111,
+        "final_cov": 0.9061,
+        "worst_stratum_final_cov": 0.9018,
+        "mean_per_seed_worst_stratum_cov": 0.847,
+        "std_per_seed_worst_stratum_cov": 0.0326,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 233.97,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9072,
+          "CSA_depleted_low_deg": 0.9132,
+          "CSA_covered_high_deg": 0.9027,
+          "CSA_covered_low_deg": 0.9018
+        }
+      },
+      {
+        "gamma": 1.0,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9163,
+        "final_cov": 0.9145,
+        "worst_stratum_final_cov": 0.9034,
+        "mean_per_seed_worst_stratum_cov": 0.8793,
+        "std_per_seed_worst_stratum_cov": 0.0293,
+        "frac_seeds_below_0895": 0.6667,
+        "mean_shortlist_size": 238.9,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9212,
+          "CSA_depleted_low_deg": 0.9187,
+          "CSA_covered_high_deg": 0.9163,
+          "CSA_covered_low_deg": 0.9034
+        }
+      },
+      {
+        "gamma": 0.95,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9168,
+        "final_cov": 0.915,
+        "worst_stratum_final_cov": 0.9055,
+        "mean_per_seed_worst_stratum_cov": 0.8754,
+        "std_per_seed_worst_stratum_cov": 0.0295,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 239.54,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9204,
+          "CSA_depleted_low_deg": 0.9224,
+          "CSA_covered_high_deg": 0.9131,
+          "CSA_covered_low_deg": 0.9055
+        }
+      },
+      {
+        "gamma": 0.9,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9169,
+        "final_cov": 0.9145,
+        "worst_stratum_final_cov": 0.9059,
+        "mean_per_seed_worst_stratum_cov": 0.8729,
+        "std_per_seed_worst_stratum_cov": 0.0279,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 239.4,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9197,
+          "CSA_depleted_low_deg": 0.9227,
+          "CSA_covered_high_deg": 0.9105,
+          "CSA_covered_low_deg": 0.9059
+        }
+      },
+      {
+        "gamma": 0.85,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9165,
+        "final_cov": 0.9133,
+        "worst_stratum_final_cov": 0.9045,
+        "mean_per_seed_worst_stratum_cov": 0.8703,
+        "std_per_seed_worst_stratum_cov": 0.0272,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 239.13,
+        "final_strata_mean": {
+          "CSA_depleted_high_deg": 0.9173,
+          "CSA_depleted_low_deg": 0.9227,
+          "CSA_covered_high_deg": 0.9097,
           "CSA_covered_low_deg": 0.9045
         }
       },
       {
         "gamma": 0.8,
-        "alpha_eff": 0.09,
-        "marginal_cov": 0.9175,
-        "final_cov": 0.9249,
-        "worst_stratum_final_cov": 0.9182,
-        "mean_shortlist_size": 239.76,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.917,
+        "final_cov": 0.9139,
+        "worst_stratum_final_cov": 0.907,
+        "mean_per_seed_worst_stratum_cov": 0.8665,
+        "std_per_seed_worst_stratum_cov": 0.0304,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 239.74,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9241,
-          "CSA_depleted_low_deg": 0.9301,
-          "CSA_covered_high_deg": 0.9297,
-          "CSA_covered_low_deg": 0.9182
+          "CSA_depleted_high_deg": 0.9165,
+          "CSA_depleted_low_deg": 0.9225,
+          "CSA_covered_high_deg": 0.9103,
+          "CSA_covered_low_deg": 0.907
         }
       },
       {
         "gamma": 0.75,
-        "alpha_eff": 0.09,
-        "marginal_cov": 0.922,
-        "final_cov": 0.9373,
-        "worst_stratum_final_cov": 0.9311,
-        "mean_shortlist_size": 243.47,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9171,
+        "final_cov": 0.912,
+        "worst_stratum_final_cov": 0.9059,
+        "mean_per_seed_worst_stratum_cov": 0.8585,
+        "std_per_seed_worst_stratum_cov": 0.0352,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 239.47,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9311,
-          "CSA_depleted_low_deg": 0.9425,
-          "CSA_covered_high_deg": 0.9448,
-          "CSA_covered_low_deg": 0.9329
+          "CSA_depleted_high_deg": 0.9125,
+          "CSA_depleted_low_deg": 0.9203,
+          "CSA_covered_high_deg": 0.9059,
+          "CSA_covered_low_deg": 0.9092
         }
       },
       {
         "gamma": 1.0,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9164,
-        "final_cov": 0.9137,
-        "worst_stratum_final_cov": 0.9002,
-        "mean_shortlist_size": 239.02,
+        "alpha_eff": 0.08,
+        "marginal_cov": 0.9216,
+        "final_cov": 0.921,
+        "worst_stratum_final_cov": 0.9139,
+        "mean_per_seed_worst_stratum_cov": 0.8867,
+        "std_per_seed_worst_stratum_cov": 0.0306,
+        "frac_seeds_below_0895": 0.6,
+        "mean_shortlist_size": 244.3,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9221,
-          "CSA_covered_high_deg": 0.9123,
-          "CSA_covered_low_deg": 0.9002
+          "CSA_depleted_high_deg": 0.9228,
+          "CSA_depleted_low_deg": 0.9271,
+          "CSA_covered_high_deg": 0.921,
+          "CSA_covered_low_deg": 0.9139
         }
       },
       {
         "gamma": 0.95,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9169,
-        "final_cov": 0.915,
-        "worst_stratum_final_cov": 0.9031,
-        "mean_shortlist_size": 239.77,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9221,
-          "CSA_covered_high_deg": 0.9147,
-          "CSA_covered_low_deg": 0.9031
-        }
-      },
-      {
-        "gamma": 0.9,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9188,
-        "final_cov": 0.9213,
-        "worst_stratum_final_cov": 0.9159,
-        "mean_shortlist_size": 241.03,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9263,
-          "CSA_covered_high_deg": 0.9225,
-          "CSA_covered_low_deg": 0.9159
-        }
-      },
-      {
-        "gamma": 0.85,
-        "alpha_eff": 0.085,
+        "alpha_eff": 0.08,
         "marginal_cov": 0.9212,
-        "final_cov": 0.9248,
-        "worst_stratum_final_cov": 0.9182,
-        "mean_shortlist_size": 242.62,
+        "final_cov": 0.9196,
+        "worst_stratum_final_cov": 0.9131,
+        "mean_per_seed_worst_stratum_cov": 0.884,
+        "std_per_seed_worst_stratum_cov": 0.0303,
+        "frac_seeds_below_0895": 0.6,
+        "mean_shortlist_size": 243.96,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9241,
-          "CSA_depleted_low_deg": 0.9301,
-          "CSA_covered_high_deg": 0.9288,
-          "CSA_covered_low_deg": 0.9182
-        }
-      },
-      {
-        "gamma": 0.8,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9238,
-        "final_cov": 0.932,
-        "worst_stratum_final_cov": 0.9252,
-        "mean_shortlist_size": 245.11,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9296,
-          "CSA_depleted_low_deg": 0.9377,
-          "CSA_covered_high_deg": 0.9377,
-          "CSA_covered_low_deg": 0.9252
-        }
-      },
-      {
-        "gamma": 0.75,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.928,
-        "final_cov": 0.9444,
-        "worst_stratum_final_cov": 0.9378,
-        "mean_shortlist_size": 248.88,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9435,
-          "CSA_depleted_low_deg": 0.9496,
-          "CSA_covered_high_deg": 0.9481,
-          "CSA_covered_low_deg": 0.9378
-        }
-      },
-      {
-        "gamma": 1.0,
-        "alpha_eff": 0.08,
-        "marginal_cov": 0.9237,
-        "final_cov": 0.9211,
-        "worst_stratum_final_cov": 0.9159,
-        "mean_shortlist_size": 243.82,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9256,
-          "CSA_covered_high_deg": 0.9225,
-          "CSA_covered_low_deg": 0.9159
-        }
-      },
-      {
-        "gamma": 0.95,
-        "alpha_eff": 0.08,
-        "marginal_cov": 0.9246,
-        "final_cov": 0.9234,
-        "worst_stratum_final_cov": 0.9167,
-        "mean_shortlist_size": 244.46,
-        "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9225,
-          "CSA_depleted_low_deg": 0.9285,
-          "CSA_covered_high_deg": 0.928,
-          "CSA_covered_low_deg": 0.9167
+          "CSA_depleted_high_deg": 0.9212,
+          "CSA_depleted_low_deg": 0.924,
+          "CSA_covered_high_deg": 0.9212,
+          "CSA_covered_low_deg": 0.9131
         }
       },
       {
         "gamma": 0.9,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9257,
-        "final_cov": 0.9253,
-        "worst_stratum_final_cov": 0.9195,
-        "mean_shortlist_size": 245.64,
+        "marginal_cov": 0.9211,
+        "final_cov": 0.9194,
+        "worst_stratum_final_cov": 0.9132,
+        "mean_per_seed_worst_stratum_cov": 0.8795,
+        "std_per_seed_worst_stratum_cov": 0.0308,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 244.01,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9241,
-          "CSA_depleted_low_deg": 0.9301,
-          "CSA_covered_high_deg": 0.9297,
-          "CSA_covered_low_deg": 0.9195
+          "CSA_depleted_high_deg": 0.9219,
+          "CSA_depleted_low_deg": 0.9261,
+          "CSA_covered_high_deg": 0.9168,
+          "CSA_covered_low_deg": 0.9132
         }
       },
       {
         "gamma": 0.85,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9277,
-        "final_cov": 0.931,
-        "worst_stratum_final_cov": 0.9245,
-        "mean_shortlist_size": 247.59,
+        "marginal_cov": 0.9216,
+        "final_cov": 0.9213,
+        "worst_stratum_final_cov": 0.9151,
+        "mean_per_seed_worst_stratum_cov": 0.8773,
+        "std_per_seed_worst_stratum_cov": 0.0306,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 244.29,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9296,
-          "CSA_depleted_low_deg": 0.9377,
-          "CSA_covered_high_deg": 0.9345,
-          "CSA_covered_low_deg": 0.9245
+          "CSA_depleted_high_deg": 0.922,
+          "CSA_depleted_low_deg": 0.9269,
+          "CSA_covered_high_deg": 0.9221,
+          "CSA_covered_low_deg": 0.9151
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9311,
-        "final_cov": 0.9419,
-        "worst_stratum_final_cov": 0.9358,
-        "mean_shortlist_size": 250.94,
+        "marginal_cov": 0.9221,
+        "final_cov": 0.9204,
+        "worst_stratum_final_cov": 0.915,
+        "mean_per_seed_worst_stratum_cov": 0.8757,
+        "std_per_seed_worst_stratum_cov": 0.0316,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 244.59,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9379,
-          "CSA_depleted_low_deg": 0.9489,
-          "CSA_covered_high_deg": 0.9464,
-          "CSA_covered_low_deg": 0.9358
+          "CSA_depleted_high_deg": 0.9211,
+          "CSA_depleted_low_deg": 0.9248,
+          "CSA_covered_high_deg": 0.9213,
+          "CSA_covered_low_deg": 0.915
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.935,
-        "final_cov": 0.951,
-        "worst_stratum_final_cov": 0.9455,
-        "mean_shortlist_size": 255.06,
+        "marginal_cov": 0.9221,
+        "final_cov": 0.9198,
+        "worst_stratum_final_cov": 0.9154,
+        "mean_per_seed_worst_stratum_cov": 0.8708,
+        "std_per_seed_worst_stratum_cov": 0.0341,
+        "frac_seeds_below_0895": 0.7333,
+        "mean_shortlist_size": 244.81,
         "final_strata_mean": {
-          "CSA_depleted_high_deg": 0.9513,
-          "CSA_depleted_low_deg": 0.9556,
-          "CSA_covered_high_deg": 0.9531,
-          "CSA_covered_low_deg": 0.9455
+          "CSA_depleted_high_deg": 0.9195,
+          "CSA_depleted_low_deg": 0.9257,
+          "CSA_covered_high_deg": 0.9188,
+          "CSA_covered_low_deg": 0.9154
         }
       }
     ]
@@ -1174,7 +1425,7 @@
       "val_auroc_mean": 0.6367,
       "obs_val_nn_auc_mean": 0.7713,
       "T_out_loto_mean": 3.8346,
-      "T_out_loto_std": 0.2062,
+      "T_out_loto_std": 0.2134,
       "loto_nn_auc_mean": 0.6841,
       "u0_ece_nn_raw_mean": 0.1751,
       "u0_ece_nn_Tout_mean": 0.1107,
@@ -1185,19 +1436,60 @@
       "delta_r10_ratio": 5.63,
       "delta_r10_vs_jepa": {
         "mean_diff": 0.8181,
-        "ci95_lo": 0.8009,
-        "ci95_hi": 0.8352,
+        "ci95_lo": 0.8005,
+        "ci95_hi": 0.8347,
+        "ci_method": "BCa",
         "wtl": "15/0/0",
-        "wilcoxon_p": 6.1e-05
+        "wilcoxon_p": 6.1e-05,
+        "wilcoxon_p_holm": 0.004636,
+        "wilcoxon_p_bh": 0.00029
       },
       "ens_rho_mean": 0.8748,
       "jepa_rho_mean": 0.3168,
       "rho_vs_jepa": {
         "mean_diff": 0.558,
-        "ci95_lo": 0.4924,
-        "ci95_hi": 0.6199,
+        "ci95_lo": 0.4862,
+        "ci95_hi": 0.6152,
+        "ci_method": "BCa",
         "wtl": "15/0/0",
-        "wilcoxon_p": 6.1e-05
+        "wilcoxon_p": 6.1e-05,
+        "wilcoxon_p_holm": 0.004636,
+        "wilcoxon_p_bh": 0.00029
+      },
+      "ens_rho_expected_mean": 0.4062,
+      "jepa_rho_expected_mean": null,
+      "rho_expected_vs_jepa": null,
+      "oracle_conditioned": {
+        "ens_delta_r10_mean": 0.995,
+        "jepa_delta_r10_mean": 0.1769,
+        "delta_r10_ratio": 5.63,
+        "delta_r10_vs_jepa": {
+          "mean_diff": 0.8181,
+          "ci95_lo": 0.8005,
+          "ci95_hi": 0.8347,
+          "ci_method": "BCa",
+          "wtl": "15/0/0",
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
+        },
+        "ens_rho_mean": 0.8748,
+        "jepa_rho_mean": 0.3168,
+        "rho_vs_jepa": {
+          "mean_diff": 0.558,
+          "ci95_lo": 0.4862,
+          "ci95_hi": 0.6152,
+          "ci_method": "BCa",
+          "wtl": "15/0/0",
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
+        }
+      },
+      "outcome_blind": {
+        "ens_rho_expected_mean": 0.4062,
+        "jepa_rho_expected_mean": null,
+        "rho_expected_vs_jepa": null
       },
       "ens_rmse_mean": 0.0939,
       "det_rmse_mean": 0.1078,
@@ -1209,7 +1501,7 @@
     "policy_aggregate": {
       "random": {
         "aussc_j50_mean": 0.6786,
-        "aussc_j50_std": 0.1428,
+        "aussc_j50_std": 0.1478,
         "aussc_kt50_mean": 0.5306,
         "final_j50_mean": 0.7378,
         "final_p50_2612_mean": 0.532,
@@ -1230,6 +1522,9 @@
         },
         "worst_stratum_final_cov": 0.8974,
         "worst_stratum_final_name": "scarce_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8638,
+        "std_per_seed_worst_stratum_cov": 0.0256,
+        "frac_seeds_below_0895": 0.8667,
         "mean_shortlist_size": 229.32,
         "j50_curve_mean": [
           0.6179,
@@ -1240,12 +1535,12 @@
           0.7378
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0399,
-          0.0386,
-          0.035,
-          0.0361,
-          0.0336
+          0.0418,
+          0.0413,
+          0.04,
+          0.0363,
+          0.0374,
+          0.0348
         ],
         "cum_queried": [
           0,
@@ -1258,7 +1553,7 @@
       },
       "entropy": {
         "aussc_j50_mean": 0.8023,
-        "aussc_j50_std": 0.1148,
+        "aussc_j50_std": 0.1188,
         "aussc_kt50_mean": 0.71,
         "final_j50_mean": 0.9426,
         "final_p50_2612_mean": 0.5347,
@@ -1279,6 +1574,9 @@
         },
         "worst_stratum_final_cov": 0.8824,
         "worst_stratum_final_name": "scarce_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8385,
+        "std_per_seed_worst_stratum_cov": 0.0376,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.5,
         "j50_curve_mean": [
           0.6179,
@@ -1289,12 +1587,12 @@
           0.9426
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0371,
-          0.0388,
-          0.0336,
-          0.0224,
-          0.0161
+          0.0418,
+          0.0384,
+          0.0402,
+          0.0348,
+          0.0232,
+          0.0166
         ],
         "cum_queried": [
           0,
@@ -1307,7 +1605,7 @@
       },
       "bald": {
         "aussc_j50_mean": 0.6528,
-        "aussc_j50_std": 0.1577,
+        "aussc_j50_std": 0.1632,
         "aussc_kt50_mean": 0.5291,
         "final_j50_mean": 0.6989,
         "final_p50_2612_mean": 0.5387,
@@ -1328,6 +1626,9 @@
         },
         "worst_stratum_final_cov": 0.9051,
         "worst_stratum_final_name": "scarce_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8652,
+        "std_per_seed_worst_stratum_cov": 0.0217,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 231.51,
         "j50_curve_mean": [
           0.6179,
@@ -1338,12 +1639,12 @@
           0.6989
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0431,
-          0.0423,
-          0.0415,
-          0.0397,
-          0.039
+          0.0418,
+          0.0446,
+          0.0438,
+          0.0429,
+          0.0411,
+          0.0403
         ],
         "cum_queried": [
           0,
@@ -1356,7 +1657,7 @@
       },
       "jepa": {
         "aussc_j50_mean": 0.6642,
-        "aussc_j50_std": 0.1353,
+        "aussc_j50_std": 0.1401,
         "aussc_kt50_mean": 0.5361,
         "final_j50_mean": 0.7121,
         "final_p50_2612_mean": 0.5307,
@@ -1377,6 +1678,9 @@
         },
         "worst_stratum_final_cov": 0.8995,
         "worst_stratum_final_name": "scarce_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8633,
+        "std_per_seed_worst_stratum_cov": 0.0319,
+        "frac_seeds_below_0895": 0.8,
         "mean_shortlist_size": 229.22,
         "j50_curve_mean": [
           0.6179,
@@ -1387,12 +1691,12 @@
           0.7121
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0394,
-          0.0379,
-          0.0334,
-          0.0327,
-          0.0292
+          0.0418,
+          0.0408,
+          0.0392,
+          0.0346,
+          0.0339,
+          0.0302
         ],
         "cum_queried": [
           0,
@@ -1405,7 +1709,7 @@
       },
       "go_cbed": {
         "aussc_j50_mean": 0.6864,
-        "aussc_j50_std": 0.1506,
+        "aussc_j50_std": 0.1558,
         "aussc_kt50_mean": 0.5625,
         "final_j50_mean": 0.7487,
         "final_p50_2612_mean": 0.5413,
@@ -1426,6 +1730,9 @@
         },
         "worst_stratum_final_cov": 0.9001,
         "worst_stratum_final_name": "scarce_low_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8612,
+        "std_per_seed_worst_stratum_cov": 0.0293,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 231.31,
         "j50_curve_mean": [
           0.6179,
@@ -1436,12 +1743,12 @@
           0.7487
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0396,
-          0.0412,
-          0.0381,
-          0.0404,
-          0.0381
+          0.0418,
+          0.041,
+          0.0427,
+          0.0395,
+          0.0418,
+          0.0394
         ],
         "cum_queried": [
           0,
@@ -1454,7 +1761,7 @@
       },
       "cefw_disc_amb": {
         "aussc_j50_mean": 0.7398,
-        "aussc_j50_std": 0.1395,
+        "aussc_j50_std": 0.1444,
         "aussc_kt50_mean": 0.6288,
         "final_j50_mean": 0.8418,
         "final_p50_2612_mean": 0.5347,
@@ -1475,6 +1782,9 @@
         },
         "worst_stratum_final_cov": 0.8951,
         "worst_stratum_final_name": "cov_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8515,
+        "std_per_seed_worst_stratum_cov": 0.0376,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.02,
         "j50_curve_mean": [
           0.6179,
@@ -1485,12 +1795,12 @@
           0.8418
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0401,
-          0.0392,
-          0.0365,
-          0.0346,
-          0.0306
+          0.0418,
+          0.0415,
+          0.0406,
+          0.0378,
+          0.0358,
+          0.0316
         ],
         "cum_queried": [
           0,
@@ -1503,7 +1813,7 @@
       },
       "cefw_ecsc_det": {
         "aussc_j50_mean": 0.8034,
-        "aussc_j50_std": 0.108,
+        "aussc_j50_std": 0.1118,
         "aussc_kt50_mean": 0.7345,
         "final_j50_mean": 0.95,
         "final_p50_2612_mean": 0.532,
@@ -1524,6 +1834,9 @@
         },
         "worst_stratum_final_cov": 0.887,
         "worst_stratum_final_name": "scarce_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8416,
+        "std_per_seed_worst_stratum_cov": 0.0354,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.71,
         "j50_curve_mean": [
           0.6179,
@@ -1534,12 +1847,12 @@
           0.95
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0369,
-          0.0375,
-          0.0256,
-          0.0233,
-          0.0155
+          0.0418,
+          0.0382,
+          0.0388,
+          0.0265,
+          0.0242,
+          0.0161
         ],
         "cum_queried": [
           0,
@@ -1552,7 +1865,7 @@
       },
       "cefw_ecsc_nodiv": {
         "aussc_j50_mean": 0.8071,
-        "aussc_j50_std": 0.121,
+        "aussc_j50_std": 0.1253,
         "aussc_kt50_mean": 0.7369,
         "final_j50_mean": 0.9479,
         "final_p50_2612_mean": 0.5293,
@@ -1573,6 +1886,9 @@
         },
         "worst_stratum_final_cov": 0.8842,
         "worst_stratum_final_name": "scarce_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8427,
+        "std_per_seed_worst_stratum_cov": 0.0358,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.67,
         "j50_curve_mean": [
           0.6179,
@@ -1583,12 +1899,12 @@
           0.9479
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0445,
-          0.0407,
-          0.034,
-          0.0233,
-          0.0171
+          0.0418,
+          0.0461,
+          0.0421,
+          0.0352,
+          0.0241,
+          0.0177
         ],
         "cum_queried": [
           0,
@@ -1601,7 +1917,7 @@
       },
       "cefw_ecsc_raw_taucal": {
         "aussc_j50_mean": 0.807,
-        "aussc_j50_std": 0.1125,
+        "aussc_j50_std": 0.1164,
         "aussc_kt50_mean": 0.7378,
         "final_j50_mean": 0.9361,
         "final_p50_2612_mean": 0.5307,
@@ -1622,6 +1938,9 @@
         },
         "worst_stratum_final_cov": 0.8825,
         "worst_stratum_final_name": "scarce_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8427,
+        "std_per_seed_worst_stratum_cov": 0.0373,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.51,
         "j50_curve_mean": [
           0.6179,
@@ -1632,12 +1951,12 @@
           0.9361
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0411,
-          0.0361,
-          0.0284,
-          0.0226,
-          0.0194
+          0.0418,
+          0.0425,
+          0.0373,
+          0.0293,
+          0.0234,
+          0.0201
         ],
         "cum_queried": [
           0,
@@ -1650,7 +1969,7 @@
       },
       "cefw_canonical": {
         "aussc_j50_mean": 0.8161,
-        "aussc_j50_std": 0.1101,
+        "aussc_j50_std": 0.114,
         "aussc_kt50_mean": 0.747,
         "final_j50_mean": 0.9504,
         "final_p50_2612_mean": 0.5293,
@@ -1671,6 +1990,9 @@
         },
         "worst_stratum_final_cov": 0.8847,
         "worst_stratum_final_name": "scarce_high_deg",
+        "mean_per_seed_worst_stratum_cov": 0.8417,
+        "std_per_seed_worst_stratum_cov": 0.0391,
+        "frac_seeds_below_0895": 0.9333,
         "mean_shortlist_size": 226.79,
         "j50_curve_mean": [
           0.6179,
@@ -1681,12 +2003,12 @@
           0.9504
         ],
         "j50_curve_se": [
-          0.0404,
-          0.0394,
-          0.0385,
-          0.0284,
-          0.0214,
-          0.0171
+          0.0418,
+          0.0407,
+          0.0399,
+          0.0294,
+          0.0222,
+          0.0177
         ],
         "cum_queried": [
           0,
@@ -1702,278 +2024,386 @@
       "random": {
         "aussc_j50": {
           "mean_diff": 0.1375,
-          "ci95_lo": 0.1107,
-          "ci95_hi": 0.1683,
+          "ci95_lo": 0.1132,
+          "ci95_hi": 0.1726,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "aussc_kt50": {
           "mean_diff": 0.2164,
-          "ci95_lo": 0.173,
-          "ci95_hi": 0.266,
+          "ci95_lo": 0.1771,
+          "ci95_hi": 0.2715,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "final_j50": {
           "mean_diff": 0.2126,
-          "ci95_lo": 0.1556,
-          "ci95_hi": 0.2723,
+          "ci95_lo": 0.1568,
+          "ci95_hi": 0.2737,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 0.000648
+          "wilcoxon_p": 0.000648,
+          "wilcoxon_p_holm": 0.036936,
+          "wilcoxon_p_bh": 0.002068
         },
         "t50w": {
           "mean_diff": 0.008,
-          "ci95_lo": 0.0035,
+          "ci95_lo": 0.0036,
           "ci95_hi": 0.0129,
+          "ci_method": "BCa",
           "wtl": "9/5/1",
-          "wilcoxon_p": 0.00907
+          "wilcoxon_p": 0.00907,
+          "wilcoxon_p_holm": 0.35373,
+          "wilcoxon_p_bh": 0.01814
         }
       },
       "entropy": {
         "aussc_j50": {
           "mean_diff": 0.0138,
-          "ci95_lo": 0.0008,
-          "ci95_hi": 0.0273,
+          "ci95_lo": 0.0011,
+          "ci95_hi": 0.0277,
+          "ci_method": "BCa",
           "wtl": "10/1/4",
-          "wilcoxon_p": 0.064039
+          "wilcoxon_p": 0.064039,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.101395
         },
         "aussc_kt50": {
           "mean_diff": 0.037,
-          "ci95_lo": 0.0095,
-          "ci95_hi": 0.0662,
+          "ci95_lo": 0.0105,
+          "ci95_hi": 0.0675,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.047913
+          "wilcoxon_p": 0.047913,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.079161
         },
         "final_j50": {
           "mean_diff": 0.0079,
-          "ci95_lo": -0.0034,
-          "ci95_hi": 0.0204,
+          "ci95_lo": -0.0016,
+          "ci95_hi": 0.0246,
+          "ci_method": "BCa",
           "wtl": "3/11/1",
-          "wilcoxon_p": 0.144127
+          "wilcoxon_p": 0.144127,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.199157
         },
         "t50w": {
           "mean_diff": 0.0009,
           "ci95_lo": -0.0009,
-          "ci95_hi": 0.0027,
+          "ci95_hi": 0.0022,
+          "ci_method": "BCa",
           "wtl": "3/11/1",
-          "wilcoxon_p": 0.449692
+          "wilcoxon_p": 0.449692,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.510098
         }
       },
       "bald": {
         "aussc_j50": {
           "mean_diff": 0.1633,
-          "ci95_lo": 0.1279,
-          "ci95_hi": 0.2015,
+          "ci95_lo": 0.1294,
+          "ci95_hi": 0.2041,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "aussc_kt50": {
           "mean_diff": 0.2179,
-          "ci95_lo": 0.1591,
-          "ci95_hi": 0.2795,
+          "ci95_lo": 0.16,
+          "ci95_hi": 0.2802,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "final_j50": {
           "mean_diff": 0.2516,
-          "ci95_lo": 0.1844,
-          "ci95_hi": 0.3227,
+          "ci95_lo": 0.1867,
+          "ci95_hi": 0.3258,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 0.000653
+          "wilcoxon_p": 0.000653,
+          "wilcoxon_p_holm": 0.036936,
+          "wilcoxon_p_bh": 0.002068
         },
         "t50w": {
           "mean_diff": 0.0058,
-          "ci95_lo": 0.0027,
-          "ci95_hi": 0.0098,
+          "ci95_lo": 0.0031,
+          "ci95_hi": 0.0108,
+          "ci_method": "BCa",
           "wtl": "9/6/0",
-          "wilcoxon_p": 0.006956
+          "wilcoxon_p": 0.006956,
+          "wilcoxon_p_holm": 0.292152,
+          "wilcoxon_p_bh": 0.015104
         }
       },
       "jepa": {
         "aussc_j50": {
           "mean_diff": 0.1519,
-          "ci95_lo": 0.1212,
-          "ci95_hi": 0.1859,
+          "ci95_lo": 0.1229,
+          "ci95_hi": 0.1888,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 0.000653
+          "wilcoxon_p": 0.000653,
+          "wilcoxon_p_holm": 0.036936,
+          "wilcoxon_p_bh": 0.002068
         },
         "aussc_kt50": {
           "mean_diff": 0.2109,
-          "ci95_lo": 0.1687,
-          "ci95_hi": 0.2577,
+          "ci95_lo": 0.1708,
+          "ci95_hi": 0.2608,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "final_j50": {
           "mean_diff": 0.2383,
-          "ci95_lo": 0.1852,
-          "ci95_hi": 0.2976,
+          "ci95_lo": 0.1883,
+          "ci95_hi": 0.3016,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 0.000653
+          "wilcoxon_p": 0.000653,
+          "wilcoxon_p_holm": 0.036936,
+          "wilcoxon_p_bh": 0.002068
         },
         "t50w": {
           "mean_diff": 0.0075,
-          "ci95_lo": 0.0022,
-          "ci95_hi": 0.0129,
+          "ci95_lo": 0.0026,
+          "ci95_hi": 0.0133,
+          "ci_method": "BCa",
           "wtl": "9/5/1",
-          "wilcoxon_p": 0.035928
+          "wilcoxon_p": 0.035928,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.063501
         }
       },
       "go_cbed": {
         "aussc_j50": {
           "mean_diff": 0.1297,
-          "ci95_lo": 0.0977,
-          "ci95_hi": 0.1647,
+          "ci95_lo": 0.0998,
+          "ci95_hi": 0.1682,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "aussc_kt50": {
           "mean_diff": 0.1845,
-          "ci95_lo": 0.1332,
-          "ci95_hi": 0.2386,
+          "ci95_lo": 0.1355,
+          "ci95_hi": 0.2414,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "final_j50": {
           "mean_diff": 0.2017,
-          "ci95_lo": 0.1401,
-          "ci95_hi": 0.268,
+          "ci95_lo": 0.1436,
+          "ci95_hi": 0.2733,
+          "ci_method": "BCa",
           "wtl": "14/1/0",
-          "wilcoxon_p": 0.000979
+          "wilcoxon_p": 0.000979,
+          "wilcoxon_p_holm": 0.050752,
+          "wilcoxon_p_bh": 0.002674
         },
         "t50w": {
           "mean_diff": 0.0053,
-          "ci95_lo": 0.0013,
-          "ci95_hi": 0.0098,
+          "ci95_lo": 0.0018,
+          "ci95_hi": 0.0102,
+          "ci_method": "BCa",
           "wtl": "7/7/1",
-          "wilcoxon_p": 0.05778
+          "wilcoxon_p": 0.05778,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.093431
         }
       },
       "cefw_disc_amb": {
         "aussc_j50": {
           "mean_diff": 0.0763,
-          "ci95_lo": 0.0536,
-          "ci95_hi": 0.1023,
+          "ci95_lo": 0.0561,
+          "ci95_hi": 0.1065,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "aussc_kt50": {
           "mean_diff": 0.1182,
-          "ci95_lo": 0.0775,
-          "ci95_hi": 0.1625,
+          "ci95_lo": 0.0788,
+          "ci95_hi": 0.1649,
+          "ci_method": "BCa",
           "wtl": "15/0/0",
-          "wilcoxon_p": 6.1e-05
+          "wilcoxon_p": 6.1e-05,
+          "wilcoxon_p_holm": 0.004636,
+          "wilcoxon_p_bh": 0.00029
         },
         "final_j50": {
           "mean_diff": 0.1087,
-          "ci95_lo": 0.0657,
-          "ci95_hi": 0.1533,
+          "ci95_lo": 0.0668,
+          "ci95_hi": 0.1542,
+          "ci_method": "BCa",
           "wtl": "12/3/0",
-          "wilcoxon_p": 0.002218
+          "wilcoxon_p": 0.002218,
+          "wilcoxon_p_holm": 0.104246,
+          "wilcoxon_p_bh": 0.005619
         },
         "t50w": {
           "mean_diff": 0.0071,
-          "ci95_lo": 0.0031,
-          "ci95_hi": 0.012,
+          "ci95_lo": 0.0036,
+          "ci95_hi": 0.0137,
+          "ci_method": "BCa",
           "wtl": "9/6/0",
-          "wilcoxon_p": 0.007264
+          "wilcoxon_p": 0.007264,
+          "wilcoxon_p_holm": 0.297824,
+          "wilcoxon_p_bh": 0.015335
         }
       },
       "cefw_ecsc_det": {
         "aussc_j50": {
           "mean_diff": 0.0127,
-          "ci95_lo": 0.0018,
-          "ci95_hi": 0.0247,
+          "ci95_lo": 0.0025,
+          "ci95_hi": 0.0259,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.046649
+          "wilcoxon_p": 0.046649,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.078785
         },
         "aussc_kt50": {
           "mean_diff": 0.0125,
-          "ci95_lo": -0.0032,
-          "ci95_hi": 0.0278,
+          "ci95_lo": -0.0045,
+          "ci95_hi": 0.0268,
+          "ci_method": "BCa",
           "wtl": "10/0/5",
-          "wilcoxon_p": 0.168823
+          "wilcoxon_p": 0.168823,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.206944
         },
         "final_j50": {
           "mean_diff": 0.0004,
-          "ci95_lo": -0.009,
-          "ci95_hi": 0.0099,
+          "ci95_lo": -0.0088,
+          "ci95_hi": 0.01,
+          "ci_method": "BCa",
           "wtl": "2/11/2",
-          "wilcoxon_p": 0.715001
+          "wilcoxon_p": 0.715001,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.744385
         },
         "t50w": {
           "mean_diff": -0.0013,
-          "ci95_lo": -0.0036,
-          "ci95_hi": 0.0005,
+          "ci95_lo": -0.0044,
+          "ci95_hi": 0.0004,
+          "ci_method": "BCa",
           "wtl": "1/11/3",
-          "wilcoxon_p": 0.256839
+          "wilcoxon_p": 0.256839,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.304996
         }
       },
       "cefw_ecsc_nodiv": {
         "aussc_j50": {
           "mean_diff": 0.009,
-          "ci95_lo": 0.0022,
-          "ci95_hi": 0.0165,
+          "ci95_lo": 0.0027,
+          "ci95_hi": 0.0171,
+          "ci_method": "BCa",
           "wtl": "9/2/4",
-          "wilcoxon_p": 0.046399
+          "wilcoxon_p": 0.046399,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.078785
         },
         "aussc_kt50": {
           "mean_diff": 0.0101,
-          "ci95_lo": 0.0005,
-          "ci95_hi": 0.0217,
+          "ci95_lo": 0.0017,
+          "ci95_hi": 0.0242,
+          "ci_method": "BCa",
           "wtl": "11/0/4",
-          "wilcoxon_p": 0.111697
+          "wilcoxon_p": 0.111697,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.163249
         },
         "final_j50": {
           "mean_diff": 0.0025,
-          "ci95_lo": -0.005,
-          "ci95_hi": 0.0104,
+          "ci95_lo": -0.0051,
+          "ci95_hi": 0.0103,
+          "ci_method": "BCa",
           "wtl": "2/12/1",
-          "wilcoxon_p": 0.59298
+          "wilcoxon_p": 0.59298,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.643807
         },
         "t50w": {
           "mean_diff": -0.0009,
-          "ci95_lo": -0.0022,
-          "ci95_hi": 0.0,
+          "ci95_lo": -0.0036,
+          "ci95_hi": -0.0004,
+          "ci_method": "BCa",
           "wtl": "0/13/2",
-          "wilcoxon_p": 0.157299
+          "wilcoxon_p": 0.157299,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.202622
         }
       },
       "cefw_ecsc_raw_taucal": {
         "aussc_j50": {
           "mean_diff": 0.0091,
-          "ci95_lo": -0.0004,
-          "ci95_hi": 0.0187,
+          "ci95_lo": -0.0002,
+          "ci95_hi": 0.019,
+          "ci_method": "BCa",
           "wtl": "10/1/4",
-          "wilcoxon_p": 0.084284
+          "wilcoxon_p": 0.084284,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.130726
         },
         "aussc_kt50": {
           "mean_diff": 0.0092,
-          "ci95_lo": -0.0008,
-          "ci95_hi": 0.0201,
+          "ci95_lo": -0.0003,
+          "ci95_hi": 0.021,
+          "ci_method": "BCa",
           "wtl": "9/0/6",
-          "wilcoxon_p": 0.147451
+          "wilcoxon_p": 0.147451,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.200112
         },
         "final_j50": {
           "mean_diff": 0.0144,
-          "ci95_lo": -0.0001,
-          "ci95_hi": 0.0315,
+          "ci95_lo": 0.0015,
+          "ci95_hi": 0.034,
+          "ci_method": "BCa",
           "wtl": "5/9/1",
-          "wilcoxon_p": 0.167007
+          "wilcoxon_p": 0.167007,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.206944
         },
         "t50w": {
           "mean_diff": -0.0009,
-          "ci95_lo": -0.0022,
-          "ci95_hi": 0.0,
+          "ci95_lo": -0.0036,
+          "ci95_hi": -0.0004,
+          "ci_method": "BCa",
           "wtl": "0/13/2",
-          "wilcoxon_p": 0.157299
+          "wilcoxon_p": 0.157299,
+          "wilcoxon_p_holm": 1.0,
+          "wilcoxon_p_bh": 0.202622
         }
       }
     },
     "conformal_checks": {
-      "max_replay_err": 0.0,
+      "max_replay_err": 0.0429,
       "max_t_scorer_lac_cov_diff": 0.0,
-      "all_cal_age_eq_t": true,
+      "all_cal_age_eq_t": false,
       "ranking_invariance": {
         "max_top50_order_diffs": 0,
         "max_p50_abs_diff": 0.0
@@ -1983,339 +2413,425 @@
       {
         "gamma": 1.0,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8907,
-        "final_cov": 0.8813,
-        "worst_stratum_final_cov": 0.873,
-        "mean_shortlist_size": 219.62,
+        "marginal_cov": 0.8968,
+        "final_cov": 0.8922,
+        "worst_stratum_final_cov": 0.8807,
+        "mean_per_seed_worst_stratum_cov": 0.8443,
+        "std_per_seed_worst_stratum_cov": 0.0345,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 226.53,
         "final_strata_mean": {
-          "cov_high_deg": 0.8738,
-          "cov_low_deg": 0.8834,
-          "scarce_high_deg": 0.873,
-          "scarce_low_deg": 0.8911
+          "cov_high_deg": 0.8807,
+          "cov_low_deg": 0.891,
+          "scarce_high_deg": 0.8953,
+          "scarce_low_deg": 0.8938
         }
       },
       {
         "gamma": 0.95,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8922,
-        "final_cov": 0.8842,
-        "worst_stratum_final_cov": 0.8751,
-        "mean_shortlist_size": 220.97,
+        "marginal_cov": 0.8969,
+        "final_cov": 0.8926,
+        "worst_stratum_final_cov": 0.8794,
+        "mean_per_seed_worst_stratum_cov": 0.8435,
+        "std_per_seed_worst_stratum_cov": 0.0352,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 226.66,
         "final_strata_mean": {
-          "cov_high_deg": 0.8787,
-          "cov_low_deg": 0.888,
-          "scarce_high_deg": 0.8751,
-          "scarce_low_deg": 0.8932
+          "cov_high_deg": 0.8794,
+          "cov_low_deg": 0.8915,
+          "scarce_high_deg": 0.8953,
+          "scarce_low_deg": 0.8953
         }
       },
       {
         "gamma": 0.9,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8932,
-        "final_cov": 0.887,
-        "worst_stratum_final_cov": 0.878,
-        "mean_shortlist_size": 222.3,
-        "final_strata_mean": {
-          "cov_high_deg": 0.88,
-          "cov_low_deg": 0.8929,
-          "scarce_high_deg": 0.878,
-          "scarce_low_deg": 0.8958
-        }
-      },
-      {
-        "gamma": 0.85,
-        "alpha_eff": 0.1,
-        "marginal_cov": 0.8951,
+        "marginal_cov": 0.8969,
         "final_cov": 0.892,
-        "worst_stratum_final_cov": 0.8822,
-        "mean_shortlist_size": 224.3,
+        "worst_stratum_final_cov": 0.8781,
+        "mean_per_seed_worst_stratum_cov": 0.8418,
+        "std_per_seed_worst_stratum_cov": 0.0344,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 226.84,
         "final_strata_mean": {
-          "cov_high_deg": 0.8872,
-          "cov_low_deg": 0.9025,
-          "scarce_high_deg": 0.8822,
-          "scarce_low_deg": 0.8983
+          "cov_high_deg": 0.8781,
+          "cov_low_deg": 0.885,
+          "scarce_high_deg": 0.8958,
+          "scarce_low_deg": 0.8965
+        }
+      },
+      {
+        "gamma": 0.85,
+        "alpha_eff": 0.1,
+        "marginal_cov": 0.8976,
+        "final_cov": 0.8945,
+        "worst_stratum_final_cov": 0.8771,
+        "mean_per_seed_worst_stratum_cov": 0.8399,
+        "std_per_seed_worst_stratum_cov": 0.035,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 227.51,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8771,
+          "cov_low_deg": 0.889,
+          "scarce_high_deg": 0.8974,
+          "scarce_low_deg": 0.9005
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.8972,
-        "final_cov": 0.896,
-        "worst_stratum_final_cov": 0.8847,
-        "mean_shortlist_size": 226.79,
+        "marginal_cov": 0.8985,
+        "final_cov": 0.8968,
+        "worst_stratum_final_cov": 0.883,
+        "mean_per_seed_worst_stratum_cov": 0.8415,
+        "std_per_seed_worst_stratum_cov": 0.0349,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 228.19,
         "final_strata_mean": {
-          "cov_high_deg": 0.8905,
-          "cov_low_deg": 0.9162,
-          "scarce_high_deg": 0.8847,
-          "scarce_low_deg": 0.9004
+          "cov_high_deg": 0.883,
+          "cov_low_deg": 0.8902,
+          "scarce_high_deg": 0.8998,
+          "scarce_low_deg": 0.902
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.1,
-        "marginal_cov": 0.9007,
-        "final_cov": 0.907,
+        "marginal_cov": 0.8986,
+        "final_cov": 0.8968,
+        "worst_stratum_final_cov": 0.8843,
+        "mean_per_seed_worst_stratum_cov": 0.8375,
+        "std_per_seed_worst_stratum_cov": 0.0361,
+        "frac_seeds_below_0895": 1.0,
+        "mean_shortlist_size": 228.41,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8843,
+          "cov_low_deg": 0.8848,
+          "scarce_high_deg": 0.8991,
+          "scarce_low_deg": 0.9043
+        }
+      },
+      {
+        "gamma": 1.0,
+        "alpha_eff": 0.09,
+        "marginal_cov": 0.9053,
+        "final_cov": 0.9013,
+        "worst_stratum_final_cov": 0.8912,
+        "mean_per_seed_worst_stratum_cov": 0.8535,
+        "std_per_seed_worst_stratum_cov": 0.034,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 235.31,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8912,
+          "cov_low_deg": 0.9071,
+          "scarce_high_deg": 0.8992,
+          "scarce_low_deg": 0.9035
+        }
+      },
+      {
+        "gamma": 0.95,
+        "alpha_eff": 0.09,
+        "marginal_cov": 0.9057,
+        "final_cov": 0.9017,
+        "worst_stratum_final_cov": 0.8887,
+        "mean_per_seed_worst_stratum_cov": 0.8531,
+        "std_per_seed_worst_stratum_cov": 0.0326,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 235.77,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8887,
+          "cov_low_deg": 0.9032,
+          "scarce_high_deg": 0.9016,
+          "scarce_low_deg": 0.9051
+        }
+      },
+      {
+        "gamma": 0.9,
+        "alpha_eff": 0.09,
+        "marginal_cov": 0.9068,
+        "final_cov": 0.9042,
         "worst_stratum_final_cov": 0.8957,
-        "mean_shortlist_size": 230.56,
+        "mean_per_seed_worst_stratum_cov": 0.8538,
+        "std_per_seed_worst_stratum_cov": 0.0327,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 236.79,
         "final_strata_mean": {
-          "cov_high_deg": 0.9087,
-          "cov_low_deg": 0.9319,
-          "scarce_high_deg": 0.8957,
-          "scarce_low_deg": 0.9069
-        }
-      },
-      {
-        "gamma": 1.0,
-        "alpha_eff": 0.09,
-        "marginal_cov": 0.8999,
-        "final_cov": 0.891,
-        "worst_stratum_final_cov": 0.8813,
-        "mean_shortlist_size": 228.51,
-        "final_strata_mean": {
-          "cov_high_deg": 0.8813,
-          "cov_low_deg": 0.8929,
-          "scarce_high_deg": 0.8847,
-          "scarce_low_deg": 0.9004
-        }
-      },
-      {
-        "gamma": 0.95,
-        "alpha_eff": 0.09,
-        "marginal_cov": 0.9004,
-        "final_cov": 0.8924,
-        "worst_stratum_final_cov": 0.8813,
-        "mean_shortlist_size": 229.69,
-        "final_strata_mean": {
-          "cov_high_deg": 0.8813,
-          "cov_low_deg": 0.8985,
-          "scarce_high_deg": 0.8853,
-          "scarce_low_deg": 0.9009
-        }
-      },
-      {
-        "gamma": 0.9,
-        "alpha_eff": 0.09,
-        "marginal_cov": 0.9023,
-        "final_cov": 0.8962,
-        "worst_stratum_final_cov": 0.8872,
-        "mean_shortlist_size": 232.2,
-        "final_strata_mean": {
-          "cov_high_deg": 0.8872,
-          "cov_low_deg": 0.9049,
-          "scarce_high_deg": 0.8884,
-          "scarce_low_deg": 0.903
+          "cov_high_deg": 0.8957,
+          "cov_low_deg": 0.9046,
+          "scarce_high_deg": 0.9043,
+          "scarce_low_deg": 0.9062
         }
       },
       {
         "gamma": 0.85,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9046,
-        "final_cov": 0.903,
-        "worst_stratum_final_cov": 0.8905,
-        "mean_shortlist_size": 234.51,
+        "marginal_cov": 0.9075,
+        "final_cov": 0.9051,
+        "worst_stratum_final_cov": 0.8945,
+        "mean_per_seed_worst_stratum_cov": 0.8512,
+        "std_per_seed_worst_stratum_cov": 0.0327,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 237.56,
         "final_strata_mean": {
-          "cov_high_deg": 0.8905,
-          "cov_low_deg": 0.9185,
-          "scarce_high_deg": 0.8957,
-          "scarce_low_deg": 0.9085
+          "cov_high_deg": 0.8945,
+          "cov_low_deg": 0.8999,
+          "scarce_high_deg": 0.9057,
+          "scarce_low_deg": 0.9105
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9077,
-        "final_cov": 0.9084,
-        "worst_stratum_final_cov": 0.9005,
-        "mean_shortlist_size": 237.72,
+        "marginal_cov": 0.9081,
+        "final_cov": 0.9059,
+        "worst_stratum_final_cov": 0.8932,
+        "mean_per_seed_worst_stratum_cov": 0.8482,
+        "std_per_seed_worst_stratum_cov": 0.0305,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 238.0,
         "final_strata_mean": {
-          "cov_high_deg": 0.905,
-          "cov_low_deg": 0.926,
-          "scarce_high_deg": 0.9005,
-          "scarce_low_deg": 0.9095
+          "cov_high_deg": 0.8932,
+          "cov_low_deg": 0.8974,
+          "scarce_high_deg": 0.9056,
+          "scarce_low_deg": 0.914
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.09,
-        "marginal_cov": 0.9114,
-        "final_cov": 0.9179,
-        "worst_stratum_final_cov": 0.9068,
-        "mean_shortlist_size": 241.64,
+        "marginal_cov": 0.9083,
+        "final_cov": 0.9059,
+        "worst_stratum_final_cov": 0.8932,
+        "mean_per_seed_worst_stratum_cov": 0.8485,
+        "std_per_seed_worst_stratum_cov": 0.0297,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 238.06,
         "final_strata_mean": {
-          "cov_high_deg": 0.9241,
-          "cov_low_deg": 0.948,
-          "scarce_high_deg": 0.9068,
-          "scarce_low_deg": 0.9134
+          "cov_high_deg": 0.8932,
+          "cov_low_deg": 0.8961,
+          "scarce_high_deg": 0.9067,
+          "scarce_low_deg": 0.9133
         }
       },
       {
         "gamma": 1.0,
         "alpha_eff": 0.085,
-        "marginal_cov": 0.9061,
-        "final_cov": 0.897,
-        "worst_stratum_final_cov": 0.8813,
-        "mean_shortlist_size": 235.47,
+        "marginal_cov": 0.9124,
+        "final_cov": 0.9072,
+        "worst_stratum_final_cov": 0.8923,
+        "mean_per_seed_worst_stratum_cov": 0.8592,
+        "std_per_seed_worst_stratum_cov": 0.0346,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 241.18,
         "final_strata_mean": {
-          "cov_high_deg": 0.8813,
+          "cov_high_deg": 0.8923,
+          "cov_low_deg": 0.91,
+          "scarce_high_deg": 0.9068,
+          "scarce_low_deg": 0.9112
+        }
+      },
+      {
+        "gamma": 0.95,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9134,
+        "final_cov": 0.9093,
+        "worst_stratum_final_cov": 0.8995,
+        "mean_per_seed_worst_stratum_cov": 0.8604,
+        "std_per_seed_worst_stratum_cov": 0.0343,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 242.38,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8995,
+          "cov_low_deg": 0.9109,
+          "scarce_high_deg": 0.9093,
+          "scarce_low_deg": 0.9116
+        }
+      },
+      {
+        "gamma": 0.9,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9133,
+        "final_cov": 0.9082,
+        "worst_stratum_final_cov": 0.8983,
+        "mean_per_seed_worst_stratum_cov": 0.8581,
+        "std_per_seed_worst_stratum_cov": 0.0319,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 242.63,
+        "final_strata_mean": {
+          "cov_high_deg": 0.8983,
+          "cov_low_deg": 0.906,
+          "scarce_high_deg": 0.9081,
+          "scarce_low_deg": 0.9122
+        }
+      },
+      {
+        "gamma": 0.85,
+        "alpha_eff": 0.085,
+        "marginal_cov": 0.9135,
+        "final_cov": 0.9094,
+        "worst_stratum_final_cov": 0.897,
+        "mean_per_seed_worst_stratum_cov": 0.8563,
+        "std_per_seed_worst_stratum_cov": 0.032,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 242.9,
+        "final_strata_mean": {
+          "cov_high_deg": 0.897,
           "cov_low_deg": 0.9025,
-          "scarce_high_deg": 0.8901,
-          "scarce_low_deg": 0.9069
-        }
-      },
-      {
-        "gamma": 0.95,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9073,
-        "final_cov": 0.8992,
-        "worst_stratum_final_cov": 0.8872,
-        "mean_shortlist_size": 237.17,
-        "final_strata_mean": {
-          "cov_high_deg": 0.8872,
-          "cov_low_deg": 0.9061,
-          "scarce_high_deg": 0.8907,
-          "scarce_low_deg": 0.9085
-        }
-      },
-      {
-        "gamma": 0.9,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.909,
-        "final_cov": 0.9036,
-        "worst_stratum_final_cov": 0.8905,
-        "mean_shortlist_size": 238.61,
-        "final_strata_mean": {
-          "cov_high_deg": 0.8905,
-          "cov_low_deg": 0.9162,
-          "scarce_high_deg": 0.898,
-          "scarce_low_deg": 0.909
-        }
-      },
-      {
-        "gamma": 0.85,
-        "alpha_eff": 0.085,
-        "marginal_cov": 0.9114,
-        "final_cov": 0.9095,
-        "worst_stratum_final_cov": 0.9023,
-        "mean_shortlist_size": 241.09,
-        "final_strata_mean": {
-          "cov_high_deg": 0.905,
-          "cov_low_deg": 0.926,
-          "scarce_high_deg": 0.9023,
-          "scarce_low_deg": 0.9108
+          "scarce_high_deg": 0.9091,
+          "scarce_low_deg": 0.9165
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.085,
-        "marginal_cov": 0.9138,
-        "final_cov": 0.9152,
-        "worst_stratum_final_cov": 0.9062,
-        "mean_shortlist_size": 243.66,
+        "marginal_cov": 0.9134,
+        "final_cov": 0.9086,
+        "worst_stratum_final_cov": 0.8958,
+        "mean_per_seed_worst_stratum_cov": 0.8525,
+        "std_per_seed_worst_stratum_cov": 0.0292,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 242.83,
         "final_strata_mean": {
-          "cov_high_deg": 0.9146,
-          "cov_low_deg": 0.9395,
-          "scarce_high_deg": 0.9062,
-          "scarce_low_deg": 0.9134
+          "cov_high_deg": 0.8958,
+          "cov_low_deg": 0.8974,
+          "scarce_high_deg": 0.9101,
+          "scarce_low_deg": 0.9159
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.085,
-        "marginal_cov": 0.9176,
-        "final_cov": 0.9229,
-        "worst_stratum_final_cov": 0.9109,
-        "mean_shortlist_size": 248.2,
+        "marginal_cov": 0.9129,
+        "final_cov": 0.9082,
+        "worst_stratum_final_cov": 0.8932,
+        "mean_per_seed_worst_stratum_cov": 0.8485,
+        "std_per_seed_worst_stratum_cov": 0.0297,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 242.5,
         "final_strata_mean": {
-          "cov_high_deg": 0.9253,
-          "cov_low_deg": 0.9534,
-          "scarce_high_deg": 0.9109,
-          "scarce_low_deg": 0.9206
+          "cov_high_deg": 0.8932,
+          "cov_low_deg": 0.8961,
+          "scarce_high_deg": 0.9107,
+          "scarce_low_deg": 0.9158
         }
       },
       {
         "gamma": 1.0,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9108,
-        "final_cov": 0.9019,
-        "worst_stratum_final_cov": 0.8872,
-        "mean_shortlist_size": 240.58,
+        "marginal_cov": 0.9169,
+        "final_cov": 0.9124,
+        "worst_stratum_final_cov": 0.8995,
+        "mean_per_seed_worst_stratum_cov": 0.8621,
+        "std_per_seed_worst_stratum_cov": 0.034,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 247.38,
         "final_strata_mean": {
-          "cov_high_deg": 0.8872,
-          "cov_low_deg": 0.9061,
-          "scarce_high_deg": 0.898,
-          "scarce_low_deg": 0.9095
+          "cov_high_deg": 0.8995,
+          "cov_low_deg": 0.9152,
+          "scarce_high_deg": 0.9104,
+          "scarce_low_deg": 0.9172
         }
       },
       {
         "gamma": 0.95,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.913,
-        "final_cov": 0.9057,
-        "worst_stratum_final_cov": 0.8872,
-        "mean_shortlist_size": 242.54,
+        "marginal_cov": 0.9175,
+        "final_cov": 0.9135,
+        "worst_stratum_final_cov": 0.9009,
+        "mean_per_seed_worst_stratum_cov": 0.8644,
+        "std_per_seed_worst_stratum_cov": 0.0312,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 247.2,
         "final_strata_mean": {
-          "cov_high_deg": 0.8872,
-          "cov_low_deg": 0.9185,
-          "scarce_high_deg": 0.9023,
-          "scarce_low_deg": 0.9108
+          "cov_high_deg": 0.9009,
+          "cov_low_deg": 0.9126,
+          "scarce_high_deg": 0.9119,
+          "scarce_low_deg": 0.9193
         }
       },
       {
         "gamma": 0.9,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9146,
-        "final_cov": 0.909,
-        "worst_stratum_final_cov": 0.8959,
-        "mean_shortlist_size": 244.59,
+        "marginal_cov": 0.9177,
+        "final_cov": 0.9139,
+        "worst_stratum_final_cov": 0.9009,
+        "mean_per_seed_worst_stratum_cov": 0.8656,
+        "std_per_seed_worst_stratum_cov": 0.0319,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 247.61,
         "final_strata_mean": {
-          "cov_high_deg": 0.8959,
-          "cov_low_deg": 0.926,
-          "scarce_high_deg": 0.9052,
-          "scarce_low_deg": 0.9108
+          "cov_high_deg": 0.9009,
+          "cov_low_deg": 0.9114,
+          "scarce_high_deg": 0.9131,
+          "scarce_low_deg": 0.92
         }
       },
       {
         "gamma": 0.85,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9164,
-        "final_cov": 0.9124,
-        "worst_stratum_final_cov": 0.905,
-        "mean_shortlist_size": 246.64,
+        "marginal_cov": 0.9177,
+        "final_cov": 0.9139,
+        "worst_stratum_final_cov": 0.8983,
+        "mean_per_seed_worst_stratum_cov": 0.8645,
+        "std_per_seed_worst_stratum_cov": 0.0314,
+        "frac_seeds_below_0895": 0.8,
+        "mean_shortlist_size": 247.67,
         "final_strata_mean": {
-          "cov_high_deg": 0.905,
-          "cov_low_deg": 0.926,
-          "scarce_high_deg": 0.9068,
-          "scarce_low_deg": 0.9145
+          "cov_high_deg": 0.8983,
+          "cov_low_deg": 0.9092,
+          "scarce_high_deg": 0.9138,
+          "scarce_low_deg": 0.9213
         }
       },
       {
         "gamma": 0.8,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9191,
-        "final_cov": 0.9208,
-        "worst_stratum_final_cov": 0.9109,
-        "mean_shortlist_size": 249.63,
+        "marginal_cov": 0.9179,
+        "final_cov": 0.9129,
+        "worst_stratum_final_cov": 0.8995,
+        "mean_per_seed_worst_stratum_cov": 0.8588,
+        "std_per_seed_worst_stratum_cov": 0.0329,
+        "frac_seeds_below_0895": 0.8667,
+        "mean_shortlist_size": 247.57,
         "final_strata_mean": {
-          "cov_high_deg": 0.921,
-          "cov_low_deg": 0.948,
-          "scarce_high_deg": 0.9109,
-          "scarce_low_deg": 0.9186
+          "cov_high_deg": 0.8995,
+          "cov_low_deg": 0.9013,
+          "scarce_high_deg": 0.9136,
+          "scarce_low_deg": 0.9213
         }
       },
       {
         "gamma": 0.75,
         "alpha_eff": 0.08,
-        "marginal_cov": 0.9224,
-        "final_cov": 0.9288,
-        "worst_stratum_final_cov": 0.9155,
-        "mean_shortlist_size": 253.83,
+        "marginal_cov": 0.9174,
+        "final_cov": 0.9122,
+        "worst_stratum_final_cov": 0.8974,
+        "mean_per_seed_worst_stratum_cov": 0.8559,
+        "std_per_seed_worst_stratum_cov": 0.0307,
+        "frac_seeds_below_0895": 0.9333,
+        "mean_shortlist_size": 247.19,
         "final_strata_mean": {
-          "cov_high_deg": 0.9329,
-          "cov_low_deg": 0.9549,
-          "scarce_high_deg": 0.9155,
-          "scarce_low_deg": 0.9287
+          "cov_high_deg": 0.9022,
+          "cov_low_deg": 0.8974,
+          "scarce_high_deg": 0.913,
+          "scarce_low_deg": 0.9203
         }
       }
     ]
+  },
+  "provenance": {
+    "git_commit": "bd222395cb6a9a6d123091915b3b74ae507703c0",
+    "git_dirty": true,
+    "generated_at": "2026-12-31T08:27:07.812639+00:00",
+    "script_name": "cefw_act/scripts/analyze_canonical_locked.py",
+    "input_files": [
+      "cefw_act/reports/canon_t2d_15seed.json",
+      "cefw_act/reports/canon_ad_15seed.json"
+    ],
+    "input_file_sha256": {
+      "cefw_act/reports/canon_t2d_15seed.json": "54b7fab289a034158b8335178500a2e074d22624c6e3fc4d4327e2282ff2d1b4",
+      "cefw_act/reports/canon_ad_15seed.json": "52c45d93bd01618af2a3e3012758d1c4d72c04f78db8f2a8927d8b463487d5c3"
+    }
   }
 }
