@@ -455,6 +455,7 @@ def test_kaggle_gpu_run_resolve_shape():
         "run_v4_gates.py",
         "run_g2_g3_surgical.py",
         "run_ad_noshortcut_check.py",
+        "run_stage1_sanity.py",
         "run_stage2_synthetic.py",
         "run_stage3_proxy_replay.py",
         "run_stage3_ad_15seed.py",

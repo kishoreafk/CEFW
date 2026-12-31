@@ -522,3 +522,143 @@ def test_go_cbed_posterior_kl_supervision_and_fp32_guard(monkeypatch: pytest.Mon
     assert any(not torch.allclose(out_before[k], p.detach()) for k, p in model.out_emb.named_parameters())
     assert any(not torch.allclose(post_before[k], p.detach()) for k, p in model.post_delta.named_parameters())
 
+
+def test_state_and_relation_conditioned_delta_head_and_vmap():
+    """delta_head conditions on [z_v, dz, r_e, o_e, a_e, s_feats] and remains vmap-compatible."""
+    from torch.func import functional_call, stack_module_state, vmap
+    from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble
+
+    torch.manual_seed(17)
+    ego_dim, embed_dim, hidden_dim = 20, 16, 32
+    expected_delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
+
+    det = CEFWWorldModel(ego_dim=ego_dim, embed_dim=embed_dim, hidden_dim=hidden_dim, num_rel_types=3)
+    prob = CEFWProbabilisticMember(ego_dim=ego_dim, embed_dim=embed_dim, hidden_dim=hidden_dim, num_rel_types=3)
+    assert det.delta_head.expected_in_dim == expected_delta_in
+    assert prob.delta_head.expected_in_dim == expected_delta_in
+
+    B = 12
+    z_v = torch.randn(B, embed_dim)
+    z_u = torch.randn(B, embed_dim)
+    rel = torch.randint(0, 3, (B,))
+    anc = torch.randint(0, 2, (B,))
+    oidx = torch.tensor([0, 1, 2] * 4, dtype=torch.long)
+
+    det.eval()
+    prob.eval()
+    with torch.no_grad():
+        zp_det, dh_det = det.rollout(z_v, z_u, rel, anc, oidx)
+        zp_prob, mu_prob, lv_prob = prob.rollout_dist(z_v, z_u, rel, anc, oidx)
+
+    assert zp_det.shape == (B, embed_dim)
+    assert dh_det.shape == (B,)
+    assert zp_prob.shape == (B, embed_dim)
+    assert mu_prob.shape == (B,) and lv_prob.shape == (B,)
+    assert torch.isfinite(dh_det).all() and torch.isfinite(mu_prob).all() and torch.isfinite(lv_prob).all()
+    null_m = oidx == 1
+    assert torch.all(dh_det[null_m] == 0.0)
+    assert torch.all(mu_prob[null_m] == 0.0)
+
+    # Verify vmap inference & vmap ens_train_step with gradient flow through delta_head
+    ens = CEFWProbabilisticEnsemble(
+        ego_dim=ego_dim, num_members=3, embed_dim=embed_dim, hidden_dim=hidden_dim, num_rel_types=3
+    )
+    xv = torch.randn(B, ego_dim)
+    xu = torch.randn(B, ego_dim)
+    probs, mu, sig, v_al, v_ep = ens.predict_batch(xv, xu, rel, anc, use_amp=False)
+    assert probs.shape == (B, 3) and mu.shape == (B, 3) and sig.shape == (B, 3)
+    assert torch.isfinite(mu).all() and torch.isfinite(sig).all()
+
+    params, buffers = stack_module_state(ens.members)
+    template = ens.members[0]
+    template.train()
+    cls_y = oidx.clone()
+    tr_xv_full = xv + 0.1 * torch.randn_like(xv)
+    tr_delta = torch.where(oidx == 1, torch.zeros(B), torch.randn(B))
+    ce_w = torch.ones(3)
+
+    def _step_one(p, b):
+        return functional_call(
+            template,
+            (p, b),
+            (xv, xu, rel, anc, cls_y, xv, xu, tr_xv_full, rel, anc, oidx, tr_delta, ce_w),
+            {
+                "_mode": "ens_train_step",
+                "beta_nll": 0.5,
+                "lambda_nll": 0.75,
+                "lambda_ce": 1.5,
+                "lambda_var": 1.0,
+                "var_c": 2.0,
+                "cov_c": 0.08,
+            },
+        )
+
+    losses = vmap(_step_one, in_dims=(0, 0), randomness="different")(params, buffers)
+    assert losses.shape == (3,)
+    assert torch.isfinite(losses).all()
+    losses.sum().backward()
+    for name, p in params.items():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient in {name}"
+
+
+def test_non_null_delta_and_corr_loss_edge_cases_and_vmap():
+    """_non_null_corr_loss and _non_null_delta_loss are finite, vmap-safe, and NaN-free on edge cases."""
+    from torch.func import vmap
+    from cefw_act.models.edit_world_model import _non_null_corr_loss, _non_null_delta_loss
+
+    # 1. Perfect positive & negative correlation on >= min_count non-null items
+    target = torch.linspace(-2.0, 2.0, 12)
+    nn_all = torch.ones(12, dtype=torch.bool)
+    loss_pos = _non_null_corr_loss(target.clone(), target, nn_all, min_count=8)
+    loss_neg = _non_null_corr_loss(-target.clone(), target, nn_all, min_count=8)
+    assert float(loss_pos.item()) < 1e-4
+    assert abs(float(loss_neg.item()) - 2.0) < 1e-4
+
+    # 2. All-null batch: zero loss and finite zero gradients (no NaN)
+    pred_null = torch.randn(12, requires_grad=True)
+    nn_none = torch.zeros(12, dtype=torch.bool)
+    l_corr_null = _non_null_corr_loss(pred_null, target, nn_none)
+    l_delta_null = _non_null_delta_loss(pred_null, target, nn_none)
+    assert torch.isfinite(l_corr_null) and float(l_corr_null.item()) == 0.0
+    assert torch.isfinite(l_delta_null) and float(l_delta_null.item()) == 0.0
+    l_delta_null.backward()
+    assert pred_null.grad is not None and torch.isfinite(pred_null.grad).all()
+    assert torch.all(pred_null.grad == 0.0)
+
+    # 3. Sparse batch (< min_count): corr loss gated to 0, delta loss finite
+    pred_sparse = torch.randn(12, requires_grad=True)
+    nn_sparse = torch.tensor([True] * 4 + [False] * 8, dtype=torch.bool)
+    assert float(_non_null_corr_loss(pred_sparse, target, nn_sparse, min_count=8).item()) == 0.0
+    l_delta_sparse = _non_null_delta_loss(pred_sparse, target, nn_sparse)
+    assert torch.isfinite(l_delta_sparse)
+    l_delta_sparse.backward()
+    assert pred_sparse.grad is not None and torch.isfinite(pred_sparse.grad).all()
+
+    # 4. Constant-target and constant-pred batches: zero-variance denominator safety
+    for p_init, t_val in [
+        (torch.randn(12), torch.full((12,), 0.5)),
+        (torch.full((12,), 0.25), torch.full((12,), 0.25)),
+        (torch.full((12,), 0.0), target),
+    ]:
+        p_req = p_init.clone().detach().requires_grad_(True)
+        l_d = _non_null_delta_loss(p_req, t_val, nn_all)
+        assert torch.isfinite(l_d)
+        l_d.backward()
+        assert p_req.grad is not None and torch.isfinite(p_req.grad).all()
+
+    # 5. vmap compatibility across M stacked members
+    preds_m = torch.randn(4, 16, requires_grad=True)
+    targets_m = torch.randn(4, 16)
+    masks_m = torch.stack([
+        torch.ones(16, dtype=torch.bool),
+        torch.zeros(16, dtype=torch.bool),
+        torch.tensor([True] * 5 + [False] * 11, dtype=torch.bool),
+        torch.tensor([True] * 10 + [False] * 6, dtype=torch.bool),
+    ])
+    v_losses = vmap(_non_null_delta_loss)(preds_m, targets_m, masks_m)
+    assert v_losses.shape == (4,) and torch.isfinite(v_losses).all()
+    v_losses.sum().backward()
+    assert preds_m.grad is not None and torch.isfinite(preds_m.grad).all()
+
+

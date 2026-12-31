@@ -53,9 +53,11 @@ from cefw_act.reproducibility import make_policy_rng, split_train_val_genes
 from cefw_act.acquisition.witness_policy import (
     score_bald_queries,
     score_cefw_act_queries,
+    score_ecsc_queries,
     score_entropy_queries,
     score_go_cbed_queries,
     score_jepa_queries,
+    select_batch_greedy_diverse,
     select_batch_with_eps_floor,
 )
 from cefw_act.data.ego_cache import EgoSubgraphCache
@@ -252,6 +254,8 @@ def run_policy_episode(
     batch_size = int(cfg["acquisition"]["batch_size"])
     eps_g = float(cfg["acquisition"]["eps_greedy"])
     temp = float(cfg["acquisition"]["temperature"])
+    cefw_temp = float(cfg["acquisition"].get("cefw_temperature", 0.12))
+    diversity_rho = float(cfg["acquisition"].get("diversity_rho", 0.4))
     stab_k = int(cfg["acquisition"]["stability_top_k"])
     total_witnesses = int(oracle._oracle_is_witness.sum())
 
@@ -337,11 +341,17 @@ def run_policy_episode(
             scores, _ = score_go_cbed_queries(go_model, ego_cache, queries, device)
             local_sel, pi_sel = select_batch_with_eps_floor(scores, batch_size, eps_g, temp, rng)
         elif policy_name == "cefw_act":
-            scores, _ = score_cefw_act_queries(
+            scores, _ = score_ecsc_queries(
                 wm, ego_cache, queries, oracle.cand_genes, cand_logits,
-                snap.q_per_node, top_k_mask, delta_res_std=delta_res_std, device=device,
+                snap.q_per_node, stability_top_k=stab_k, device=device,
+                fallback_sigma=delta_res_std, include_margin=False,
+                use_tau_cal=False, use_rem_var_only=True,
+                tau_seed=derive_seed(seed, policy_name, t),
             )
-            local_sel, pi_sel = select_batch_with_eps_floor(scores, batch_size, eps_g, temp, rng)
+            local_sel, pi_sel = select_batch_greedy_diverse(
+                scores, queries.dst, batch_size, eps_g, cefw_temp, rng,
+                diversity_rho=diversity_rho,
+            )
         else:
             raise ValueError(f"Unknown policy: {policy_name}")
 

@@ -269,12 +269,37 @@ class _ResidualMLPBlock(nn.Module):
         return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
 
 
+def _non_null_corr_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    nn_mask: torch.Tensor,
+    min_count: int = 8,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """vmap-compatible FP32 masked Pearson correlation loss (1 - r) gated by nn_count >= min_count."""
+    with fp32_autocast(pred.device):
+        p_f = pred.float()
+        t_f = target.float()
+        nn_f = nn_mask.to(dtype=torch.float32)
+        nn_count = nn_f.sum()
+        denom = nn_count.clamp(min=1.0)
+        p_mean = (p_f * nn_f).sum() / denom
+        t_mean = (t_f * nn_f).sum() / denom
+        p_c = (p_f - p_mean) * nn_f
+        t_c = (t_f - t_mean) * nn_f
+        cov = (p_c * t_c).sum()
+        p_var = (p_c * p_c).sum()
+        t_var = (t_c * t_c).sum()
+        r = (cov / torch.sqrt((p_var + eps) * (t_var + eps))).clamp(-1.0, 1.0)
+        return torch.where(nn_count >= float(min_count), 1.0 - r, p_f.new_tensor(0.0))
+
+
 def _non_null_delta_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
     nn_mask: torch.Tensor,
 ) -> torch.Tensor:
-    """vmap-compatible non-null-focused MSE + Huber (SmoothL1) delta regression loss."""
+    """vmap-compatible non-null-focused MSE + Huber (SmoothL1) + Pearson correlation delta regression loss."""
     with fp32_autocast(pred.device):
         p_f = pred.float()
         t_f = target.float()
@@ -284,7 +309,8 @@ def _non_null_delta_loss(
         huber_err = F.smooth_l1_loss(p_f, t_f, beta=0.1, reduction="none")
         loss_mse_nn = (sq_err * nn_f).sum() / denom
         loss_huber_nn = (huber_err * nn_f).sum() / denom
-        return 0.6 * loss_mse_nn + 0.4 * loss_huber_nn
+        loss_corr_nn = _non_null_corr_loss(p_f, t_f, nn_mask)
+        return 0.55 * loss_mse_nn + 0.30 * loss_huber_nn + 0.15 * loss_corr_nn
 
 
 def _resolve_logit_bias(
@@ -371,8 +397,8 @@ class CEFWWorldModel(nn.Module):
             nn.GELU(),
             nn.Linear(hidden_dim, embed_dim),
         )
-        # Logit-shift decoder g_psi(z_tilde' - z_v, o_emb, anc_emb, compat_feats) -> delta_eta_hat
-        delta_in = embed_dim + 16 + 8 + 3
+        # Logit-shift decoder g_psi(z_v, z_tilde' - z_v, r_emb, o_emb, anc_emb, compat_feats) -> delta_eta_hat
+        delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
         self.delta_head = PaddedSequential(
             delta_in,
             nn.Linear(align_dim_8(delta_in), hidden_dim),
@@ -465,7 +491,7 @@ class CEFWWorldModel(nn.Module):
         non_null_mask = (outcome_idx != 1).float().unsqueeze(-1)
         dz = dz * non_null_mask
         z_prime = z_v + dz
-        delta_eta = self.delta_head(torch.cat([dz, o_e, a_e, s_feats], dim=-1)).squeeze(-1) * non_null_mask.squeeze(-1)
+        delta_eta = self.delta_head(torch.cat([z_v, dz, r_e, o_e, a_e, s_feats], dim=-1)).squeeze(-1) * non_null_mask.squeeze(-1)
         return z_prime, delta_eta
 
 
@@ -508,6 +534,7 @@ def train_cefw_world_model(
     epochs = int(cfg.get("epochs", 100))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
     bs = int(cfg.get("batch_size", 256))
+    lambda_delta = float(cfg.get("lambda_delta", 3.0))
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 0.25))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
@@ -574,7 +601,7 @@ def train_cefw_world_model(
                 z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
                 loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
 
-                loss = loss_mse + 0.35 * loss_lat + 1.05 * loss_nce + lambda_ce * loss_ce + lambda_var * loss_vic
+                loss = lambda_delta * loss_mse + 0.35 * loss_lat + 1.05 * loss_nce + lambda_ce * loss_ce + lambda_var * loss_vic
             if scaler is not None:
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -595,10 +622,11 @@ def train_cefw_world_model(
         if (ep + 1) % 10 == 0 or ep == epochs - 1:
             vm = evaluate_cefw_world_model(model, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
             score = (
-                0.7 * vm["spearman_rho"]
-                + 0.6 * vm["spearman_rho_expected"]
-                + 1.3 * vm["recall_at_10"]
+                1.1 * vm["spearman_rho"]
+                + 0.8 * vm["spearman_rho_expected"]
+                + 1.0 * vm["recall_at_10"]
                 + 0.7 * vm["outcome_acc"]
+                - 0.5 * vm["delta_rmse"]
             )
             if score > best_score:
                 best_score = score
@@ -882,7 +910,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             dropout=dropout,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
-        delta_in = embed_dim + 16 + 8 + 3
+        delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
         self.delta_head = PaddedSequential(
             delta_in,
             nn.Linear(align_dim_8(delta_in), hidden_dim),
@@ -917,7 +945,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         non_null_mask = (outcome_idx != 1).float().unsqueeze(-1)
         dz = dz * non_null_mask
         z_prime = z_v + dz
-        out = self.delta_head(torch.cat([dz, o_e, a_e, s_feats], dim=-1))
+        out = self.delta_head(torch.cat([z_v, dz, r_e, o_e, a_e, s_feats], dim=-1))
         mu = out[:, 0] * non_null_mask.squeeze(-1)
         logvar = out[:, 1].clamp(-6.0, 2.5)
         return z_prime, mu, logvar

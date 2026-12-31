@@ -36,14 +36,13 @@ def test_make_group_ids_shared_degree_cutoff():
     assert cand_g.tolist() == [1, 1, 2, 2]
     assert names == {0: "EUR_high_deg", 1: "EUR_low_deg", 2: "SAS_high_deg", 3: "SAS_low_deg"}
 
-    # Strongly shifted candidate degrees: without shared cutoff, deg=9 would be low_deg (median 15)
+    # Strongly shifted candidate degrees: shared cutoff=7.0 keeps all shifted candidates as high_deg (low_deg=0)
     shifted_cand_deg = np.array([9, 12, 18, 25])
     cand_g_shared, _ = make_group_ids(cand_anc, shifted_cand_deg, deg_threshold=cutoff)
-    cand_g_separate, _ = make_group_ids(cand_anc, shifted_cand_deg)
-    # Under shared cutoff=7.0, all shifted candidates are high_deg (low_deg=0)
     assert cand_g_shared.tolist() == [0, 0, 2, 2]
-    # Under default deg_cutoff=None (backward-compatible), separate median=15.0 splits them
-    assert cand_g_separate.tolist() == [1, 1, 2, 2]
+    # Omitting deg_threshold must raise ValueError rather than silently fitting on the passed split
+    with pytest.raises(ValueError, match="deg_threshold must be explicitly supplied"):
+        make_group_ids(cand_anc, shifted_cand_deg)
 
 
 @pytest.mark.parametrize("sampling_mode", ["greedy_floor", "exact_pi"])
