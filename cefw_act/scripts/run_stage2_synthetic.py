@@ -81,6 +81,7 @@ from cefw_act.models.edit_world_model import (
     CEFWWorldModel,
     compute_effective_rank,
     compute_retrieval_recall_at_k,
+    fit_world_model_outcome_temperature,
     outcome_val_to_idx,
     train_cefw_world_model,
 )
@@ -209,6 +210,7 @@ def run_policy_episode(
     cfg: dict,
     device: torch.device,
     seed: int,
+    outcome_temp: float = 1.0,
 ) -> dict:
     """Execute one T-round closed-loop episode from identical G_0 for a single policy."""
     oracle.reset_closed_loop()
@@ -236,8 +238,10 @@ def run_policy_episode(
         alpha=cfg["conformal"]["alpha"],
         eps_min=cfg["conformal"]["eps_min"],
         tv_gamma=cfg["conformal"]["tv_gamma"],
-        use_mvcp=cfg["conformal"]["use_mvcp"],
-        mvcp_eta=cfg["conformal"]["mvcp_eta"],
+        use_mvcp=cfg["conformal"].get("use_mvcp", True),
+        mvcp_eta=cfg["conformal"].get("mvcp_eta", 0.08),
+        use_mondrian_tv=cfg["conformal"].get("use_mondrian_tv", False),
+        adaptive_density_ratio=cfg["conformal"].get("adaptive_density_ratio", False),
     )
     cp_tracker.reset(len(oracle.cal_genes))
 
@@ -256,6 +260,8 @@ def run_policy_episode(
     temp = float(cfg["acquisition"]["temperature"])
     cefw_temp = float(cfg["acquisition"].get("cefw_temperature", 0.12))
     diversity_rho = float(cfg["acquisition"].get("diversity_rho", 0.4))
+    use_rem_var_only = bool(cfg["acquisition"].get("use_rem_var_only", False))
+    use_tau_cal = bool(cfg["acquisition"].get("use_tau_cal", False))
     stab_k = int(cfg["acquisition"]["stability_top_k"])
     total_witnesses = int(oracle._oracle_is_witness.sum())
 
@@ -345,7 +351,8 @@ def run_policy_episode(
                 wm, ego_cache, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device,
                 fallback_sigma=delta_res_std, include_margin=False,
-                use_tau_cal=False, use_rem_var_only=True,
+                use_tau_cal=use_tau_cal, use_rem_var_only=use_rem_var_only,
+                outcome_temp=outcome_temp,
                 tau_seed=derive_seed(seed, policy_name, t),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
@@ -509,8 +516,13 @@ def _run_stage2_seed(seed: int, device: torch.device, _shared_data: dict, worker
         ego_dim=ego_cache_0.ego_dim,
         embed_dim=cfg["world_model"]["embed_dim"],
         hidden_dim=cfg["world_model"]["hidden_dim"],
+        dropout=float(cfg["world_model"].get("dropout", 0.15)),
     )
     wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+    t_out, cal_info = fit_world_model_outcome_temperature(
+        wm, va_data, device, use_amp=bool(cfg["world_model"].get("use_amp", True))
+    )
+    wm_val.update(cal_info)
 
     # 2) EMA Graph-JEPA Baseline (explicit collapse check)
     jepa = EMAGraphJEPA(
@@ -559,6 +571,7 @@ def _run_stage2_seed(seed: int, device: torch.device, _shared_data: dict, worker
             pol, oracle, scorer, wm, jepa, go_init_state,
             delta_res_std=max(wm_val["delta_res_std"], 0.15),
             cand_logits_full=cand_logits_full, cfg=cfg, device=device, seed=seed,
+            outcome_temp=t_out,
         )
         seed_pol[pol] = ep
         logs.append(

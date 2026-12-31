@@ -662,3 +662,43 @@ def test_non_null_delta_and_corr_loss_edge_cases_and_vmap():
     assert preds_m.grad is not None and torch.isfinite(preds_m.grad).all()
 
 
+def test_outcome_label_smoothing_and_validation_temperature_scaling():
+    """Label smoothing trains cleanly and fit_world_model_outcome_temperature lowers NLL on overconfident logits."""
+    from cefw_act.models.edit_world_model import fit_world_model_outcome_temperature
+
+    torch.manual_seed(17)
+    ego_dim = 20
+    train_data = _make_synthetic_replay_data(n_cls=80, n_tr=80, ego_dim=ego_dim, seed=31)
+    val_data = _make_synthetic_replay_data(n_cls=60, n_tr=60, ego_dim=ego_dim, seed=32)
+    device = torch.device("cpu")
+
+    model = CEFWWorldModel(ego_dim=ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3, dropout=0.3)
+    trained, logs = train_cefw_world_model(
+        model,
+        train_data,
+        val_data,
+        {"epochs": 4, "polish_epochs": 10, "batch_size": 32, "outcome_label_smoothing": 0.1},
+        device,
+    )
+    assert np.isfinite(logs["outcome_acc"])
+
+    # Artificially sharpen final outcome_head layer to create strong overconfidence
+    with torch.no_grad():
+        trained.outcome_head[-1].weight.mul_(6.0)
+        trained.outcome_head[-1].bias.mul_(6.0)
+
+    t_opt, cal_info = fit_world_model_outcome_temperature(trained, val_data, device, use_amp=False)
+    assert 0.25 <= t_opt <= 10.0
+    assert t_opt > 1.2
+    assert cal_info["val_nll_cal"] < cal_info["val_nll_raw"]
+    assert cal_info["val_ece_cal"] <= cal_info["val_ece_raw"] + 1e-4
+
+    # Empty validation split returns safe identity temperature 1.0
+    t_empty, info_empty = fit_world_model_outcome_temperature(
+        trained, {"cls_outcome": np.zeros(0, dtype=np.int64)}, device, use_amp=False
+    )
+    assert t_empty == pytest.approx(1.0)
+    assert info_empty["outcome_temp"] == pytest.approx(1.0)
+
+
+
