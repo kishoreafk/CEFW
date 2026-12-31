@@ -895,14 +895,30 @@ def _get_cached_full_graph(
         node_features.shape,
         id(node_type),
         id(edges.src),
+        id(edges.dst),
+        id(edges.rel_type),
+        id(edges.ancestry),
+        id(edges.sign),
+        id(edges.beta),
         len(edges),
         str(dev),
         causal_key,
     )
     entry = _FULL_GRAPH_CACHE.get(key)
     if entry is not None:
-        _FULL_GRAPH_CACHE.move_to_end(key)
-        return entry["g"], entry["split_edges"]
+        refs = entry["refs"]
+        if (
+            refs[0] is node_features
+            and refs[1] is node_type
+            and refs[2] is edges.src
+            and refs[3] is edges.dst
+            and refs[4] is edges.rel_type
+            and refs[5] is edges.ancestry
+            and refs[6] is edges.sign
+            and refs[7] is edges.beta
+        ):
+            _FULL_GRAPH_CACHE.move_to_end(key)
+            return entry["g"], entry["split_edges"]
 
     g = build_full_graph_tensors(node_features, node_type, edges, dev)
     split_edges = (
@@ -913,7 +929,22 @@ def _get_cached_full_graph(
         if model is not None and hasattr(model, "split_graph_edges")
         else None
     )
-    _FULL_GRAPH_CACHE[key] = {"g": g, "split_edges": split_edges}
+    _FULL_GRAPH_CACHE[key] = {
+        "g": g,
+        "split_edges": split_edges,
+        # Hold references while cached (max 4 entries) so CPython cannot
+        # recycle any input array's id() into a false cache hit.
+        "refs": (
+            node_features,
+            node_type,
+            edges.src,
+            edges.dst,
+            edges.rel_type,
+            edges.ancestry,
+            edges.sign,
+            edges.beta,
+        ),
+    }
     while len(_FULL_GRAPH_CACHE) > _FULL_GRAPH_CACHE_MAX_ENTRIES:
         _FULL_GRAPH_CACHE.popitem(last=False)
     return g, split_edges

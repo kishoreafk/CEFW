@@ -545,3 +545,65 @@ def test_score_cefw_act_queries_vectorized_parity() -> None:
     )
     assert s_nocand.shape == (m,) and np.all(s_nocand == 0.0)
     assert not np.any(i_nocand["valid"])
+
+
+def test_full_graph_cache_no_stale_hit_on_id_reuse_or_shared_src() -> None:
+    """Regression: _FULL_GRAPH_CACHE must not return stale tensors when temp EdgeArrays are freed or share src."""
+    clear_full_graph_cache()
+    device = torch.device("cpu")
+    torch.manual_seed(42)
+    x = np.random.default_rng(0).normal(size=(10, 16)).astype(np.float32)
+    nt = np.zeros(10, dtype=np.int64)
+    model = ChannelDecoupledSignedHGT(
+        in_dim=16, hidden_dim=32, num_heads=4, num_node_types=3,
+        num_rel_types=4, num_ancestries=2, causal_rel_types=(1, 2), dropout=0.0,
+    ).to(device)
+    model.freeze()
+
+    e1 = EdgeArray(
+        src=np.array([1, 2], dtype=np.int64),
+        dst=np.array([0, 0], dtype=np.int64),
+        rel_type=np.array([1, 1], dtype=np.int64),
+        ancestry=np.array([0, 0], dtype=np.int64),
+        sign=np.array([1.0, 1.0], dtype=np.float32),
+        beta=np.array([1.0, 1.0], dtype=np.float32),
+    )
+    l1, _ = predict_logits(model, x, nt, e1, np.array([0]), device)
+    e1_src_id = id(e1.src)
+
+    # Case 1: New EdgeArray sharing src with e1 but with flipped sign must miss cache
+    e_flipped = EdgeArray(
+        src=e1.src,
+        dst=e1.dst,
+        rel_type=e1.rel_type,
+        ancestry=e1.ancestry,
+        sign=np.array([-1.0, -1.0], dtype=np.float32),
+        beta=e1.beta,
+    )
+    l_flip_cached, _ = predict_logits(model, x, nt, e_flipped, np.array([0]), device)
+    clear_full_graph_cache()
+    l_flip_ref, _ = predict_logits(model, x, nt, e_flipped, np.array([0]), device)
+    assert np.allclose(l_flip_cached, l_flip_ref, atol=1e-6)
+    assert abs(float(l_flip_ref[0]) - float(l1[0])) > 1e-2
+
+    # Case 2: Dropping e1 while cached must not allow a newly allocated array to recycle e1_src_id
+    clear_full_graph_cache()
+    predict_logits(model, x, nt, e1, np.array([0]), device)
+    del e1, e_flipped
+    new_arrays = [np.array([3, 4], dtype=np.int64) for _ in range(16)]
+    assert all(id(a) != e1_src_id for a in new_arrays)
+
+    e2 = EdgeArray(
+        src=new_arrays[0],
+        dst=np.array([0, 0], dtype=np.int64),
+        rel_type=np.array([1, 1], dtype=np.int64),
+        ancestry=np.array([0, 0], dtype=np.int64),
+        sign=np.array([-1.0, -1.0], dtype=np.float32),
+        beta=np.array([1.0, 1.0], dtype=np.float32),
+    )
+    l2_cached, _ = predict_logits(model, x, nt, e2, np.array([0]), device)
+    clear_full_graph_cache()
+    l2_ref, _ = predict_logits(model, x, nt, e2, np.array([0]), device)
+    assert np.allclose(l2_cached, l2_ref, atol=1e-6)
+    clear_full_graph_cache()
+
