@@ -94,17 +94,27 @@ class PaddedSequential(nn.Sequential):
     while aligning unaligned nn.Linear input dimensions for T4 FP16 Tensor Cores.
     """
 
-    def __init__(self, expected_in_dim: int, *args: nn.Module):
+    def __init__(self, expected_in_dim: int, *args: nn.Module, pad_at_index: int = 0):
         super().__init__(*args)
         self.expected_in_dim = int(expected_in_dim)
         self.padded_in_dim = align_dim_8(expected_in_dim)
+        self.pad_at_index = int(pad_at_index)
 
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
+    def _pad_input(self, input: torch.Tensor) -> torch.Tensor:
         if input.shape[-1] < self.padded_in_dim:
-            input = F.pad(
+            return F.pad(
                 input,
                 (0, self.padded_in_dim - input.shape[-1]),
                 mode="constant",
                 value=0.0,
             )
-        return super().forward(input)
+        return input
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if self.pad_at_index == 0:
+            return super().forward(self._pad_input(input))
+        for idx, module in enumerate(self):
+            if idx == self.pad_at_index:
+                input = self._pad_input(input)
+            input = module(input)
+        return input

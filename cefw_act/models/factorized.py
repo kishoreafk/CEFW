@@ -76,9 +76,8 @@ def _effective_residual_mask(observed_mask: torch.Tensor, dtype: torch.dtype) ->
     shared base; keeping all residuals at 0 puts 100% of the gradient into the shared base
     and guarantees that any unseen tag produces outputs bit-for-bit identical to the seen tag.
     """
-    has_multi = observed_mask.sum() > 1
-    zeros = torch.zeros(observed_mask.shape, device=observed_mask.device, dtype=dtype)
-    return torch.where(has_multi, observed_mask.to(dtype=dtype), zeros)
+    has_multi = (observed_mask.sum(dim=-1, keepdim=True) > 1).to(dtype=dtype)
+    return observed_mask.to(dtype=dtype) * has_multi
 
 
 class FactorizedEmbedding(nn.Module):

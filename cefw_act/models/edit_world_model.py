@@ -32,6 +32,7 @@ from cefw_act.models.amp_utils import (
 from cefw_act.models.factorized import (
     FactorizedBilinear,
     FactorizedEmbedding,
+    compute_observed_support,
     compute_train_data_support,
 )
 
@@ -304,12 +305,13 @@ class CEFWWorldModel(nn.Module):
         cls_in_pad = align_dim_8(cls_in)
         self.outcome_head = PaddedSequential(
             cls_in,
-            nn.LayerNorm(cls_in_pad),
+            nn.LayerNorm(cls_in),
             nn.Dropout(dropout),
             nn.Linear(cls_in_pad, hidden_dim // 2),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim // 2, 3),
+            pad_at_index=2,
         )
 
         # Transition predictor T_psi(z_v, z_u, r, a, o_tilde, compat_feats) -> z_tilde'
@@ -506,32 +508,41 @@ def train_cefw_world_model(
 
             nc = ic.shape[0]
             nt = it.shape[0]
-            z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
-            zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
-            o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-            loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
+            with amp_autocast(device, use_amp=use_amp):
+                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
+                zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
+                o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
 
-            z_prime, delta_hat = model.rollout(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
-            loss_mse = F.mse_loss(delta_hat, tr_delta[it])
-            # Edit-anchored delta latent supervision (detached target + InfoNCE prevents shrinkage collapse!)
-            dz_true = (zt_full - zt_v).detach()
-            dz_pred = z_prime - zt_v
-            loss_lat = F.mse_loss(dz_pred, dz_true)
+                z_prime, delta_hat = model.rollout(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
+                loss_mse = F.mse_loss(delta_hat, tr_delta[it])
+                # Edit-anchored delta latent supervision (detached target + InfoNCE prevents shrinkage collapse!)
+                dz_true = (zt_full - zt_v).detach()
+                dz_pred = z_prime - zt_v
+                loss_lat = F.mse_loss(dz_pred, dz_true)
 
-            nn_b = (tr_oidx[it] != 1)
-            loss_nce = masked_infonce_loss(dz_pred, dz_true, nn_b, temperature=0.12, min_count=8)
+                nn_b = (tr_oidx[it] != 1)
+                loss_nce = masked_infonce_loss(dz_pred, dz_true, nn_b, temperature=0.12, min_count=8)
 
-            z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
-            loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
+                z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
+                loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
 
-            loss = loss_mse + 0.35 * loss_lat + 1.05 * loss_nce + lambda_ce * loss_ce + lambda_var * loss_vic
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
+                loss = loss_mse + 0.35 * loss_lat + 1.05 * loss_nce + lambda_ce * loss_ce + lambda_var * loss_vic
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+            model.zero_unobserved_residuals()
 
-            ep_mse += loss_mse.detach()
-            ep_ce += loss_ce.detach()
-            ep_vic += loss_vic.detach()
+            ep_mse += loss_mse.detach().float()
+            ep_ce += loss_ce.detach().float()
+            ep_vic += loss_vic.detach().float()
 
         scheduler.step()
         if (ep + 1) % 10 == 0 or ep == epochs - 1:
@@ -563,8 +574,10 @@ def train_cefw_world_model(
     base_val_rmse = float(best_val_metrics.get("delta_rmse", 1e9))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.eval()
-    with torch.no_grad():
+    with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
         zv_tr_all, zu_tr_all = model.encode(torch.cat([cls_xv, cls_xu], dim=0)).chunk(2, dim=0)
+    zv_tr_all = zv_tr_all.float()
+    zu_tr_all = zu_tr_all.float()
     head_params = (
         list(model.bil_v.parameters())
         + list(model.bil_u.parameters())
@@ -576,17 +589,25 @@ def train_cefw_world_model(
     for p in head_params:
         p.requires_grad_(True)
     polish_epochs = int(cfg.get("polish_epochs", 40))
+    polish_steps = max(1, n_cls // bs)
     opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
+    polish_scaler = create_grad_scaler(device, use_amp=use_amp)
     try:
         for p_ep in range(polish_epochs):
             model.train()
-            for _ in range(max(1, n_cls // bs)):
-                ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
+            for ic in _iter_epoch_batches(n_cls, bs, polish_steps, device):
                 opt_h.zero_grad()
-                o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-                l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
-                l_ce.backward()
-                opt_h.step()
+                with amp_autocast(device, use_amp=use_amp):
+                    o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
+                    l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
+                if polish_scaler is not None:
+                    polish_scaler.scale(l_ce).backward()
+                    polish_scaler.unscale_(opt_h)
+                    polish_scaler.step(opt_h)
+                    polish_scaler.update()
+                else:
+                    l_ce.backward()
+                    opt_h.step()
             if (p_ep + 1) % 10 == 0:
                 vm_p = evaluate_cefw_world_model(model, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
                 # Only keep polish if outcome improves with zero regression on rho, R@10, and delta_rmse!
@@ -601,7 +622,7 @@ def train_cefw_world_model(
     model.eval()
 
     if cal_data is not None:
-        cal_metrics = evaluate_cefw_world_model(model, cal_data, device)
+        cal_metrics = evaluate_cefw_world_model(model, cal_data, device, use_amp=use_amp)
         final_logs = {**best_train_stats, **cal_metrics, "eval_split": "cal_data"}
     else:
         final_logs = {**best_train_stats, **best_val_metrics, "eval_split": "val_data"}
@@ -625,25 +646,39 @@ def evaluate_cefw_world_model(
     anc = vt["cls_anc"]
     y_cls = val_data["cls_outcome"]
 
-    txv = torch.from_numpy(val_data["tr_xv"]).to(device)
-    txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)
-    txu = torch.from_numpy(val_data["tr_xu"]).to(device)
-    trel = torch.from_numpy(val_data["tr_rel"]).to(device)
-    tanc = torch.from_numpy(val_data["tr_anc"]).to(device)
-    toid = torch.from_numpy(outcome_val_to_idx(val_data["tr_outcome"])).to(device)
+    txv = vt["tr_xv"]
+    txv_full = vt["tr_xv_full"]
+    txu = vt["tr_xu"]
+    trel = vt["tr_rel"]
+    tanc = vt["tr_anc"]
+    toid = vt["tr_oidx"]
     tdelta_true = val_data["tr_delta_eta"]
 
     n_c = xv.shape[0]
     n_t = txv.shape[0]
-    z_all = model.encode(torch.cat([xv, xu, txv, txv_full, txu], dim=0))
-    z_v, z_u, zt_v, zt_full, zt_u = torch.split(z_all, [n_c, n_c, n_t, n_t, n_t], dim=0)
-    o_logits = model.predict_outcome_logits(z_v, z_u, rel, anc)
-    o_probs = F.softmax(o_logits, dim=-1).cpu().numpy()
+    with amp_autocast(device, use_amp=use_amp):
+        z_all = model.encode(torch.cat([xv, xu, txv, txv_full, txu], dim=0))
+        z_v, z_u, zt_v, zt_full, zt_u = torch.split(z_all, [n_c, n_c, n_t, n_t, n_t], dim=0)
+        o_logits = model.predict_outcome_logits(z_v, z_u, rel, anc)
+        b_prod_t, s_feats_t = model._compat_features(zt_v, zt_u, trel, tanc)
+        z_prime, delta_hat = model.rollout(zt_v, zt_u, trel, tanc, toid, s_feats=s_feats_t)
+
+        val_o_logits = model.predict_outcome_logits(zt_v, zt_u, trel, tanc, compat_feats=(b_prod_t, s_feats_t))
+        ok_02 = torch.cat([
+            torch.zeros_like(toid),
+            torch.full_like(toid, 2),
+        ], dim=0)
+        _, d_02 = model.rollout(
+            torch.cat([zt_v, zt_v], dim=0),
+            torch.cat([zt_u, zt_u], dim=0),
+            torch.cat([trel, trel], dim=0),
+            torch.cat([tanc, tanc], dim=0),
+            ok_02,
+            s_feats=torch.cat([s_feats_t, s_feats_t], dim=0),
+        )
+    o_probs = F.softmax(o_logits.float(), dim=-1).cpu().numpy()
     o_pred = o_probs.argmax(axis=1) - 1
     acc = float((o_pred == y_cls).mean())
-
-    b_prod_t, s_feats_t = model._compat_features(zt_v, zt_u, trel, tanc)
-    z_prime, delta_hat = model.rollout(zt_v, zt_u, trel, tanc, toid, s_feats=s_feats_t)
 
     dh_np = delta_hat.float().cpu().numpy()
     rho = float(spearmanr(dh_np, tdelta_true).statistic) if np.std(dh_np) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
@@ -668,23 +703,8 @@ def evaluate_cefw_world_model(
     erank, num_rank, std_mean = compute_effective_rank(z_eval)
 
     # Outcome-blind expected shift correlation (crucial for real acquisition efficiency!)
-    val_o_probs = F.softmax(
-        model.predict_outcome_logits(zt_v, zt_u, trel, tanc, compat_feats=(b_prod_t, s_feats_t)),
-        dim=-1,
-    )
-    ok_02 = torch.cat([
-        torch.zeros_like(toid),
-        torch.full_like(toid, 2),
-    ], dim=0)
-    _, d_02 = model.rollout(
-        torch.cat([zt_v, zt_v], dim=0),
-        torch.cat([zt_u, zt_u], dim=0),
-        torch.cat([trel, trel], dim=0),
-        torch.cat([tanc, tanc], dim=0),
-        ok_02,
-        s_feats=torch.cat([s_feats_t, s_feats_t], dim=0),
-    )
-    d_0, d_2 = d_02.chunk(2, dim=0)
+    val_o_probs = F.softmax(val_o_logits.float(), dim=-1)
+    d_0, d_2 = d_02.float().chunk(2, dim=0)
     exp_delta = val_o_probs[:, 0] * d_0 + val_o_probs[:, 2] * d_2
     ed_np = exp_delta.cpu().numpy()
     rho_exp = float(spearmanr(ed_np, tdelta_true).statistic) if np.std(ed_np) > 1e-8 and np.std(tdelta_true) > 1e-8 else 0.0
@@ -756,20 +776,23 @@ def _masked_infonce_loss(
     min_count: int = 8,
     temp: float = 0.12,
 ) -> torch.Tensor:
-    """Fixed-shape masked symmetric InfoNCE loss compatible with torch.func.vmap."""
-    nn_f = nn_mask.float()
-    nn_cnt = nn_f.sum()
-    zp_n = F.normalize(dz_pred, dim=-1)
-    zt_n = F.normalize(dz_true, dim=-1)
-    sim_mat = (zp_n @ zt_n.T) / temp
-    col_valid = nn_mask.unsqueeze(0)
-    sim_row = sim_mat.masked_fill(~col_valid, -1e9)
-    sim_col = sim_mat.T.masked_fill(~col_valid, -1e9)
-    denom = nn_cnt.clamp(min=1.0)
-    nce_row = -(F.log_softmax(sim_row, dim=-1).diagonal() * nn_f).sum() / denom
-    nce_col = -(F.log_softmax(sim_col, dim=-1).diagonal() * nn_f).sum() / denom
-    loss_raw = 0.5 * (nce_row + nce_col)
-    return torch.where(nn_cnt >= float(min_count), loss_raw, dz_pred.new_tensor(0.0))
+    """Fixed-shape masked symmetric InfoNCE loss compatible with torch.func.vmap in FP32."""
+    with fp32_autocast(dz_pred.device):
+        dz_p = dz_pred.float()
+        dz_t = dz_true.float()
+        nn_f = nn_mask.float()
+        nn_cnt = nn_f.sum()
+        zp_n = F.normalize(dz_p, dim=-1)
+        zt_n = F.normalize(dz_t, dim=-1)
+        sim_mat = (zp_n @ zt_n.T) / float(temp)
+        col_valid = nn_mask.unsqueeze(0)
+        sim_row = sim_mat.masked_fill(~col_valid, -1e9)
+        sim_col = sim_mat.T.masked_fill(~col_valid, -1e9)
+        denom = nn_cnt.clamp(min=1.0)
+        nce_row = -(F.log_softmax(sim_row, dim=-1).diagonal() * nn_f).sum() / denom
+        nce_col = -(F.log_softmax(sim_col, dim=-1).diagonal() * nn_f).sum() / denom
+        loss_raw = 0.5 * (nce_row + nce_col)
+        return torch.where(nn_cnt >= float(min_count), loss_raw, dz_p.new_tensor(0.0))
 
 
 def _clip_stacked_grad_norm_(
@@ -1103,11 +1126,13 @@ class CEFWProbabilisticEnsemble:
     ) -> None:
         for m in self.members:
             m.set_observed_support(observed_rels, observed_ancestries)
+        self._stacked_meta = None
 
     @torch.no_grad()
     def zero_unobserved_residuals(self) -> None:
         for m in self.members:
             m.zero_unobserved_residuals()
+        self._stacked_meta = None
 
     @torch.no_grad()
     def encode_members(self, ego_x: torch.Tensor) -> torch.Tensor:
@@ -1146,7 +1171,9 @@ class CEFWProbabilisticEnsemble:
         def _logits_one(p, b, x_v, x_u, r, a):
             return functional_call(template, (p, b), (x_v, x_u, r, a), {"_mode": "outcome_logits_raw"})
 
-        return vmap(_logits_one, in_dims=(0, 0, None, None, None, None))(params, buffers, xv, xu, rel, anc)
+        with amp_autocast(xv.device, use_amp=use_amp):
+            logits = vmap(_logits_one, in_dims=(0, 0, None, None, None, None))(params, buffers, xv, xu, rel, anc)
+        return logits.float()
 
     @torch.no_grad()
     def predict_batch_from_latents(
@@ -1180,13 +1207,17 @@ class CEFWProbabilisticEnsemble:
             )
 
         p_all, mu_all, va_all = vmap(_pred_one, in_dims=(0, 0, 0, 0))(params, buffers, zv_all, zu_all)
-        p_bar = p_all.mean(dim=0)
-        mu_bar = mu_all.mean(dim=0)
-        var_al = va_all.mean(dim=0)
-        var_ep = mu_all.var(dim=0, unbiased=False)
-        var_ep[:, 1] = 0.0
-        sigma_tot = torch.sqrt((var_al + var_ep).clamp(min=0.0) + 1e-6)
-        sigma_tot[:, 1] = 0.0
+        with fp32_autocast(device):
+            p_f = p_all.float()
+            mu_f = mu_all.float()
+            va_f = va_all.float()
+            p_bar = p_f.mean(dim=0)
+            mu_bar = mu_f.mean(dim=0)
+            var_al = va_f.mean(dim=0)
+            var_ep = mu_f.var(dim=0, unbiased=False)
+            var_ep[:, 1] = 0.0
+            sigma_tot = torch.sqrt((var_al + var_ep).clamp(min=0.0) + 1e-6)
+            sigma_tot[:, 1] = 0.0
         return p_bar, mu_bar, sigma_tot, var_al, var_ep
 
     @torch.no_grad()
@@ -1312,6 +1343,8 @@ def _train_prob_member(
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
     val_nll_weight = float(cfg.get("ens_val_nll_weight", 0.25))
+    use_amp = bool(cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
 
     cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
     cls_xu = torch.from_numpy(train_data["cls_xu"]).to(device)
@@ -1353,39 +1386,51 @@ def _train_prob_member(
 
             nc = ic.shape[0]
             nt = it.shape[0]
-            z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
-            zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
-            o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-            loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
+            with amp_autocast(device, use_amp=use_amp):
+                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
+                zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
+                o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
 
-            z_prime, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
-            loss_mse = F.mse_loss(mu_hat, tr_delta[it])
+                z_prime, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
+                loss_mse = F.mse_loss(mu_hat, tr_delta[it])
 
-            nn_b = (tr_oidx[it] != 1)
-            loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta[it], beta=beta_nll, mask=nn_b, min_count=4)
+                nn_b = (tr_oidx[it] != 1)
+                loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta[it], beta=beta_nll, mask=nn_b, min_count=4)
 
-            dz_true = (zt_full - zt_v).detach()
-            dz_pred = z_prime - zt_v
-            loss_lat = F.mse_loss(dz_pred, dz_true)
-            loss_nce = _masked_infonce_loss(dz_pred, dz_true, nn_b, min_count=8, temp=0.12)
+                dz_true = (zt_full - zt_v).detach()
+                dz_pred = z_prime - zt_v
+                loss_lat = F.mse_loss(dz_pred, dz_true)
+                loss_nce = _masked_infonce_loss(dz_pred, dz_true, nn_b, min_count=8, temp=0.12)
 
-            z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
-            loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
-            loss = (
-                0.5 * loss_mse
-                + lambda_nll * loss_nll
-                + 0.35 * loss_lat
-                + 1.05 * loss_nce
-                + lambda_ce * loss_ce
-                + lambda_var * loss_vic
-            )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
+                z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
+                loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
+                loss = (
+                    0.5 * loss_mse
+                    + lambda_nll * loss_nll
+                    + 0.35 * loss_lat
+                    + 1.05 * loss_nce
+                    + lambda_ce * loss_ce
+                    + lambda_var * loss_vic
+                )
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+            model.zero_unobserved_residuals()
 
         scheduler.step()
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
-            vm = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
+            if use_amp:
+                vm = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
+            else:
+                vm = evaluate_cefw_world_model(model, val_data, device, use_amp=False, val_tensors=val_tensors)
             cal, raw_val_nll = _evaluate_prob_member_calibration(model, val_data, device, val_tensors=val_tensors)
             vm.update(cal)
             score = (
@@ -1455,6 +1500,8 @@ def train_cefw_ensemble(
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
+    use_amp = bool(cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
 
     # Upload all 12 training arrays and validation arrays to device ONCE
     cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
@@ -1565,21 +1612,30 @@ def train_cefw_ensemble(
             rt = torch.randint(0, n_boot_tr, (M, bs_t), device=device)
             ic = torch.gather(boot_cls, 1, rc)
             it = torch.gather(boot_tr, 1, rt)
-            losses = vmapped_train_step(params, buffers, ic, it)
-            losses.sum().backward()
-            _clip_stacked_grad_norm_(params, 2.0, M)
-            opt.step()
+            with amp_autocast(device, use_amp=use_amp):
+                losses = vmapped_train_step(params, buffers, ic, it)
+                total_loss = losses.sum()
+            if scaler is not None:
+                scaler.scale(total_loss).backward()
+                scaler.unscale_(opt)
+                _clip_stacked_grad_norm_(params, 2.0, M)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                total_loss.backward()
+                _clip_stacked_grad_norm_(params, 2.0, M)
+                opt.step()
 
         scheduler.step()
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
             template.eval()
-            with torch.no_grad():
+            with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
                 o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all = vmapped_eval_val(params, buffers)
-            o_probs_np = o_probs_all.cpu().numpy()
-            dh_np_all = dh_all.cpu().numpy()
-            dz_p_all = (zp_all - ztv_all).cpu().numpy()
-            dz_t_all = (ztf_all - ztv_all).cpu().numpy()
-            ed_np_all = ed_all.cpu().numpy()
+            o_probs_np = o_probs_all.float().cpu().numpy()
+            dh_np_all = dh_all.float().cpu().numpy()
+            dz_p_all = (zp_all.float() - ztv_all.float()).cpu().numpy()
+            dz_t_all = (ztf_all.float() - ztv_all.float()).cpu().numpy()
+            ed_np_all = ed_all.float().cpu().numpy()
 
             for mi in range(M):
                 o_pred = o_probs_np[mi].argmax(axis=1) - 1
@@ -1642,10 +1698,10 @@ def train_cefw_ensemble(
     ensemble.sync_stacked_params()
 
     if cal_data is not None:
-        audit = evaluate_cefw_ensemble(ensemble, cal_data, device)
+        audit = evaluate_cefw_ensemble(ensemble, cal_data, device, use_amp=use_amp)
         audit["eval_split"] = "cal_data"
     else:
-        audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+        audit = evaluate_cefw_ensemble(ensemble, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
         audit["eval_split"] = "val_data"
     audit["beta_nll"] = beta_nll
     audit["num_members"] = ensemble.num_members
@@ -1692,6 +1748,8 @@ def train_loto_outcome_folds(
     wd = float(wm_cfg.get("weight_decay", 0.001))
     var_c = float(wm_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(wm_cfg.get("vicreg_cov_coeff", 0.08))
+    use_amp = bool(wm_cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
 
     # Upload shared fold source arrays to device ONCE
     xv_all_t = torch.from_numpy(all_xv).to(device)
@@ -1712,6 +1770,10 @@ def train_loto_outcome_folds(
         m = CEFWProbabilisticMember(
             ego_dim=ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
         ).to(device)
+        obs_r_f, obs_a_f = compute_observed_support(
+            all_rel[tr_idx], all_anc[tr_idx], num_rel_types=m.num_rel_types, num_ancestries=m.num_ancestries
+        )
+        m.set_observed_support(obs_r_f, obs_a_f)
         models.append(m)
         tr_t = torch.from_numpy(tr_idx.astype(np.int64)).to(device)
         tr_idx_tensors.append(tr_t)
@@ -1755,15 +1817,24 @@ def train_loto_outcome_folds(
                 ],
                 dim=0,
             )
-            losses = vmapped_fold_step(params, buffers, idx_all, ce_w_all)
-            losses.sum().backward()
-            _clip_stacked_grad_norm_(params, 2.0, F_cnt)
-            opt.step()
+            with amp_autocast(device, use_amp=use_amp):
+                losses = vmapped_fold_step(params, buffers, idx_all, ce_w_all)
+                total_loss = losses.sum()
+            if scaler is not None:
+                scaler.scale(total_loss).backward()
+                scaler.unscale_(opt)
+                _clip_stacked_grad_norm_(params, 2.0, F_cnt)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                total_loss.backward()
+                _clip_stacked_grad_norm_(params, 2.0, F_cnt)
+                opt.step()
 
     template.eval()
     oof_plain: List[np.ndarray] = []
     oof_m16: Optional[List[np.ndarray]] = [] if xu_m16_t is not None else None
-    with torch.no_grad():
+    with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
         for k, (_, _, va_idx) in enumerate(fold_specs):
             p_k = {name: v[k].detach() for name, v in params.items()}
             b_k = {name: v[k].detach() for name, v in buffers.items()}
@@ -1775,7 +1846,7 @@ def train_loto_outcome_folds(
             if xu_m16_t is None:
                 l_plain = functional_call(
                     template, (p_k, b_k), (xv_va, xu_va, rt_va, at_va), {"_mode": "outcome_logits_raw"}
-                ).cpu().numpy()
+                ).float().cpu().numpy()
                 oof_plain.append(l_plain)
             else:
                 xu_va_m = xu_m16_t[va_t]
@@ -1787,11 +1858,11 @@ def train_loto_outcome_folds(
                     {"_mode": "encode"},
                 )
                 zv_va, zu_va, zu_va_m = torch.split(z_va, [n_va, n_va, n_va], dim=0)
-                # Temporarily bind fold params for logits via functional_call on outcome_head/compat
-                models[k].load_state_dict(p_k, strict=False)
+                # Temporarily bind fold params/buffers for logits
+                models[k].load_state_dict({**p_k, **b_k}, strict=False)
                 models[k].eval()
-                l_plain = models[k].predict_outcome_logits(zv_va, zu_va, rt_va, at_va).cpu().numpy()
-                l_m16 = models[k].predict_outcome_logits(zv_va, zu_va_m, rt_va, at_va).cpu().numpy()
+                l_plain = models[k].predict_outcome_logits(zv_va, zu_va, rt_va, at_va).float().cpu().numpy()
+                l_m16 = models[k].predict_outcome_logits(zv_va, zu_va_m, rt_va, at_va).float().cpu().numpy()
                 oof_plain.append(l_plain)
                 assert oof_m16 is not None
                 oof_m16.append(l_m16)

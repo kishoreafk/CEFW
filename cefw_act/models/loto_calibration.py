@@ -23,16 +23,27 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn as nn
 from scipy.optimize import minimize_scalar
+from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
+from torch.func import functional_call, stack_module_state, vmap
 
 from cefw_act.data.synthetic_oracle import REL_GENE_TISSUE
+from cefw_act.models.amp_utils import amp_autocast, create_grad_scaler
 from cefw_act.models.base_scorer import exact_counterfactual_logit_shifts
 from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
+    _clip_stacked_grad_norm_,
+    _iter_epoch_batches,
     _train_prob_member,
+    compute_retrieval_recall_at_k,
     outcome_val_to_idx,
+    prepare_val_tensors,
 )
+from cefw_act.models.factorized import compute_train_data_support
+
+_ORIG_TRAIN_PROB_MEMBER = _train_prob_member
 
 
 class MaskedEgoCacheProxy:
@@ -606,6 +617,218 @@ def fit_ensemble_outcome_temperature(
     }
 
 
+def _train_loto_fold_ensemble_vmap(
+    fold_ens: CEFWProbabilisticEnsemble,
+    fold_train: Dict[str, np.ndarray],
+    fold_inner_val: Dict[str, np.ndarray],
+    fold_cfg: dict,
+    device: torch.device,
+    fold_seed: int,
+    beta_nll: float,
+    obs_r: np.ndarray,
+    obs_a: np.ndarray,
+) -> CEFWProbabilisticEnsemble:
+    """Vectorized torch.func.vmap multi-task training across M ensemble members for one LOTO fold."""
+    M = fold_ens.num_members
+    epochs = int(fold_cfg.get("ens_epochs", 60))
+    bs = int(fold_cfg.get("ens_batch_size", 512))
+    eval_every = max(1, int(fold_cfg.get("ens_eval_every", 10)))
+    lr = float(fold_cfg.get("lr", 0.0025))
+    wd = float(fold_cfg.get("weight_decay", 0.001))
+    lambda_ce = float(fold_cfg.get("lambda_ce", 1.5))
+    lambda_var = float(fold_cfg.get("lambda_var", 1.0))
+    var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
+    cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
+    lambda_nll = float(fold_cfg.get("lambda_nll", 0.75))
+    use_amp = bool(fold_cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
+
+    fold_ens.set_observed_support(obs_r, obs_a)
+    fold_ens.zero_unobserved_residuals()
+    for m in fold_ens.members:
+        m.to(device)
+
+    cls_xv = torch.from_numpy(fold_train["cls_xv"]).to(device)
+    cls_xu = torch.from_numpy(fold_train["cls_xu"]).to(device)
+    cls_rel = torch.from_numpy(fold_train["cls_rel"]).to(device)
+    cls_anc = torch.from_numpy(fold_train["cls_anc"]).to(device)
+    cls_y = torch.from_numpy(outcome_val_to_idx(fold_train["cls_outcome"])).to(device)
+
+    tr_xv = torch.from_numpy(fold_train["tr_xv"]).to(device)
+    tr_xv_full = torch.from_numpy(fold_train["tr_xv_full"]).to(device)
+    tr_xu = torch.from_numpy(fold_train["tr_xu"]).to(device)
+    tr_rel = torch.from_numpy(fold_train["tr_rel"]).to(device)
+    tr_anc = torch.from_numpy(fold_train["tr_anc"]).to(device)
+    tr_oidx = torch.from_numpy(outcome_val_to_idx(fold_train["tr_outcome"])).to(device)
+    tr_delta = torch.from_numpy(fold_train["tr_delta_eta"]).to(device)
+
+    vt = prepare_val_tensors(fold_inner_val, device)
+    val_xv = vt["cls_xv"]
+    val_xu = vt["cls_xu"]
+    val_rel = vt["cls_rel"]
+    val_anc = vt["cls_anc"]
+    val_y_cls = fold_inner_val["cls_outcome"]
+    val_txv = vt["tr_xv"]
+    val_txv_full = vt["tr_xv_full"]
+    val_txu = vt["tr_xu"]
+    val_trel = vt["tr_rel"]
+    val_tanc = vt["tr_anc"]
+    val_toid = vt["tr_oidx"]
+    val_tdelta_true = fold_inner_val["tr_delta_eta"]
+    val_nn_mask = fold_inner_val["tr_outcome"] != 0
+
+    counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
+    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+
+    n_cls = cls_xv.shape[0]
+    n_tr = tr_xv.shape[0]
+    n_boot_cls = min(n_cls, max(16, int(0.85 * n_cls)))
+    n_boot_tr = min(n_tr, max(16, int(0.85 * n_tr)))
+    boot_cls_list = []
+    boot_tr_list = []
+    for mi in range(M):
+        rng = np.random.default_rng(fold_seed + 1009 * (mi + 1))
+        boot_tr_list.append(rng.choice(n_tr, size=n_boot_tr, replace=False))
+        boot_cls_list.append(rng.choice(n_cls, size=n_boot_cls, replace=False))
+    boot_cls = torch.from_numpy(np.stack(boot_cls_list, axis=0)).to(device)
+    boot_tr = torch.from_numpy(np.stack(boot_tr_list, axis=0)).to(device)
+
+    steps_per_ep = max(1, max(n_boot_cls, n_boot_tr) // bs)
+
+    torch.manual_seed(fold_seed + 1009)
+    raw_params, raw_buffers = stack_module_state(fold_ens.members)
+    params = {k: nn.Parameter(v.detach().clone()) for k, v in raw_params.items()}
+    buffers = {k: v.detach().clone() for k, v in raw_buffers.items()}
+
+    opt = torch.optim.AdamW(list(params.values()), lr=lr, weight_decay=wd)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=2e-4)
+
+    template = fold_ens.members[0]
+    step_kwargs = {
+        "_mode": "ens_train_step",
+        "beta_nll": beta_nll,
+        "lambda_nll": lambda_nll,
+        "lambda_ce": lambda_ce,
+        "lambda_var": lambda_var,
+        "var_c": var_c,
+        "cov_c": cov_c,
+    }
+
+    def _member_train_step(p, b, ic_m, it_m):
+        return functional_call(
+            template,
+            (p, b),
+            (
+                cls_xv[ic_m], cls_xu[ic_m], cls_rel[ic_m], cls_anc[ic_m], cls_y[ic_m],
+                tr_xv[it_m], tr_xu[it_m], tr_xv_full[it_m], tr_rel[it_m], tr_anc[it_m], tr_oidx[it_m], tr_delta[it_m],
+                ce_weights,
+            ),
+            step_kwargs,
+        )
+
+    vmapped_train_step = vmap(_member_train_step, in_dims=(0, 0, 0, 0), randomness="different")
+
+    def _member_eval_val(p, b):
+        return functional_call(
+            template,
+            (p, b),
+            (val_xv, val_xu, val_rel, val_anc, val_txv, val_txv_full, val_txu, val_trel, val_tanc, val_toid),
+            {"_mode": "eval_val_member"},
+        )
+
+    vmapped_eval_val = vmap(_member_eval_val, in_dims=(0, 0))
+
+    best_scores = [-1e9] * M
+    best_states: List[Optional[Dict[str, torch.Tensor]]] = [None] * M
+
+    for ep in range(epochs):
+        template.train()
+        cls_member_batches = [_iter_epoch_batches(n_boot_cls, bs, steps_per_ep, device) for _ in range(M)]
+        tr_member_batches = [_iter_epoch_batches(n_boot_tr, bs, steps_per_ep, device) for _ in range(M)]
+        for step_idx in range(steps_per_ep):
+            opt.zero_grad()
+            ic = torch.stack([boot_cls[mi, cls_member_batches[mi][step_idx]] for mi in range(M)], dim=0)
+            it = torch.stack([boot_tr[mi, tr_member_batches[mi][step_idx]] for mi in range(M)], dim=0)
+            with amp_autocast(device, use_amp=use_amp):
+                losses = vmapped_train_step(params, buffers, ic, it)
+                total_loss = losses.sum()
+            if scaler is not None:
+                scaler.scale(total_loss).backward()
+                scaler.unscale_(opt)
+                _clip_stacked_grad_norm_(params, 2.0, M)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                total_loss.backward()
+                _clip_stacked_grad_norm_(params, 2.0, M)
+                opt.step()
+
+        scheduler.step()
+        if (ep + 1) % eval_every == 0 or ep == epochs - 1:
+            template.eval()
+            with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
+                o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all = vmapped_eval_val(params, buffers)
+            o_probs_np = o_probs_all.float().cpu().numpy()
+            dh_np_all = dh_all.float().cpu().numpy()
+            dz_p_all = (zp_all.float() - ztv_all.float()).cpu().numpy()
+            dz_t_all = (ztf_all.float() - ztv_all.float()).cpu().numpy()
+            ed_np_all = ed_all.float().cpu().numpy()
+
+            for mi in range(M):
+                o_pred = o_probs_np[mi].argmax(axis=1) - 1
+                acc = float((o_pred == val_y_cls).mean())
+                dh_np = dh_np_all[mi]
+                rho = (
+                    float(spearmanr(dh_np, val_tdelta_true).statistic)
+                    if np.std(dh_np) > 1e-8 and np.std(val_tdelta_true) > 1e-8
+                    else 0.0
+                )
+                if np.isnan(rho):
+                    rho = 0.0
+                ed_np = ed_np_all[mi]
+                rho_exp = (
+                    float(spearmanr(ed_np, val_tdelta_true).statistic)
+                    if np.std(ed_np) > 1e-8 and np.std(val_tdelta_true) > 1e-8
+                    else 0.0
+                )
+                if np.isnan(rho_exp):
+                    rho_exp = 0.0
+                delta_rmse = float(np.sqrt(np.mean((dh_np - val_tdelta_true) ** 2)))
+                delta_r10 = compute_retrieval_recall_at_k(
+                    dz_p_all[mi][val_nn_mask][:300],
+                    dz_t_all[mi][val_nn_mask][:300],
+                    k=10,
+                )
+                score = (
+                    0.7 * rho
+                    + 0.6 * rho_exp
+                    + 1.2 * delta_r10
+                    + 0.6 * acc
+                    - 0.4 * delta_rmse
+                )
+                if score > best_scores[mi]:
+                    best_scores[mi] = score
+                    best_states[mi] = {
+                        **{k: v[mi].detach().cpu().clone() for k, v in params.items()},
+                        **{k: v[mi].detach().cpu().clone() for k, v in buffers.items()},
+                    }
+
+    for mi, m in enumerate(fold_ens.members):
+        if best_states[mi] is not None:
+            m.load_state_dict(best_states[mi])
+        else:
+            m.load_state_dict({
+                **{k: v[mi].detach().cpu().clone() for k, v in params.items()},
+                **{k: v[mi].detach().cpu().clone() for k, v in buffers.items()},
+            })
+        m.to(device)
+        m.eval()
+    fold_ens.set_observed_support(obs_r, obs_a)
+    fold_ens.zero_unobserved_residuals()
+    fold_ens.sync_stacked_params()
+    return fold_ens
+
+
 def fit_loto_ensemble_outcome_temp(
     oracle,
     ego_cache,
@@ -628,6 +851,7 @@ def fit_loto_ensemble_outcome_temp(
     min_fold_val_pos: int = 4,
     include_masked16_diag: bool = False,
     val_frac: float = 0.20,
+    use_vmap: bool = True,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -644,6 +868,8 @@ def fit_loto_ensemble_outcome_temp(
 
     fold_cfg = dict(wm_cfg)
     fold_cfg["ens_epochs"] = epochs
+    use_amp = bool(fold_cfg.get("use_amp", True))
+    use_vmap_fold = bool(use_vmap) and n_members > 1 and (_train_prob_member is _ORIG_TRAIN_PROB_MEMBER)
 
     pool = build_loto_replay_pool(
         oracle=oracle,
@@ -712,17 +938,41 @@ def fit_loto_ensemble_outcome_temp(
             hidden_dim=hidden_dim,
             num_rel_types=4,
         )
-        for mi, member in enumerate(fold_ens.members):
-            trained_m, _ = _train_prob_member(
-                member,
-                fold_train,
-                fold_inner_val,
-                fold_cfg,
-                device,
-                member_seed=seed + 3001 + 100 * fi + 1009 * (mi + 1),
+        obs_r, obs_a = compute_train_data_support(
+            fold_train,
+            num_rel_types=fold_ens.num_rel_types,
+            num_ancestries=fold_ens.num_ancestries,
+        )
+        fold_ens.set_observed_support(obs_r, obs_a)
+        fold_ens.zero_unobserved_residuals()
+
+        if use_vmap_fold:
+            fold_ens = _train_loto_fold_ensemble_vmap(
+                fold_ens=fold_ens,
+                fold_train=fold_train,
+                fold_inner_val=fold_inner_val,
+                fold_cfg=fold_cfg,
+                device=device,
+                fold_seed=seed + 3001 + 100 * fi,
                 beta_nll=beta_nll,
+                obs_r=obs_r,
+                obs_a=obs_a,
             )
-            fold_ens.members[mi] = trained_m
+        else:
+            for mi, member in enumerate(fold_ens.members):
+                trained_m, _ = _train_prob_member(
+                    member,
+                    fold_train,
+                    fold_inner_val,
+                    fold_cfg,
+                    device,
+                    member_seed=seed + 3001 + 100 * fi + 1009 * (mi + 1),
+                    beta_nll=beta_nll,
+                )
+                fold_ens.members[mi] = trained_m
+            fold_ens.set_observed_support(obs_r, obs_a)
+            fold_ens.zero_unobserved_residuals()
+            fold_ens.sync_stacked_params()
 
         fold_ens.eval()
         with torch.no_grad():
@@ -730,7 +980,12 @@ def fit_loto_ensemble_outcome_temp(
             xu_va = torch.from_numpy(fold_eval["cls_xu"]).to(device)
             rt_va = torch.from_numpy(fold_eval["cls_rel"]).to(device)
             at_va = torch.from_numpy(fold_eval["cls_anc"]).to(device)
-            l_va_m = fold_ens.predict_outcome_logits_members(xv_va, xu_va, rt_va, at_va).cpu().numpy()
+            l_va_m = (
+                fold_ens.predict_outcome_logits_members(xv_va, xu_va, rt_va, at_va, use_amp=use_amp)
+                .float()
+                .cpu()
+                .numpy()
+            )
 
             l_m16_m = None
             if include_masked16_diag:
@@ -739,9 +994,14 @@ def fit_loto_ensemble_outcome_temp(
                     xu_m16[:, :16] = train_mean_16[None, :]
                     if eff_zero_cols:
                         xu_m16[:, eff_zero_cols] = 0.0
-                l_m16_m = fold_ens.predict_outcome_logits_members(
-                    xv_va, torch.from_numpy(xu_m16).to(device), rt_va, at_va
-                ).cpu().numpy()
+                l_m16_m = (
+                    fold_ens.predict_outcome_logits_members(
+                        xv_va, torch.from_numpy(xu_m16).to(device), rt_va, at_va, use_amp=use_amp
+                    )
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
 
         y_va = outcome_val_to_idx(fold_eval["cls_outcome"])
         oof_logits_members.append(l_va_m)

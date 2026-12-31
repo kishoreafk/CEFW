@@ -472,11 +472,16 @@ def _gaussian_kl_div(
     mu_pred: torch.Tensor,
     lv_pred: torch.Tensor,
 ) -> torch.Tensor:
-    """Mean per-dimension KL(N(mu_tgt, exp(lv_tgt)) || N(mu_pred, exp(lv_pred)))."""
-    var_tgt = torch.exp(lv_tgt)
-    var_pred = torch.exp(lv_pred)
-    kl = 0.5 * (lv_pred - lv_tgt + (var_tgt + (mu_tgt - mu_pred).pow(2)) / var_pred - 1.0)
-    return kl.mean()
+    """Mean per-dimension KL(N(mu_tgt, exp(lv_tgt)) || N(mu_pred, exp(lv_pred))) in FP32."""
+    with fp32_autocast(mu_tgt.device):
+        mu_t = mu_tgt.float()
+        lv_t = lv_tgt.float()
+        mu_p = mu_pred.float()
+        lv_p = lv_pred.float()
+        var_tgt = torch.exp(lv_t)
+        var_pred = torch.exp(lv_p)
+        kl = 0.5 * (lv_p - lv_t + (var_tgt + (mu_t - mu_p).pow(2)) / var_pred - 1.0)
+        return kl.mean()
 
 
 def train_go_cbed_proxy(
@@ -564,7 +569,7 @@ def train_go_cbed_proxy(
                 )
                 with torch.no_grad():
                     mu_target, lv_target = model.encode_params(txv_full[it])
-                post_loss = F.mse_loss(mu1, mu_target) + 0.5 * F.mse_loss(lv1, lv_target)
+                post_loss = _gaussian_kl_div(mu_target, lv_target, mu1, lv1)
 
             loss = y_loss + beta_kl * kl + 0.5 * o_loss + lambda_post * post_loss
         if scaler is not None:
@@ -575,6 +580,7 @@ def train_go_cbed_proxy(
         else:
             loss.backward()
             opt.step()
+        model.zero_unobserved_residuals()
 
     model.eval()
     return model
@@ -626,7 +632,7 @@ def online_update_go_cbed(
                 mu1, lv1 = model.predict_posterior_params(mu_v, lv_v, mu_u, trel, tanc, ty)
                 with torch.no_grad():
                     mu_target, lv_target = model.encode_params(tpost_xv)
-                loss = loss + 0.5 * (F.mse_loss(mu1, mu_target) + 0.5 * F.mse_loss(lv1, lv_target))
+                loss = loss + 0.5 * _gaussian_kl_div(mu_target, lv_target, mu1, lv1)
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -635,4 +641,5 @@ def online_update_go_cbed(
         else:
             loss.backward()
             opt.step()
+        model.zero_unobserved_residuals()
     model.eval()

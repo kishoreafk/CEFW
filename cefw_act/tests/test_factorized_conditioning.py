@@ -545,3 +545,66 @@ def test_ad_oracle_handles_absent_gene_disease_and_anc1():
     )
     assert np.all(tr_data["cls_rel"] == REL_GENE_TISSUE)
     assert np.all(tr_data["cls_anc"] == ANC_EUR)
+
+
+def test_factorized_vmap_mixed_observed_counts_parity():
+    """vmap over stacked FactorizedEmbedding and FactorizedBilinear with counts (0, 1, >1) matches sequential execution."""
+    from torch.func import functional_call, stack_module_state, vmap
+    from cefw_act.models.factorized import FactorizedBilinear, FactorizedEmbedding
+
+    torch.manual_seed(17)
+    masks_rel = [
+        [False, False, False, False],  # 0 observed
+        [True, False, False, False],   # 1 observed
+        [True, False, True, False],    # >1 observed
+    ]
+    masks_anc = [
+        [False, False],  # 0 observed
+        [True, False],   # 1 observed
+        [True, True],    # >1 observed
+    ]
+
+    embs = []
+    bils = []
+    for r_m, a_m in zip(masks_rel, masks_anc):
+        e = FactorizedEmbedding(4, 8)
+        b = FactorizedBilinear(4, 2, rank=4)
+        with torch.no_grad():
+            e.residual.copy_(torch.randn_like(e.residual))
+            b.rel_residual.copy_(torch.randn_like(b.rel_residual))
+            b.anc_residual.copy_(torch.randn_like(b.anc_residual))
+        e.set_observed_mask(r_m)
+        b.set_observed_support(r_m, a_m)
+        # Re-inject non-zero values into unobserved rows to verify forward masking is also branchless
+        with torch.no_grad():
+            e.residual.add_(0.5)
+            b.rel_residual.add_(0.5)
+            b.anc_residual.add_(0.5)
+        embs.append(e)
+        bils.append(b)
+
+    rel_idx = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    anc_idx = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+
+    # Stacked vmap execution for FactorizedEmbedding
+    e_params, e_buffers = stack_module_state(embs)
+    e_vmap_out = vmap(lambda p, b: functional_call(embs[0], (p, b), (rel_idx,)))(e_params, e_buffers)
+    e_seq_out = torch.stack([e(rel_idx) for e in embs], dim=0)
+    torch.testing.assert_close(e_vmap_out, e_seq_out, atol=1e-6, rtol=0.0)
+    # Count 0 and 1 must produce outputs identical to base for all indices
+    for mi in (0, 1):
+        torch.testing.assert_close(e_vmap_out[mi], embs[mi].base.unsqueeze(0).expand(4, -1), atol=1e-6, rtol=0.0)
+    # Count >1: unobserved indices 1, 3 equal base; observed indices 0, 2 differ from base
+    torch.testing.assert_close(e_vmap_out[2, 1], embs[2].base, atol=1e-6, rtol=0.0)
+    torch.testing.assert_close(e_vmap_out[2, 3], embs[2].base, atol=1e-6, rtol=0.0)
+    assert not torch.allclose(e_vmap_out[2, 0], embs[2].base)
+    assert not torch.allclose(e_vmap_out[2, 2], embs[2].base)
+
+    # Stacked vmap execution for FactorizedBilinear
+    b_params, b_buffers = stack_module_state(bils)
+    b_vmap_out = vmap(lambda p, b: functional_call(bils[0], (p, b), (rel_idx, anc_idx)))(b_params, b_buffers)
+    b_seq_out = torch.stack([b(rel_idx, anc_idx) for b in bils], dim=0)
+    torch.testing.assert_close(b_vmap_out, b_seq_out, atol=1e-6, rtol=0.0)
+    for mi in (0, 1):
+        torch.testing.assert_close(b_vmap_out[mi], bils[mi].base.unsqueeze(0).expand(4, -1, -1), atol=1e-6, rtol=0.0)
+
