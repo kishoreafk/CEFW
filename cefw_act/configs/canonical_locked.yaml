@@ -40,6 +40,7 @@ world_model:
   weight_decay: 0.001
   epochs: 90
   loto_epochs: 35
+  loto_class_prior_bias: true
   batch_size: 256
   lambda_ce: 1.5
   lambda_var: 1.0

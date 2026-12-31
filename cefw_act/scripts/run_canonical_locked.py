@@ -26,7 +26,7 @@ import sys
 import time
 import zlib
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import psutil
@@ -138,6 +138,7 @@ def run_locked_episode(
     save_trace: bool = False,
     log_surr_corr: bool = False,
     ego_raw_0=None,
+    outcome_logit_bias: Optional[Sequence[float]] = None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = make_policy_rng(seed, policy_name)
@@ -332,6 +333,7 @@ def run_locked_episode(
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
+                outcome_logit_bias=outcome_logit_bias,
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -342,6 +344,7 @@ def run_locked_episode(
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
+                outcome_logit_bias=outcome_logit_bias,
             )
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "cefw_ecsc_raw_taucal":
@@ -362,6 +365,7 @@ def run_locked_episode(
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
+                outcome_logit_bias=outcome_logit_bias,
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -496,6 +500,7 @@ def resolve_canonical_config(cfg: dict, args: argparse.Namespace) -> Tuple[dict,
             ("use_mvcp", ("conformal", "use_mvcp"), False, bool, "use_mvcp"),
             ("use_mondrian_tv", ("conformal", "use_mondrian_tv"), True, bool, "use_mondrian_tv"),
             ("loto_epochs", ("world_model", "loto_epochs"), 35, int, "loto_epochs"),
+            ("loto_class_prior_bias", ("world_model", "loto_class_prior_bias"), True, bool, "loto_class_prior_bias"),
             ("go_lr", ("go_cbed_baseline", "lr"), 0.003, float, "go_lr"),
             ("go_epochs", ("go_cbed_baseline", "epochs"), 30, int, "go_epochs"),
             ("go_beta_kl", ("go_cbed_baseline", "beta_kl"), 0.05, float, "go_beta_kl"),
@@ -620,7 +625,11 @@ def _worker_canonical_seed(
     )
     go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
-    u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device)
+    outcome_logit_bias = loto_audit.get("logit_bias")
+    u0_audit = audit_u0_per_study(
+        ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device,
+        outcome_logit_bias=outcome_logit_bias,
+    )
 
     pol_res, traces = {}, {}
     for pol in policies:
@@ -635,6 +644,7 @@ def _worker_canonical_seed(
             save_trace=(pol in trace_pols),
             log_surr_corr=log_surr_corr,
             ego_raw_0=ego_raw_0,
+            outcome_logit_bias=outcome_logit_bias,
         )
         pol_res[pol] = ep
         if tr is not None:
@@ -693,7 +703,7 @@ def main() -> int:
     ap.add_argument("--loto-epochs", type=int, default=None)
     ap.add_argument("--go-epochs", type=int, default=None)
     ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
-    ap.add_argument("--loto-class-prior-bias", action="store_true")
+    ap.add_argument("--loto-class-prior-bias", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--log-surr-corr", action="store_true", default=False)
     add_num_gpus_arg(ap)
     args = ap.parse_args()
@@ -756,7 +766,7 @@ def main() -> int:
             "diversity_rho": args.diversity_rho,
             "loto_num_members": args.loto_num_members,
             "loto_nll_weighting": args.loto_nll_weighting,
-            "loto_class_prior_bias": args.loto_class_prior_bias,
+            "loto_class_prior_bias": eff["loto_class_prior_bias"],
             "log_surr_corr": args.log_surr_corr,
         },
         num_gpus=args.num_gpus,
@@ -781,7 +791,7 @@ def main() -> int:
         "loto_num_members": args.loto_num_members,
         "loto_epochs": eff["loto_epochs"],
         "loto_nll_weighting": args.loto_nll_weighting,
-        "loto_class_prior_bias": args.loto_class_prior_bias,
+        "loto_class_prior_bias": eff["loto_class_prior_bias"],
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),

@@ -25,7 +25,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import psutil
@@ -193,9 +193,15 @@ def audit_u0_per_study(
     va_data: dict,
     t_out: float,
     device: torch.device,
+    outcome_logit_bias: Optional[Sequence[float]] = None,
 ) -> dict:
     """Read-only Step 1a calibration audit of p_hat(o != 0 | e) on observed val_data & full U_0."""
     ens_wm.eval()
+    bias_np = (
+        np.asarray(outcome_logit_bias, dtype=np.float64)
+        if outcome_logit_bias is not None
+        else None
+    )
     # Observed val_data calibration
     v_xv = torch.from_numpy(va_data["cls_xv"]).to(device)
     v_xu = torch.from_numpy(va_data["cls_xu"]).to(device)
@@ -204,7 +210,9 @@ def audit_u0_per_study(
     v_y = outcome_val_to_idx(va_data["cls_outcome"])
     v_lm = ens_wm.predict_outcome_logits_members(v_xv, v_xu, v_rel, v_anc).cpu().numpy()
     obs_val_raw = compute_3class_cal_metrics(_ens_probs_from_member_logits(v_lm, 1.0), v_y)
-    obs_val_cal = compute_3class_cal_metrics(_ens_probs_from_member_logits(v_lm, t_out), v_y)
+    obs_val_cal = compute_3class_cal_metrics(
+        _ens_probs_from_member_logits(v_lm, t_out, logit_bias=bias_np), v_y
+    )
 
     # Full U_0 at t=0 (read-only audit!)
     queries = oracle.get_unmeasured_queries()
@@ -225,7 +233,7 @@ def audit_u0_per_study(
     p_raw, mu_pred, _, _, _ = ens_wm.predict_batch(ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=1.0)
     mu_np = mu_pred.cpu().numpy()
     p_raw_np = _ens_probs_from_member_logits(lm_u0, 1.0)
-    p_cal_np = _ens_probs_from_member_logits(lm_u0, t_out)
+    p_cal_np = _ens_probs_from_member_logits(lm_u0, t_out, logit_bias=bias_np)
     p_anc0_np = _ens_probs_from_member_logits(lm_u0_anc0, 1.0)
 
     qids = queries.query_id
@@ -492,6 +500,7 @@ def run_surgical_episode(
                 uniform_nonnull=bool(pol_cfg.get("uniform_nonnull", False)),
                 use_rem_var_only=bool(pol_cfg.get("use_rem_var_only", False)),
                 tau_seed=derive_seed(seed, policy_name, t),
+                outcome_logit_bias=pol_cfg.get("outcome_logit_bias"),
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=div_rho
@@ -732,29 +741,33 @@ def _run_surgical_seed(
     )
 
     # Step 1a: Read-only per-study calibration audit on full U_0 + obs va_cal_data
-    u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device)
+    outcome_logit_bias = loto_audit.get("logit_bias")
+    u0_audit = audit_u0_per_study(
+        ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device,
+        outcome_logit_bias=outcome_logit_bias,
+    )
 
     if disease == "ad":
         pol_specs = {
             "entropy": {"kind": "entropy"},
             "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
             "ecsc_raw_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
-            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
-            "ecsc_Tout_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
+            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "diversity_rho": diversity_rho},
+            "ecsc_Tout_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "diversity_rho": diversity_rho},
             "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": diversity_rho},
             "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": diversity_rho},
-            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
-            "ecsc_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "use_rem_var_only": True, "diversity_rho": diversity_rho},
         }
         trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
     else:
         pol_specs = {
             "entropy": {"kind": "entropy"},
             "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": diversity_rho},
-            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": diversity_rho},
+            "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "diversity_rho": diversity_rho},
             "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": diversity_rho},
             "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": diversity_rho},
-            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": diversity_rho},
+            "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "outcome_logit_bias": outcome_logit_bias, "use_rem_var_only": True, "diversity_rho": diversity_rho},
         }
         trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
 
@@ -813,7 +826,7 @@ def main() -> int:
     ap.add_argument("--loto-num-members", type=int, default=5)
     ap.add_argument("--loto-epochs", type=int, default=60)
     ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
-    ap.add_argument("--loto-class-prior-bias", action="store_true")
+    ap.add_argument("--loto-class-prior-bias", action=argparse.BooleanOptionalAction, default=True)
     add_num_gpus_arg(ap)
     args = ap.parse_args()
 

@@ -241,6 +241,32 @@ class ConformalShortlistTracker:
             self._cal_round_weights = w_dr
             self._disjoint_weights_updated_round = int(round_idx)
 
+    @staticmethod
+    def _ess_aware_test_weight(n_g: int, ess_g: float, alpha: float) -> float:
+        """Compute Kish-ESS finite-sample test_weight for unit-mean normalized stratum weights.
+
+        Grounded in Tibshirani et al. (NeurIPS 2019) and Barber et al. (Annals of Statistics 2023):
+          - Under covariate-shift weights normalized to unit mean (sum w_g = n_g), the expected
+            target-distribution test weight is E_Q[w] = E_P[w^2] / E_P[w] = n_g / ess_g, which
+            equivalently replaces the unweighted (n_g + 1) / n_g finite-sample factor with
+            (ess_g + 1) / ess_g.
+          - When weights are non-uniform (ess_g < n_g), adds a half-standard-error excess
+            variance buffer sqrt(alpha * (1 - alpha) * (1/ess_g - 1/n_g)) to account for
+            weighted empirical CDF variance across strata.
+          - Reduces exactly to 1.0 when weights are uniform (ess_g == n_g), and caps safely
+            below n_g * alpha / (1 - alpha) so small strata never collapse trivially to 1.0.
+        """
+        n_f = float(max(n_g, 1))
+        ess_safe = min(n_f, max(float(ess_g), 1.0))
+        if abs(n_f - ess_safe) <= 1e-9:
+            return 1.0
+        tw_shift = n_f / ess_safe
+        var_excess = max(1.0 / ess_safe - 1.0 / n_f, 0.0)
+        se_excess = float(np.sqrt(alpha * (1.0 - alpha) * var_excess))
+        tw = tw_shift + 0.5 * n_f * se_excess / max(1.0 - alpha, 1e-6)
+        max_tw = max(1.0, (n_f * alpha / max(1.0 - alpha, 1e-6)) - 1e-6)
+        return float(min(tw, max_tw))
+
     def _compute_mvcp_quantiles(
         self,
         cal_scores: np.ndarray,
@@ -251,9 +277,10 @@ class ConformalShortlistTracker:
     ) -> np.ndarray:
         """Multivalid Conformal Prediction (MVCP) group-conditional quantile adjustment.
 
-        Computes exact weighted group-conditional quantiles with finite-sample test_weight
-        in every quantile and empirical coverage check denominator, applying shrinkage toward
-        q_base only when effective sample size (ESS) falls below the stratum threshold.
+        Computes exact weighted group-conditional quantiles with ESS-aware finite-sample
+        test_weight in every quantile and empirical coverage check denominator, applying
+        shrinkage toward q_base only when effective sample size (ESS) falls below the
+        stratum threshold.
         """
         q_out = np.full(len(cand_groups), q_base, dtype=np.float64)
         if not self.use_mvcp:
@@ -265,7 +292,8 @@ class ConformalShortlistTracker:
         group_q: Dict[int, float] = {}
         for g in unique_g:
             m_cal = cal_groups == g
-            if int(m_cal.sum()) < min_stratum_n:
+            n_g = int(m_cal.sum())
+            if n_g < min_stratum_n:
                 group_q[int(g)] = q_base
                 continue
             sc_g = cal_scores[m_cal]
@@ -274,16 +302,15 @@ class ConformalShortlistTracker:
             if w_g_sum <= 1e-12:
                 w_g = np.ones_like(w_g)
                 w_g_sum = float(len(w_g))
-            tw_g = float(np.mean(w_g))
             ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
-            # weighted_conformal_quantile normalizes w_g to unit mean, so test_weight=1.0
-            # is scale-consistent with mean(w_g) in the unnormalized weighting.
-            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=1.0)
+            tw_eff = self._ess_aware_test_weight(n_g, ess, self.alpha)
+            tw_g = float(np.mean(w_g)) * tw_eff
+            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_eff)
 
             if ess < ess_threshold:
                 lam = ess / ess_threshold
                 q_blend = (1.0 - lam) * q_base + lam * q_g
-                # Finite-sample weighted empirical coverage check including test_weight in denominator
+                # Finite-sample weighted empirical coverage check including ESS-aware test_weight
                 cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(w_g_sum + tw_g, 1e-12))
                 if cov_g < (1.0 - self.alpha):
                     q_blend = max(q_blend, q_g)
@@ -306,9 +333,10 @@ class ConformalShortlistTracker:
         """Exact finite-sample Mondrian + density-ratio/TV-decay conformal quantiles.
 
         Each stratum normalizes its calibration weights to unit mean inside
-        weighted_conformal_quantile so stratum calibration mass n_g is preserved
-        relative to test_weight = 1.0 across long horizons. Applies shrinkage toward
-        q_global only when effective sample size falls below min_mondrian_group_n.
+        weighted_conformal_quantile and uses an ESS-aware finite-sample test_weight
+        so per-stratum coverage reliably meets >= 1 - alpha under non-uniform shift
+        weights. Applies shrinkage toward q_global only when ESS falls below
+        min_mondrian_group_n.
         """
         q_out = np.full(len(cand_groups), q_global, dtype=np.float64)
         ess_threshold = float(self.min_mondrian_group_n)
@@ -316,7 +344,8 @@ class ConformalShortlistTracker:
         group_q: Dict[int, float] = {}
         for g in unique_g:
             m_cal = cal_groups == g
-            if int(m_cal.sum()) < self.min_mondrian_group_n:
+            n_g = int(m_cal.sum())
+            if n_g < self.min_mondrian_group_n:
                 group_q[int(g)] = q_global
                 continue
             sc_g = cal_scores[m_cal]
@@ -325,9 +354,10 @@ class ConformalShortlistTracker:
             if w_g_sum <= 1e-12:
                 w_g = np.ones_like(w_g)
                 w_g_sum = float(len(w_g))
-            tw_g = float(np.mean(w_g))
             ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
-            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=1.0)
+            tw_eff = self._ess_aware_test_weight(n_g, ess, self.alpha)
+            tw_g = float(np.mean(w_g)) * tw_eff
+            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_eff)
 
             if ess < ess_threshold:
                 lam = ess / ess_threshold
