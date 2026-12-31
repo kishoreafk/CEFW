@@ -431,17 +431,18 @@ def test_sign_multihop_scorer_counterfactual_parity_and_inductive_isolation():
 
 
 def test_v9_canonical_locked_yaml_contract():
-    """Verify v9 canonical_locked.yaml contract and dead counterfactual call removal."""
+    """Verify canonical_locked.yaml retains v9 hybrid HGT+SIGN-MLP + NNLS stacking and dead call removal."""
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
     assert ycfg["base_scorer"]["num_ensemble_members"] == 3
     assert ycfg["base_scorer"]["use_sign_mlp_ensemble"] is True
     assert ycfg["base_scorer"]["sign_mlp_num_members"] == 3
     assert ycfg["base_scorer"]["sign_mlp_epochs"] == 40
-    assert ycfg["world_model"]["tissue_balanced_outcome_ce"] is True
-    assert ycfg["world_model"]["tissue_cal_reg_weight"] > 0.0
-    assert ycfg["world_model"]["tissue_coral_weight"] > 0.0
-    assert ycfg["world_model"]["delta_raw_feature_skip"] is True
-    assert 0.0 < ycfg["world_model"]["wm_ema_decay"] < 1.0
+    # v10 reverted regressing v9 world-model flags to opt-in off while preserving NNLS stacking
+    assert ycfg["world_model"]["tissue_balanced_outcome_ce"] is False
+    assert ycfg["world_model"]["tissue_cal_reg_weight"] == pytest.approx(0.0)
+    assert ycfg["world_model"]["tissue_coral_weight"] == pytest.approx(0.0)
+    assert ycfg["world_model"]["delta_raw_feature_skip"] is False
+    assert ycfg["world_model"]["wm_ema_decay"] == pytest.approx(0.0)
     assert ycfg["world_model"]["weighted_ensemble_members"] is True
 
     # Ensure dead duplicate exact_counterfactual_logit_shifts call before `if log_surr_corr:` is removed

@@ -549,6 +549,74 @@ def _apply_tissue_context_dropout(
     return xu * (1.0 - mask) + xu_mean * mask
 
 
+def _perturb_outcome_zu(
+    z_u: torch.Tensor,
+    zu_dropout: float = 0.0,
+    zu_mixup_alpha: float = 0.0,
+    training: bool = True,
+) -> torch.Tensor:
+    """vmap-safe tissue-embedding dropout & inter-tissue manifold mixup strictly inside outcome_head.
+
+    Applied ONLY to the z_u tensor entering outcome_head during training (never to delta_head
+    or during eval), preventing outcome_head from memorizing individual G_0 tissue embeddings.
+    """
+    p_drop = float(zu_dropout)
+    alpha = float(zu_mixup_alpha)
+    if (not training) or (p_drop <= 0.0 and alpha <= 0.0):
+        return z_u
+    z_out = z_u
+    if alpha > 0.0 and z_out.shape[0] >= 2:
+        b = z_out.shape[0]
+        # argsort(rand) is 100% compatible with torch.func.vmap(..., randomness="different")
+        perm = torch.argsort(torch.rand(b, device=z_out.device))
+        u = torch.rand(b, 1, device=z_out.device, dtype=z_out.dtype)
+        # Concentration in [0.5, 1.0] controlled by alpha (mirrors max(Beta(a,a), 1-Beta(a,a)))
+        lam = 1.0 - 0.5 * u.pow(1.0 / max(alpha, 1e-3))
+        z_out = lam * z_out + (1.0 - lam) * z_out[perm]
+    if p_drop > 0.0:
+        z_out = F.dropout(z_out, p=min(max(p_drop, 0.0), 0.9), training=True)
+    return z_out
+
+
+def _fit_ridge_affine_delta_calibration(
+    mu_nn: np.ndarray,
+    y_nn: np.ndarray,
+    ridge_a: float = 1e-2,
+    ridge_b: float = 1e-2,
+    scale_bounds: Tuple[float, float] = (0.75, 1.60),
+    bias_bound: float = 0.25,
+) -> Tuple[float, float]:
+    """Closed-form ridge-regularized affine calibration (a * mu + b) shrunk toward (a=1, b=0).
+
+    Strictly fit on out-of-sample val_data non-null transitions only.
+    Returns (1.0, 0.0) if calibration does not strictly improve validation RMSE.
+    """
+    mu = np.asarray(mu_nn, dtype=np.float64).ravel()
+    y = np.asarray(y_nn, dtype=np.float64).ravel()
+    if len(mu) < 2 or not (np.all(np.isfinite(mu)) and np.all(np.isfinite(y))):
+        return 1.0, 0.0
+    r = y - mu
+    ra = max(float(ridge_a), 1e-6)
+    rb = max(float(ridge_b), 1e-6)
+    h00 = float(np.mean(mu * mu)) + ra
+    h01 = float(np.mean(mu))
+    h11 = 1.0 + rb
+    g0 = float(np.mean(mu * r))
+    g1 = float(np.mean(r))
+    det = h00 * h11 - h01 * h01
+    if abs(det) <= 1e-12:
+        return 1.0, 0.0
+    da = (h11 * g0 - h01 * g1) / det
+    db = (-h01 * g0 + h00 * g1) / det
+    cand_a = float(np.clip(1.0 + da, float(scale_bounds[0]), float(scale_bounds[1])))
+    cand_b = float(np.clip(db, -float(bias_bound), float(bias_bound)))
+    rmse_before = float(np.sqrt(np.mean((mu - y) ** 2)))
+    rmse_after = float(np.sqrt(np.mean((cand_a * mu + cand_b - y) ** 2)))
+    if rmse_after < rmse_before - 1e-5:
+        return cand_a, cand_b
+    return 1.0, 0.0
+
+
 def _non_null_delta_loss(
     pred: torch.Tensor,
     target: torch.Tensor,
@@ -596,6 +664,8 @@ class CEFWWorldModel(nn.Module):
         use_cosine_outcome_head: bool = False,
         wide_delta_head: bool = False,
         delta_raw_feature_skip: bool = False,
+        outcome_zu_dropout: float = 0.0,
+        outcome_zu_mixup_alpha: float = 0.0,
     ):
         super().__init__()
         self.ego_dim = ego_dim
@@ -605,6 +675,8 @@ class CEFWWorldModel(nn.Module):
         self.use_cosine_outcome_head = bool(use_cosine_outcome_head)
         self.wide_delta_head = bool(wide_delta_head)
         self.delta_raw_feature_skip = bool(delta_raw_feature_skip)
+        self.outcome_zu_dropout = float(outcome_zu_dropout)
+        self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
 
         # 2-hop ego encoder E_phi (low dropout preserves crisp single-edge delta_z!)
         enc_drop = 0.05
@@ -752,12 +824,17 @@ class CEFWWorldModel(nn.Module):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         compat_feats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        zu_dropout: Optional[float] = None,
+        zu_mixup_alpha: Optional[float] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return (outcome_logits [B, 3], penultimate_hidden [B, hidden_dim//2])."""
         r_e = self.rel_emb(rel_type)
         a_e = self.anc_emb(ancestry)
         if compat_feats is None:
-            b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
+            eff_drop = self.outcome_zu_dropout if zu_dropout is None else float(zu_dropout)
+            eff_mix = self.outcome_zu_mixup_alpha if zu_mixup_alpha is None else float(zu_mixup_alpha)
+            z_u_eff = _perturb_outcome_zu(z_u, eff_drop, eff_mix, training=self.training)
+            b_prod, s_feats = self._compat_features(z_v, z_u_eff, rel_type, ancestry)
         else:
             b_prod, s_feats = compat_feats
         feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
@@ -780,11 +857,16 @@ class CEFWWorldModel(nn.Module):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         compat_feats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        zu_dropout: Optional[float] = None,
+        zu_mixup_alpha: Optional[float] = None,
     ) -> torch.Tensor:
         r_e = self.rel_emb(rel_type)
         a_e = self.anc_emb(ancestry)
         if compat_feats is None:
-            b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
+            eff_drop = self.outcome_zu_dropout if zu_dropout is None else float(zu_dropout)
+            eff_mix = self.outcome_zu_mixup_alpha if zu_mixup_alpha is None else float(zu_mixup_alpha)
+            z_u_eff = _perturb_outcome_zu(z_u, eff_drop, eff_mix, training=self.training)
+            b_prod, s_feats = self._compat_features(z_v, z_u_eff, rel_type, ancestry)
         else:
             b_prod, s_feats = compat_feats
         # Include z_v for SAS/gene bias while avoiding full pairwise (z_v, z_u) ID memorization
@@ -888,6 +970,8 @@ def train_cefw_world_model(
     lambda_var = float(cfg.get("lambda_var", 0.25))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
+    outcome_zu_dropout = float(cfg.get("outcome_zu_dropout", model.outcome_zu_dropout))
+    outcome_zu_mixup_alpha = float(cfg.get("outcome_zu_mixup_alpha", model.outcome_zu_mixup_alpha))
     vrex_outcome_weight = float(cfg.get("vrex_outcome_weight", 0.0))
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
@@ -951,9 +1035,15 @@ def train_cefw_world_model(
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 if tissue_coral_weight > 0.0 and cls_tid is not None and num_tissues >= 2:
-                    o_logits, h_penult = model.predict_outcome_logits_with_hidden(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                    o_logits, h_penult = model.predict_outcome_logits_with_hidden(
+                        zc_v, zc_u, cls_rel[ic], cls_anc[ic],
+                        zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                    )
                 else:
-                    o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                    o_logits = model.predict_outcome_logits(
+                        zc_v, zc_u, cls_rel[ic], cls_anc[ic],
+                        zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                    )
                     h_penult = None
                 sw_b = cls_tissue_w[ic] if cls_tissue_w is not None else None
                 loss_ce = _vmap_cross_entropy(
@@ -1074,10 +1164,14 @@ def train_cefw_world_model(
                 with amp_autocast(device, use_amp=use_amp):
                     if tissue_coral_weight > 0.0 and cls_tid is not None and num_tissues >= 2:
                         o_l, h_p_pol = model.predict_outcome_logits_with_hidden(
-                            zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic]
+                            zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic],
+                            zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
                         )
                     else:
-                        o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
+                        o_l = model.predict_outcome_logits(
+                            zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic],
+                            zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                        )
                         h_p_pol = None
                     sw_pol = cls_tissue_w[ic] if cls_tissue_w is not None else None
                     l_ce = _vmap_cross_entropy(
@@ -1434,6 +1528,8 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         use_cosine_outcome_head: bool = False,
         wide_delta_head: bool = False,
         delta_raw_feature_skip: bool = False,
+        outcome_zu_dropout: float = 0.0,
+        outcome_zu_mixup_alpha: float = 0.0,
     ):
         super().__init__(
             ego_dim=ego_dim,
@@ -1445,6 +1541,8 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             use_cosine_outcome_head=use_cosine_outcome_head,
             wide_delta_head=wide_delta_head,
             delta_raw_feature_skip=delta_raw_feature_skip,
+            outcome_zu_dropout=outcome_zu_dropout,
+            outcome_zu_mixup_alpha=outcome_zu_mixup_alpha,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
@@ -1592,6 +1690,8 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             outcome_label_smoothing = float(kwargs.get("outcome_label_smoothing", 0.0))
             prior_probs = kwargs.get("prior_probs", None)
             tissue_context_dropout = float(kwargs.get("tissue_context_dropout", 0.0))
+            outcome_zu_dropout = float(kwargs.get("outcome_zu_dropout", self.outcome_zu_dropout))
+            outcome_zu_mixup_alpha = float(kwargs.get("outcome_zu_mixup_alpha", self.outcome_zu_mixup_alpha))
             vrex_outcome_weight = float(kwargs.get("vrex_outcome_weight", 0.0))
             tissue_cal_reg_weight = float(kwargs.get("tissue_cal_reg_weight", 0.0))
             tissue_coral_weight = float(kwargs.get("tissue_coral_weight", 0.0))
@@ -1608,9 +1708,15 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             z_all = self.encode(torch.cat([cls_xv_b, cls_xu_in, tr_xv_b, tr_xu_b, tr_xv_full_b], dim=0))
             zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
             if tissue_coral_weight > 0.0 and cls_tid_b is not None and num_tissues >= 2:
-                o_logits, h_penult = self.predict_outcome_logits_with_hidden(zc_v, zc_u, cls_rel_b, cls_anc_b)
+                o_logits, h_penult = self.predict_outcome_logits_with_hidden(
+                    zc_v, zc_u, cls_rel_b, cls_anc_b,
+                    zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                )
             else:
-                o_logits = self.predict_outcome_logits(zc_v, zc_u, cls_rel_b, cls_anc_b)
+                o_logits = self.predict_outcome_logits(
+                    zc_v, zc_u, cls_rel_b, cls_anc_b,
+                    zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                )
                 h_penult = None
             loss_ce = _vmap_cross_entropy(
                 o_logits,
@@ -1748,6 +1854,8 @@ class CEFWProbabilisticEnsemble:
         use_cosine_outcome_head: bool = False,
         wide_delta_head: bool = False,
         delta_raw_feature_skip: bool = False,
+        outcome_zu_dropout: float = 0.0,
+        outcome_zu_mixup_alpha: float = 0.0,
     ):
         self.ego_dim = ego_dim
         self.embed_dim = embed_dim
@@ -1757,6 +1865,8 @@ class CEFWProbabilisticEnsemble:
         self.use_cosine_outcome_head = bool(use_cosine_outcome_head)
         self.wide_delta_head = bool(wide_delta_head)
         self.delta_raw_feature_skip = bool(delta_raw_feature_skip)
+        self.outcome_zu_dropout = float(outcome_zu_dropout)
+        self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
         self.members = [
             CEFWProbabilisticMember(
                 ego_dim=ego_dim,
@@ -1768,6 +1878,8 @@ class CEFWProbabilisticEnsemble:
                 use_cosine_outcome_head=self.use_cosine_outcome_head,
                 wide_delta_head=self.wide_delta_head,
                 delta_raw_feature_skip=self.delta_raw_feature_skip,
+                outcome_zu_dropout=self.outcome_zu_dropout,
+                outcome_zu_mixup_alpha=self.outcome_zu_mixup_alpha,
             )
             for _ in range(num_members)
         ]
@@ -1776,6 +1888,7 @@ class CEFWProbabilisticEnsemble:
         self._stacked_buffers: Optional[Dict[str, torch.Tensor]] = None
         self._stacked_meta: Optional[Tuple[torch.device, Tuple[Tuple[int, int], ...]]] = None
         self.delta_scale: float = 1.0
+        self.delta_bias: float = 0.0
         self.member_weights: Optional[np.ndarray] = None
 
     def set_member_weights(self, weights: Optional[Sequence[float] | np.ndarray]) -> None:
@@ -1955,12 +2068,18 @@ class CEFWProbabilisticEnsemble:
             var_ep[:, 1] = 0.0
             sigma_tot = torch.sqrt((var_al + var_ep).clamp(min=0.0) + 1e-6)
             sigma_tot[:, 1] = 0.0
-            if self.delta_scale != 1.0:
+            if self.delta_scale != 1.0 or self.delta_bias != 0.0:
                 s = float(self.delta_scale)
-                mu_bar = mu_bar * s
-                var_al = var_al * (s * s)
-                var_ep = var_ep * (s * s)
-                sigma_tot = sigma_tot * abs(s)
+                b = float(self.delta_bias)
+                if s != 1.0:
+                    mu_bar = mu_bar * s
+                    var_al = var_al * (s * s)
+                    var_ep = var_ep * (s * s)
+                    sigma_tot = sigma_tot * abs(s)
+                if b != 0.0:
+                    # Apply affine offset strictly to non-null outcomes (cols 0 and 2); NULL col 1 stays 0.0
+                    bias_vec = torch.tensor([b, 0.0, b], device=mu_bar.device, dtype=mu_bar.dtype)
+                    mu_bar = mu_bar + bias_vec
         return p_bar, mu_bar, sigma_tot, var_al, var_ep
 
     @torch.no_grad()
@@ -2097,6 +2216,8 @@ def _train_prob_member(
     lambda_var = float(cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
+    outcome_zu_dropout = float(cfg.get("outcome_zu_dropout", model.outcome_zu_dropout))
+    outcome_zu_mixup_alpha = float(cfg.get("outcome_zu_mixup_alpha", model.outcome_zu_mixup_alpha))
     vrex_outcome_weight = float(cfg.get("vrex_outcome_weight", 0.0))
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
@@ -2163,9 +2284,15 @@ def _train_prob_member(
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 if tissue_coral_weight > 0.0 and cls_tid is not None and num_tissues >= 2:
-                    o_logits, h_penult = model.predict_outcome_logits_with_hidden(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                    o_logits, h_penult = model.predict_outcome_logits_with_hidden(
+                        zc_v, zc_u, cls_rel[ic], cls_anc[ic],
+                        zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                    )
                 else:
-                    o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
+                    o_logits = model.predict_outcome_logits(
+                        zc_v, zc_u, cls_rel[ic], cls_anc[ic],
+                        zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
+                    )
                     h_penult = None
                 sw_b = cls_tissue_w[ic] if cls_tissue_w is not None else None
                 loss_ce = _vmap_cross_entropy(
@@ -2312,6 +2439,8 @@ def train_cefw_ensemble(
     lambda_var = float(cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
+    outcome_zu_dropout = float(cfg.get("outcome_zu_dropout", ensemble.outcome_zu_dropout))
+    outcome_zu_mixup_alpha = float(cfg.get("outcome_zu_mixup_alpha", ensemble.outcome_zu_mixup_alpha))
     vrex_outcome_weight = float(cfg.get("vrex_outcome_weight", 0.0))
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
@@ -2408,6 +2537,8 @@ def train_cefw_ensemble(
         "outcome_label_smoothing": outcome_label_smoothing,
         "prior_probs": prior_probs,
         "tissue_context_dropout": tissue_context_dropout,
+        "outcome_zu_dropout": outcome_zu_dropout,
+        "outcome_zu_mixup_alpha": outcome_zu_mixup_alpha,
         "vrex_outcome_weight": vrex_outcome_weight,
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
@@ -2592,6 +2723,7 @@ def train_cefw_ensemble(
         m.to(device)
         m.eval()
     ensemble.delta_scale = 1.0
+    ensemble.delta_bias = 0.0
     ensemble.set_member_weights(None)
     ensemble.sync_stacked_params()
 
@@ -2623,13 +2755,14 @@ def train_cefw_ensemble(
             mu_val_np = mu_val_t.float().cpu().numpy()[np.arange(len(toid_val)), toid_val]
             mu_nn = mu_val_np[val_nn_mask].astype(np.float64)
             y_nn = val_tdelta_true[val_nn_mask].astype(np.float64)
-            denom = float(np.sum(mu_nn ** 2)) + 1e-3
-            if denom > 1e-2:
-                cand_scale = float(np.clip(float(np.sum(mu_nn * y_nn)) / denom, 0.75, 1.60))
-                rmse_before = float(np.sqrt(np.mean((mu_nn - y_nn) ** 2)))
-                rmse_after = float(np.sqrt(np.mean((cand_scale * mu_nn - y_nn) ** 2)))
-                if rmse_after < rmse_before - 1e-5:
-                    ensemble.delta_scale = cand_scale
+            cand_scale, cand_bias = _fit_ridge_affine_delta_calibration(
+                mu_nn,
+                y_nn,
+                ridge_a=float(cfg.get("delta_cal_ridge_a", 1e-2)),
+                ridge_b=float(cfg.get("delta_cal_ridge_b", 1e-2)),
+            )
+            ensemble.delta_scale = cand_scale
+            ensemble.delta_bias = cand_bias
 
     if cal_data is not None:
         audit = evaluate_cefw_ensemble(ensemble, cal_data, device, use_amp=use_amp)
@@ -2639,6 +2772,7 @@ def train_cefw_ensemble(
         audit["eval_split"] = "val_data"
     audit["beta_nll"] = beta_nll
     audit["delta_scale"] = round(float(ensemble.delta_scale), 4)
+    audit["delta_bias"] = round(float(ensemble.delta_bias), 4)
     audit["member_weights"] = (
         [round(float(x), 4) for x in ensemble.member_weights]
         if ensemble.member_weights is not None

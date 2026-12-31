@@ -831,6 +831,8 @@ def _train_loto_fold_ensemble_vmap(
     lambda_var = float(fold_cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(fold_cfg.get("outcome_label_smoothing", 0.0))
     tissue_context_dropout = float(fold_cfg.get("tissue_context_dropout", 0.0))
+    outcome_zu_dropout = float(fold_cfg.get("outcome_zu_dropout", fold_ens.outcome_zu_dropout))
+    outcome_zu_mixup_alpha = float(fold_cfg.get("outcome_zu_mixup_alpha", fold_ens.outcome_zu_mixup_alpha))
     vrex_outcome_weight = float(fold_cfg.get("vrex_outcome_weight", 0.0))
     tissue_balanced_outcome_ce = bool(fold_cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(fold_cfg.get("tissue_cal_reg_weight", 0.0))
@@ -922,6 +924,8 @@ def _train_loto_fold_ensemble_vmap(
         "outcome_label_smoothing": outcome_label_smoothing,
         "prior_probs": prior_probs,
         "tissue_context_dropout": tissue_context_dropout,
+        "outcome_zu_dropout": outcome_zu_dropout,
+        "outcome_zu_mixup_alpha": outcome_zu_mixup_alpha,
         "vrex_outcome_weight": vrex_outcome_weight,
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
@@ -1161,6 +1165,8 @@ def fit_loto_ensemble_outcome_temp(
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
     delta_raw_skip = bool(wm_cfg.get("delta_raw_feature_skip", False))
+    outcome_zu_drop = float(wm_cfg.get("outcome_zu_dropout", 0.0))
+    outcome_zu_mix = float(wm_cfg.get("outcome_zu_mixup_alpha", 0.0))
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1202,6 +1208,8 @@ def fit_loto_ensemble_outcome_temp(
             use_cosine_outcome_head=use_cosine_head,
             wide_delta_head=wide_delta,
             delta_raw_feature_skip=delta_raw_skip,
+            outcome_zu_dropout=outcome_zu_drop,
+            outcome_zu_mixup_alpha=outcome_zu_mix,
         )
         obs_r, obs_a = compute_train_data_support(
             fold_train,

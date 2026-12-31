@@ -50,18 +50,19 @@ base_scorer:
   sign_mlp_lr: 0.002
   sign_mlp_weight_decay: 0.05
   sign_mlp_dropout: 0.35
+  use_gbdt_sign_scorer: true
 
 world_model:
   embed_dim: 64
   hidden_dim: 128
   lr: 0.0025
   weight_decay: 0.001
-  epochs: 60
-  ens_epochs: 60
+  epochs: 45
+  ens_epochs: 75
   ens_batch_size: 384
   ens_eval_every: 5
-  ens_early_stopping_patience: 15
-  loto_epochs: 35
+  ens_early_stopping_patience: 18
+  loto_epochs: 25
   loto_class_prior_bias: true
   loto_tissue_balanced: true
   loto_bias_l2: 0.01
@@ -73,15 +74,17 @@ world_model:
   faithful_heteroscedastic: true
   calibrate_delta_scale: true
   wide_delta_head: true
-  delta_raw_feature_skip: true
-  wm_ema_decay: 0.92
+  delta_raw_feature_skip: false
+  wm_ema_decay: 0.0
   weighted_ensemble_members: true
   use_cosine_outcome_head: true
-  vrex_outcome_weight: 1.5
-  tissue_balanced_outcome_ce: true
-  tissue_cal_reg_weight: 2.5
-  tissue_coral_weight: 0.25
-  lambda_delta: 6.0
+  vrex_outcome_weight: 2.5
+  tissue_balanced_outcome_ce: false
+  tissue_cal_reg_weight: 0.0
+  tissue_coral_weight: 0.0
+  outcome_zu_dropout: 0.35
+  outcome_zu_mixup_alpha: 0.3
+  lambda_delta: 8.0
   lambda_nll: 0.75
   lambda_ce: 1.5
   lambda_var: 1.0
@@ -95,7 +98,7 @@ jepa_baseline:
   hidden_dim: 128
   lr: 0.002
   ema_momentum: 0.996
-  epochs: 35
+  epochs: 25
   batch_size: 256
 
 go_cbed_baseline:
