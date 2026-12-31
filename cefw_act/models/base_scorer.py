@@ -1493,6 +1493,439 @@ class GBDTSIGNScorer(nn.Module):
             p.requires_grad = False
 
 
+class SmoothLinearSIGNScorer(nn.Module):
+    """GPU-native Smooth Multi-C Bagged Standardized L2 Linear SIGN Scorer.
+
+    Consumes the exact same precomputed stripped-subgraph SIGN features
+    `[x0, h1_mean, h1_max, h2_mean, c1_signed, causal_stats, db_rel, db_ek]`
+    as `SIGNMultiHopScorer` / `GBDTSIGNScorer`, fits a multi-C bagged standardized
+    L2 `LogisticRegression` ensemble strictly on `tr_genes` (selecting/averaging across
+    C strictly on `tr_val` AUROC), and folds the standardized linear weights + intercept
+    into a native PyTorch `nn.Linear(feat_dim, 1)` layer.
+
+    Runs 100% on-device (GPU/CPU) in <0.1ms with zero decision-tree discontinuities
+    and exact O(1)-hop structural-cache counterfactual parity.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_node_types: int = 4,
+        num_rel_types: int = 4,
+        num_ancestries: int = 2,
+        causal_rel_types: Tuple[int, ...] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
+        c_grid: Sequence[float] = (0.02, 0.08, 0.3),
+        num_bags: int = 3,
+        bag_frac: float = 0.85,
+        c_weight_tau: float = 0.02,
+    ):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_rel_types = int(num_rel_types)
+        self.num_ancestries = int(num_ancestries)
+        self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
+        self.c_grid = tuple(float(c) for c in c_grid)
+        self.num_bags = max(1, int(num_bags))
+        self.bag_frac = float(bag_frac)
+        self.c_weight_tau = float(c_weight_tau)
+        self.feat_dim = (
+            5 * self.in_dim
+            + 6
+            + self.num_rel_types
+            + self.num_rel_types * self.num_ancestries
+        )
+
+        # Lightweight embedding metadata for full compatibility with predict_logits / EnsembleBaseScorer
+        self.node_type_emb = nn.Embedding(int(num_node_types), self.hidden_dim)
+        for p in self.node_type_emb.parameters():
+            p.requires_grad = False
+        self.register_buffer("observed_rels", torch.ones(self.num_rel_types, dtype=torch.bool))
+        self.register_buffer("observed_ancestries", torch.ones(self.num_ancestries, dtype=torch.bool))
+
+        # Native PyTorch linear layer storing folded standardized weights & intercept
+        self.linear = nn.Linear(self.feat_dim, 1)
+        nn.init.zeros_(self.linear.weight)
+        nn.init.zeros_(self.linear.bias)
+        self._is_fitted: bool = False
+
+    def set_observed_support(
+        self,
+        observed_rels: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+        observed_ancestries: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+    ) -> None:
+        if observed_rels is not None:
+            r_t = torch.as_tensor(observed_rels, dtype=torch.bool, device=self.observed_rels.device)
+            if r_t.numel() == self.num_rel_types:
+                self.observed_rels.copy_(r_t.view(self.num_rel_types))
+        if observed_ancestries is not None:
+            a_t = torch.as_tensor(observed_ancestries, dtype=torch.bool, device=self.observed_ancestries.device)
+            if a_t.numel() == self.num_ancestries:
+                self.observed_ancestries.copy_(a_t.view(self.num_ancestries))
+
+    @torch.no_grad()
+    def zero_unobserved_residuals(self) -> None:
+        # Unobserved ancestry columns in db_ek are masked at feature assembly time.
+        return None
+
+    def split_graph_edges(
+        self,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]:
+        if edge_rel.numel() == 0:
+            empty = (edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
+            return empty, empty
+        causal_mask = torch.zeros_like(edge_rel, dtype=torch.bool)
+        for r in self.causal_rel_types:
+            causal_mask = causal_mask | (edge_rel == r)
+        struct_mask = ~causal_mask
+        struct_edges = (
+            edge_src[struct_mask], edge_dst[struct_mask], edge_rel[struct_mask],
+            edge_anc[struct_mask], edge_sign[struct_mask], edge_beta[struct_mask],
+        )
+        causal_edges = (
+            edge_src[causal_mask], edge_dst[causal_mask], edge_rel[causal_mask],
+            edge_anc[causal_mask], edge_sign[causal_mask], edge_beta[causal_mask],
+        )
+        return struct_edges, causal_edges
+
+    def _assemble_feature_tensor(
+        self,
+        x0: torch.Tensor,
+        h_struct_raw: torch.Tensor,
+        c1_signed: torch.Tensor,
+        causal_stats: torch.Tensor,
+        db_rel: torch.Tensor,
+        db_ek: torch.Tensor,
+    ) -> torch.Tensor:
+        anc_m = _effective_residual_mask(self.observed_ancestries, torch.float32).to(db_ek.device)
+        anc_flat = anc_m.repeat(self.num_rel_types).unsqueeze(0)
+        db_ek_masked = db_ek.float() * anc_flat
+        feat = torch.cat(
+            [
+                x0.float(),
+                h_struct_raw.float(),
+                c1_signed.float(),
+                causal_stats.float(),
+                db_rel.float(),
+                db_ek_masked,
+            ],
+            dim=-1,
+        )
+        return torch.nan_to_num(feat, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def precompute_graph_features(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        if split_edges is None:
+            struct_edges, causal_edges = self.split_graph_edges(
+                edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
+            )
+        else:
+            struct_edges, causal_edges = split_edges
+        s_src, s_dst, _, _, _, _ = struct_edges
+        c_src, c_dst, c_rel, c_anc, c_sign, c_beta = causal_edges
+        h_struct_raw = _compute_sign_structural_features(x.float(), s_src, s_dst)
+        c1_signed, causal_stats, db_rel, db_ek = _aggregate_sign_causal_1hop(
+            x.float(), x.shape[0], c_src, c_dst, c_rel, c_anc, c_sign, c_beta,
+            self.num_rel_types, self.num_ancestries,
+        )
+        return {
+            "x0": x.float(),
+            "h_struct_raw": h_struct_raw,
+            "c1_signed": c1_signed,
+            "causal_stats": causal_stats,
+            "db_rel": db_rel,
+            "db_ek": db_ek,
+            "node_type": node_type,
+        }
+
+    @torch.no_grad()
+    def fit_from_precomputed(
+        self,
+        tr_feats: Dict[str, torch.Tensor],
+        tr_genes: np.ndarray,
+        labels: np.ndarray,
+        val_feats: Optional[Dict[str, torch.Tensor]] = None,
+        val_genes: Optional[np.ndarray] = None,
+        seed: int = 42,
+    ) -> Tuple[dict, Optional[np.ndarray]]:
+        """Fit multi-C bagged standardized L2 LogisticRegression strictly on tr_genes and fold into nn.Linear."""
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.metrics import roc_auc_score
+        from sklearn.preprocessing import StandardScaler
+
+        tr_idx = torch.as_tensor(np.asarray(tr_genes, dtype=np.int64), device=tr_feats["x0"].device)
+        X_tr = self._assemble_feature_tensor(
+            tr_feats["x0"][tr_idx],
+            tr_feats["h_struct_raw"][tr_idx],
+            tr_feats["c1_signed"][tr_idx],
+            tr_feats["causal_stats"][tr_idx],
+            tr_feats["db_rel"][tr_idx],
+            tr_feats["db_ek"][tr_idx],
+        ).detach().cpu().numpy().astype(np.float64, copy=False)
+        y_tr = np.asarray(labels[tr_genes], dtype=np.int64)
+
+        X_val_t: Optional[torch.Tensor] = None
+        X_val: Optional[np.ndarray] = None
+        y_val: Optional[np.ndarray] = None
+        if val_feats is not None and val_genes is not None and len(val_genes) > 0:
+            va_idx = torch.as_tensor(np.asarray(val_genes, dtype=np.int64), device=val_feats["x0"].device)
+            X_val_t = self._assemble_feature_tensor(
+                val_feats["x0"][va_idx],
+                val_feats["h_struct_raw"][va_idx],
+                val_feats["c1_signed"][va_idx],
+                val_feats["causal_stats"][va_idx],
+                val_feats["db_rel"][va_idx],
+                val_feats["db_ek"][va_idx],
+            )
+            X_val = X_val_t.detach().cpu().numpy().astype(np.float64, copy=False)
+            y_val = np.asarray(labels[val_genes], dtype=np.int64)
+
+        if len(np.unique(y_tr)) < 2:
+            p_bar = float(np.clip(np.mean(y_tr) if len(y_tr) > 0 else 0.5, 1e-4, 1.0 - 1e-4))
+            const_logit = float(np.log(p_bar / (1.0 - p_bar)))
+            self.linear.weight.zero_()
+            self.linear.bias.fill_(const_logit)
+            self._is_fitted = True
+            val_logits = (
+                np.full(len(y_val), const_logit, dtype=np.float32)
+                if y_val is not None
+                else None
+            )
+            return {
+                "val_auroc": 0.5,
+                "c_weights": [round(1.0 / max(len(self.c_grid), 1), 4)] * len(self.c_grid),
+            }, val_logits
+
+        scaler = StandardScaler()
+        X_tr_scaled = scaler.fit_transform(X_tr)
+        X_val_scaled = scaler.transform(X_val) if X_val is not None else None
+        val_has_two = y_val is not None and len(np.unique(y_val)) == 2
+
+        pos_idx = np.where(y_tr == 1)[0]
+        neg_idx = np.where(y_tr == 0)[0]
+        can_bag = (
+            self.num_bags > 1
+            and 0.0 < self.bag_frac < 1.0
+            and len(pos_idx) >= 2
+            and len(neg_idx) >= 2
+        )
+
+        c_coefs: List[np.ndarray] = []
+        c_intercepts: List[float] = []
+        c_val_aurocs: List[float] = []
+
+        for ci, c_val in enumerate(self.c_grid):
+            bag_coefs: List[np.ndarray] = []
+            bag_intercepts: List[float] = []
+            for bi in range(self.num_bags):
+                b_seed = int(seed) + 1009 * ci + 97 * bi
+                if bi == 0 or not can_bag:
+                    sub_idx = np.arange(len(y_tr), dtype=np.int64)
+                else:
+                    rng_b = np.random.default_rng(b_seed)
+                    n_pos_s = max(1, min(len(pos_idx), int(round(len(pos_idx) * self.bag_frac))))
+                    n_neg_s = max(1, min(len(neg_idx), int(round(len(neg_idx) * self.bag_frac))))
+                    sub_idx = np.concatenate([
+                        rng_b.choice(pos_idx, size=n_pos_s, replace=False),
+                        rng_b.choice(neg_idx, size=n_neg_s, replace=False),
+                    ]).astype(np.int64)
+                lr_clf = LogisticRegression(
+                    C=float(c_val),
+                    max_iter=500,
+                    random_state=b_seed,
+                )
+                lr_clf.fit(X_tr_scaled[sub_idx], y_tr[sub_idx])
+                bag_coefs.append(np.asarray(lr_clf.coef_, dtype=np.float64).ravel())
+                bag_intercepts.append(float(np.asarray(lr_clf.intercept_, dtype=np.float64).ravel()[0]))
+
+            coef_c = np.mean(np.stack(bag_coefs, axis=0), axis=0)
+            intercept_c = float(np.mean(bag_intercepts))
+            c_coefs.append(coef_c)
+            c_intercepts.append(intercept_c)
+
+            if X_val_scaled is not None and val_has_two and y_val is not None:
+                l_val_c = X_val_scaled @ coef_c + intercept_c
+                p_val_c = 1.0 / (1.0 + np.exp(-np.clip(l_val_c, -30.0, 30.0)))
+                c_val_aurocs.append(float(roc_auc_score(y_val, p_val_c)))
+            else:
+                c_val_aurocs.append(0.5)
+
+        if val_has_two and len(c_val_aurocs) > 1:
+            aucs_arr = np.asarray(c_val_aurocs, dtype=np.float64)
+            z = (aucs_arr - float(aucs_arr.max())) / max(self.c_weight_tau, 1e-4)
+            c_w = np.exp(np.clip(z, -40.0, 0.0))
+            c_w = c_w / max(float(c_w.sum()), 1e-12)
+        else:
+            c_w = np.full(len(self.c_grid), 1.0 / float(max(len(self.c_grid), 1)), dtype=np.float64)
+
+        coef_scaled = np.sum(np.stack(c_coefs, axis=0) * c_w[:, None], axis=0)
+        intercept_scaled = float(np.sum(np.asarray(c_intercepts, dtype=np.float64) * c_w))
+
+        # Fold StandardScaler (x - mean) / scale into raw-feature nn.Linear(feat_dim, 1)
+        scale_np = np.asarray(scaler.scale_, dtype=np.float64)
+        scale_safe = np.where(np.abs(scale_np) > 1e-12, scale_np, 1.0)
+        mean_np = np.asarray(scaler.mean_, dtype=np.float64)
+        w_eff = coef_scaled / scale_safe
+        b_eff = intercept_scaled - float(np.dot(w_eff, mean_np))
+
+        lin_dev = self.linear.weight.device
+        self.linear.weight.copy_(torch.from_numpy(w_eff.astype(np.float32)).view(1, -1).to(lin_dev))
+        self.linear.bias.copy_(torch.tensor([float(b_eff)], dtype=torch.float32, device=lin_dev))
+        self._is_fitted = True
+
+        val_logits_out: Optional[np.ndarray] = None
+        val_auc = 0.5
+        if X_val_t is not None and y_val is not None:
+            logits_t = self.linear(X_val_t.to(lin_dev)).squeeze(-1)
+            val_logits_out = logits_t.detach().cpu().numpy().astype(np.float32)
+            if val_has_two:
+                val_probs = 1.0 / (1.0 + np.exp(-np.clip(val_logits_out, -30.0, 30.0)))
+                val_auc = float(roc_auc_score(y_val, val_probs))
+        return {
+            "val_auroc": round(val_auc, 4),
+            "c_weights": [round(float(x), 4) for x in c_w],
+        }, val_logits_out
+
+    @torch.no_grad()
+    def forward_precomputed(
+        self,
+        x0: torch.Tensor,
+        h_struct_raw: torch.Tensor,
+        c1_signed: torch.Tensor,
+        causal_stats: torch.Tensor,
+        db_rel: torch.Tensor,
+        db_ek: torch.Tensor,
+        node_type: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        del node_type
+        n = int(x0.shape[0])
+        if n == 0:
+            return (
+                torch.zeros(0, dtype=torch.float32, device=x0.device),
+                torch.zeros((0, self.hidden_dim), dtype=torch.float32, device=x0.device),
+            )
+        feat = self._assemble_feature_tensor(x0, h_struct_raw, c1_signed, causal_stats, db_rel, db_ek)
+        with fp32_autocast(x0.device):
+            logits = self.linear(feat.float()).squeeze(-1)
+        h_zeros = torch.zeros((n, self.hidden_dim), dtype=torch.float32, device=x0.device)
+        return logits, h_zeros
+
+    @torch.no_grad()
+    def forward_subgraph(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        feats = self.precompute_graph_features(
+            x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
+            split_edges=split_edges,
+        )
+        if center_idx is not None:
+            return self.forward_precomputed(
+                feats["x0"][center_idx],
+                feats["h_struct_raw"][center_idx],
+                feats["c1_signed"][center_idx],
+                feats["causal_stats"][center_idx],
+                feats["db_rel"][center_idx],
+                feats["db_ek"][center_idx],
+                feats["node_type"][center_idx],
+            )
+        return self.forward_precomputed(
+            feats["x0"],
+            feats["h_struct_raw"],
+            feats["c1_signed"],
+            feats["causal_stats"],
+            feats["db_rel"],
+            feats["db_ek"],
+            feats["node_type"],
+        )
+
+    @torch.no_grad()
+    def compute_full_structural_cache(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute (x_fp32, h_struct_raw) once on the full structural subgraph for O(1)-hop counterfactuals."""
+        del node_type
+        struct_edges, _ = self.split_graph_edges(
+            edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
+        )
+        s_src, s_dst, _, _, _, _ = struct_edges
+        x_f = x.float()
+        h_struct_raw = _compute_sign_structural_features(x_f, s_src, s_dst)
+        return x_f, h_struct_raw
+
+    @torch.no_grad()
+    def forward_causal_from_struct_cache(
+        self,
+        h0: torch.Tensor,
+        h_struct: torch.Tensor,
+        node_type: torch.Tensor,
+        center_idx: torch.Tensor,
+        c_src_global: torch.Tensor,
+        c_dst_local: torch.Tensor,
+        c_rel: torch.Tensor,
+        c_anc: torch.Tensor,
+        c_sign: torch.Tensor,
+        c_beta: torch.Tensor,
+        graph_has_causal: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Exact GPU-native O(1)-hop causal counterfactual evaluation from cached (x, h_struct_raw)."""
+        del graph_has_causal
+        n_centers = int(center_idx.shape[0])
+        c1_signed, causal_stats, db_rel, db_ek = _aggregate_sign_causal_1hop(
+            h0.float(), n_centers, c_src_global, c_dst_local, c_rel, c_anc, c_sign, c_beta,
+            self.num_rel_types, self.num_ancestries,
+        )
+        logits, _ = self.forward_precomputed(
+            h0[center_idx],
+            h_struct[center_idx],
+            c1_signed,
+            causal_stats,
+            db_rel,
+            db_ek,
+            node_type[center_idx],
+        )
+        return logits
+
+    def freeze(self) -> None:
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+
 class EnsembleBaseScorer(nn.Module):
     """Lightweight Deep Ensemble wrapper over M signed-HGT base scorers (Lakshminarayanan et al., 2017).
 
@@ -1504,6 +1937,7 @@ class EnsembleBaseScorer(nn.Module):
         self,
         members: Sequence[nn.Module],
         member_weights: Optional[Sequence[float]] = None,
+        member_logit_scales: Optional[Sequence[float]] = None,
     ):
         super().__init__()
         if not members:
@@ -1529,6 +1963,16 @@ class EnsembleBaseScorer(nn.Module):
             self.register_buffer("member_weights", torch.tensor(w_arr, dtype=torch.float32))
         else:
             self.member_weights = None
+        if member_logit_scales is not None:
+            s_arr = np.asarray(member_logit_scales, dtype=np.float64).ravel()
+            if len(s_arr) != len(self.members):
+                raise ValueError(
+                    f"member_logit_scales length ({len(s_arr)}) must match number of members ({len(self.members)})"
+                )
+            s_arr = np.maximum(s_arr, 1e-6)
+            self.register_buffer("member_logit_scales", torch.tensor(s_arr, dtype=torch.float32))
+        else:
+            self.member_logit_scales = None
 
     @property
     def node_type_emb(self) -> nn.Embedding:
@@ -1577,27 +2021,34 @@ class EnsembleBaseScorer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         logits_acc: Optional[torch.Tensor] = None
         h_acc: Optional[torch.Tensor] = None
+        scales_list = (
+            [float(s) for s in self.member_logit_scales.detach().cpu().tolist()]
+            if self.member_logit_scales is not None
+            else [1.0] * len(self.members)
+        )
         if self.member_weights is not None:
             weights_list = [float(w) for w in self.member_weights.detach().cpu().tolist()]
-            for m, w_m in zip(self.members, weights_list):
+            for m, w_m, s_m in zip(self.members, weights_list, scales_list):
                 ml, mh = m.forward_subgraph(
                     x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
                     center_idx=center_idx, split_edges=split_edges,
                 )
-                logits_acc = (ml * w_m) if logits_acc is None else (logits_acc + ml * w_m)
+                lw = w_m * s_m
+                logits_acc = (ml * lw) if logits_acc is None else (logits_acc + ml * lw)
                 h_acc = (mh * w_m) if h_acc is None else (h_acc + mh * w_m)
             assert logits_acc is not None and h_acc is not None
             return logits_acc, h_acc
-        for m in self.members:
+        inv_m = 1.0 / float(len(self.members))
+        for m, s_m in zip(self.members, scales_list):
             ml, mh = m.forward_subgraph(
                 x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
                 center_idx=center_idx, split_edges=split_edges,
             )
-            logits_acc = ml if logits_acc is None else (logits_acc + ml)
-            h_acc = mh if h_acc is None else (h_acc + mh)
-        inv_m = 1.0 / float(len(self.members))
+            lw = inv_m * s_m
+            logits_acc = (ml * lw) if logits_acc is None else (logits_acc + ml * lw)
+            h_acc = (mh * inv_m) if h_acc is None else (h_acc + mh * inv_m)
         assert logits_acc is not None and h_acc is not None
-        return logits_acc * inv_m, h_acc * inv_m
+        return logits_acc, h_acc
 
     def freeze(self) -> None:
         self.eval()
@@ -2166,6 +2617,31 @@ def _fit_auroc_blend_alpha(
     return best_alpha
 
 
+def _fit_binary_logit_temperature(
+    logits: np.ndarray,
+    y_val: np.ndarray,
+    t_min: float = 0.5,
+    t_max: float = 4.0,
+) -> float:
+    """Fit a 1-parameter positive temperature scalar T in [t_min, t_max] minimizing tr_val BCE/NLL."""
+    from scipy.optimize import minimize_scalar
+
+    z = np.asarray(logits, dtype=np.float64).ravel()
+    y = np.asarray(y_val, dtype=np.float64).ravel()
+    if len(z) == 0 or len(np.unique(y)) < 2 or float(np.std(z)) < 1e-8:
+        return 1.0
+
+    def _bce_at_temp(temp: float) -> float:
+        scaled = np.clip(z / max(float(temp), 1e-6), -40.0, 40.0)
+        # Numerically stable BCE with logits: max(s, 0) - s * y + log1p(exp(-|s|))
+        loss = np.maximum(scaled, 0.0) - scaled * y + np.log1p(np.exp(-np.abs(scaled)))
+        return float(np.mean(loss))
+
+    res = minimize_scalar(_bce_at_temp, bounds=(float(t_min), float(t_max)), method="bounded")
+    t_opt = float(res.x) if res.success and np.isfinite(res.x) else 1.0
+    return float(np.clip(t_opt, t_min, t_max))
+
+
 def _fit_auroc_blend_weights_simplex(
     logits_list: Sequence[np.ndarray],
     y_val: np.ndarray,
@@ -2237,11 +2713,17 @@ def train_base_scorer(
     num_ensemble_members = max(1, int(cfg.get("num_ensemble_members", 1)))
     use_sign_mlp = bool(cfg.get("use_sign_mlp_ensemble", False))
     use_gbdt_sign = bool(cfg.get("use_gbdt_sign_scorer", False))
-    if (num_ensemble_members > 1 or use_sign_mlp or use_gbdt_sign) and not isinstance(model, EnsembleBaseScorer):
+    use_smooth_linear_sign = bool(cfg.get("use_smooth_linear_sign_scorer", False))
+    calibrate_family_temps = bool(cfg.get("calibrate_family_temperatures", False))
+    if (
+        num_ensemble_members > 1 or use_sign_mlp or use_gbdt_sign or use_smooth_linear_sign
+    ) and not isinstance(model, EnsembleBaseScorer):
         member_cfg = dict(cfg)
         member_cfg["num_ensemble_members"] = 1
         member_cfg["use_sign_mlp_ensemble"] = False
         member_cfg["use_gbdt_sign_scorer"] = False
+        member_cfg["use_smooth_linear_sign_scorer"] = False
+        member_cfg["calibrate_family_temperatures"] = False
         bootstrap_frac = float(cfg.get("ensemble_bootstrap_frac", 1.0))
         use_val_auroc_weights = bool(cfg.get("val_auroc_weighted_ensemble", False))
         weight_tau = float(cfg.get("ensemble_weight_tau", 0.05))
@@ -2302,13 +2784,19 @@ def train_base_scorer(
         sign_val_auroc: Optional[float] = None
         gbdt_val_auroc: Optional[float] = None
         gbdt_lin_alpha: Optional[float] = None
+        smooth_linear_val_auroc: Optional[float] = None
+        smooth_linear_c_weights: Optional[List[float]] = None
         hgt_blend_weight: Optional[float] = None
         sign_blend_weight: Optional[float] = None
         gbdt_blend_weight: Optional[float] = None
+        smooth_linear_blend_weight: Optional[float] = None
+        family_temperatures: Optional[Dict[str, float]] = None
+        member_logit_scales_np: Optional[np.ndarray] = None
         num_sign_members = 0
         num_gbdt_members = 0
+        num_smooth_linear_members = 0
 
-        if use_sign_mlp or use_gbdt_sign:
+        if use_sign_mlp or use_gbdt_sign or use_smooth_linear_sign:
             in_dim_s = int(node_features.shape[1])
             hidden_dim_s = int(getattr(model, "hidden_dim", model.node_type_emb.embedding_dim))
             num_nt_s = int(model.node_type_emb.num_embeddings)
@@ -2415,7 +2903,57 @@ def train_base_scorer(
                 family_sub_weights.append(np.ones(1, dtype=np.float64))
                 family_names.append("gbdt")
 
-            fam_w = _fit_auroc_blend_weights_simplex(family_logits, val_y_e)
+            if use_smooth_linear_sign:
+                num_smooth_linear_members = 1
+                c_grid_cfg = tuple(float(c) for c in cfg.get("smooth_linear_c_grid", (0.02, 0.08, 0.3)))
+                smooth_scorer = SmoothLinearSIGNScorer(
+                    in_dim=in_dim_s,
+                    hidden_dim=hidden_dim_s,
+                    num_node_types=num_nt_s,
+                    num_rel_types=num_rel_s,
+                    num_ancestries=num_anc_s,
+                    causal_rel_types=causal_rels_s,
+                    c_grid=c_grid_cfg,
+                    num_bags=int(cfg.get("smooth_linear_num_bags", 3)),
+                    bag_frac=float(cfg.get("smooth_linear_bag_frac", 0.85)),
+                    c_weight_tau=float(cfg.get("smooth_linear_c_weight_tau", 0.02)),
+                ).to(device)
+                smooth_scorer.set_observed_support(obs_r_s, obs_a_s)
+                smooth_metrics, l_smooth_val = smooth_scorer.fit_from_precomputed(
+                    sign_tr_feats, train_genes, labels,
+                    val_feats=sign_va_feats, val_genes=val_genes,
+                    seed=base_ens_seed + 15485863 % 99991,
+                )
+                smooth_scorer.freeze()
+                assert l_smooth_val is not None
+                smooth_linear_val_auroc = float(smooth_metrics["val_auroc"])
+                smooth_linear_c_weights = list(smooth_metrics["c_weights"])
+                member_val_aurocs = member_val_aurocs + [smooth_linear_val_auroc]
+                family_logits.append(l_smooth_val)
+                family_members.append([smooth_scorer])
+                family_sub_weights.append(np.ones(1, dtype=np.float64))
+                family_names.append("smooth_linear")
+
+            if calibrate_family_temps:
+                fam_temps = [
+                    _fit_binary_logit_temperature(fl, val_y_e, t_min=0.5, t_max=4.0)
+                    for fl in family_logits
+                ]
+                family_temperatures = {
+                    name: round(float(tf), 4) for name, tf in zip(family_names, fam_temps)
+                }
+                blend_logits = [
+                    (np.asarray(fl, dtype=np.float64) / float(tf)).astype(np.float32)
+                    for fl, tf in zip(family_logits, fam_temps)
+                ]
+                member_logit_scales_np = np.concatenate([
+                    np.full(len(fm), 1.0 / float(tf), dtype=np.float64)
+                    for fm, tf in zip(family_members, fam_temps)
+                ])
+            else:
+                blend_logits = family_logits
+
+            fam_w = _fit_auroc_blend_weights_simplex(blend_logits, val_y_e)
             members = [m for fm in family_members for m in fm]
             member_weights_np: Optional[np.ndarray] = np.concatenate([
                 float(fw) * sw for fw, sw in zip(fam_w, family_sub_weights)
@@ -2424,12 +2962,26 @@ def train_base_scorer(
             hgt_blend_weight = fam_w_map.get("hgt")
             sign_blend_weight = fam_w_map.get("sign")
             gbdt_blend_weight = fam_w_map.get("gbdt")
+            smooth_linear_blend_weight = fam_w_map.get("smooth_linear")
             if use_sign_mlp:
                 sign_blend_alpha = sign_blend_weight
         else:
             member_weights_np = hgt_weights if (use_val_auroc_weights and len(member_val_aurocs) > 1) else None
+            if calibrate_family_temps:
+                hgt_only_ens = EnsembleBaseScorer(members, member_weights=member_weights_np).to(device)
+                hgt_only_ens.freeze()
+                l_hgt_only, _ = predict_logits(
+                    hgt_only_ens, node_features, node_type, val_edges_e, val_genes, device, use_amp=use_amp_e
+                )
+                t_hgt = _fit_binary_logit_temperature(l_hgt_only, val_y_e, t_min=0.5, t_max=4.0)
+                family_temperatures = {"hgt": round(float(t_hgt), 4)}
+                member_logit_scales_np = np.full(len(members), 1.0 / float(t_hgt), dtype=np.float64)
 
-        ens_model = EnsembleBaseScorer(members, member_weights=member_weights_np).to(device)
+        ens_model = EnsembleBaseScorer(
+            members,
+            member_weights=member_weights_np,
+            member_logit_scales=member_logit_scales_np,
+        ).to(device)
         ens_model.freeze()
 
         val_logits_e, _ = predict_logits(
@@ -2456,6 +3008,7 @@ def train_base_scorer(
             "num_hgt_members": num_ensemble_members,
             "num_sign_members": num_sign_members,
             "num_gbdt_members": num_gbdt_members,
+            "num_smooth_linear_members": num_smooth_linear_members,
             "member_val_aurocs": [round(x, 4) for x in member_val_aurocs],
             "member_weights": (
                 [round(float(x), 4) for x in member_weights_np]
@@ -2475,6 +3028,13 @@ def train_base_scorer(
             ens_metrics["gbdt_val_auroc"] = round(float(gbdt_val_auroc), 4)
             ens_metrics["gbdt_blend_weight"] = round(float(gbdt_blend_weight or 0.0), 4)
             ens_metrics["gbdt_lin_alpha"] = round(float(gbdt_lin_alpha or 0.5), 4)
+        if smooth_linear_val_auroc is not None:
+            ens_metrics["smooth_linear_val_auroc"] = round(float(smooth_linear_val_auroc), 4)
+            ens_metrics["smooth_linear_blend_weight"] = round(float(smooth_linear_blend_weight or 0.0), 4)
+            if smooth_linear_c_weights is not None:
+                ens_metrics["smooth_linear_c_weights"] = smooth_linear_c_weights
+        if family_temperatures is not None:
+            ens_metrics["family_temperatures"] = family_temperatures
         return ens_model, ens_metrics
 
     model = model.to(device)
@@ -2976,32 +3536,32 @@ def exact_counterfactual_logit_shifts(
         return np.zeros(n, dtype=np.float32)
 
     if isinstance(model, EnsembleBaseScorer):
+        scales_np = (
+            model.member_logit_scales.detach().cpu().numpy().ravel()
+            if model.member_logit_scales is not None
+            else np.ones(len(model.members), dtype=np.float64)
+        )
         if model.member_weights is not None:
             w_np = model.member_weights.detach().cpu().numpy().ravel()
-            out_acc = np.zeros(n, dtype=np.float64)
-            for m, w_i in zip(model.members, w_np):
-                if float(w_i) <= 0.0:
-                    continue
-                d_i = exact_counterfactual_logit_shifts(
-                    m, ego_cache, dst_nodes,
-                    extra_edges=extra_edges, skip_edges=skip_edges,
-                    device=device, batch_size=batch_size,
-                    max_h1=max_h1, max_h2=max_h2, use_amp=use_amp,
-                )
-                out_acc += float(w_i) * d_i.astype(np.float64)
-            return out_acc.astype(np.float32)
-        member_deltas = [
-            exact_counterfactual_logit_shifts(
+        else:
+            w_np = np.full(len(model.members), 1.0 / float(len(model.members)), dtype=np.float64)
+        out_acc = np.zeros(n, dtype=np.float64)
+        for m, w_i, s_i in zip(model.members, w_np, scales_np):
+            eff_w = float(w_i) * float(s_i)
+            if eff_w <= 0.0:
+                continue
+            d_i = exact_counterfactual_logit_shifts(
                 m, ego_cache, dst_nodes,
                 extra_edges=extra_edges, skip_edges=skip_edges,
                 device=device, batch_size=batch_size,
                 max_h1=max_h1, max_h2=max_h2, use_amp=use_amp,
             )
-            for m in model.members
-        ]
-        return np.mean(np.stack(member_deltas, axis=0), axis=0).astype(np.float32)
+            out_acc += eff_w * d_i.astype(np.float64)
+        return out_acc.astype(np.float32)
 
-    if isinstance(model, (ChannelDecoupledSignedHGT, SIGNMultiHopScorer, GBDTSIGNScorer)) and max_h1 is None and max_h2 is None:
+    if isinstance(
+        model, (ChannelDecoupledSignedHGT, SIGNMultiHopScorer, GBDTSIGNScorer, SmoothLinearSIGNScorer)
+    ) and max_h1 is None and max_h2 is None:
         causal_set = set(model.causal_rel_types)
         causal_indices: List[int] = []
         struct_indices: List[int] = []
