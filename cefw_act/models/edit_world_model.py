@@ -299,21 +299,42 @@ def _vmap_cross_entropy(
     target: torch.Tensor,
     weight: Optional[torch.Tensor] = None,
     label_smoothing: float = 0.0,
+    prior_probs: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """vmap-compatible weighted cross-entropy with optional label smoothing (Muller et al. 2019)."""
+    """vmap-compatible weighted cross-entropy with optional prior-preserving label smoothing."""
     eps = float(label_smoothing)
     if eps <= 0.0:
         return F.cross_entropy(logits, target, weight=weight)
     num_classes = logits.shape[-1]
     log_probs = F.log_softmax(logits, dim=-1)
     one_hot = F.one_hot(target, num_classes=num_classes).to(dtype=log_probs.dtype)
-    smooth_target = (1.0 - eps) * one_hot + (eps / float(num_classes))
+    if prior_probs is not None:
+        prior = prior_probs.to(device=log_probs.device, dtype=log_probs.dtype)
+        prior = prior / prior.sum().clamp(min=1e-12)
+        smooth_target = (1.0 - eps) * one_hot + eps * prior.unsqueeze(0)
+    else:
+        smooth_target = (1.0 - eps) * one_hot + (eps / float(num_classes))
     if weight is not None:
         w = weight.to(dtype=log_probs.dtype)
         per_sample = -(smooth_target * log_probs * w).sum(dim=-1)
         denom = (smooth_target * w).sum().clamp(min=1e-12)
         return per_sample.sum() / denom
     return -(smooth_target * log_probs).sum(dim=-1).mean()
+
+
+def _apply_tissue_context_dropout(
+    xu: torch.Tensor,
+    dropout_rate: float,
+    training: bool = True,
+) -> torch.Tensor:
+    """Domain-generalization tissue-context feature dropout toward batch mean (strictly inside G_0 batch)."""
+    p = float(dropout_rate)
+    if (not training) or p <= 0.0 or xu.shape[0] < 2:
+        return xu
+    p_clamped = min(max(p, 0.0), 0.9)
+    xu_mean = xu.mean(dim=0, keepdim=True)
+    mask = (torch.rand_like(xu) < p_clamped).to(dtype=xu.dtype)
+    return xu * (1.0 - mask) + xu_mean * mask
 
 
 def _non_null_delta_loss(
@@ -560,6 +581,7 @@ def train_cefw_world_model(
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 0.25))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
+    tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     use_amp = bool(cfg.get("use_amp", True))
@@ -581,6 +603,7 @@ def train_cefw_world_model(
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
     ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
@@ -606,11 +629,16 @@ def train_cefw_world_model(
             nc = ic.shape[0]
             nt = it.shape[0]
             with amp_autocast(device, use_amp=use_amp):
-                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
+                cls_xu_in = _apply_tissue_context_dropout(cls_xu[ic], tissue_context_dropout, training=True)
+                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-                loss_ce = F.cross_entropy(
-                    o_logits, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                loss_ce = _vmap_cross_entropy(
+                    o_logits,
+                    cls_y[ic],
+                    weight=ce_weights,
+                    label_smoothing=outcome_label_smoothing,
+                    prior_probs=prior_probs,
                 )
 
                 z_prime, delta_hat = model.rollout(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
@@ -699,8 +727,12 @@ def train_cefw_world_model(
                 opt_h.zero_grad()
                 with amp_autocast(device, use_amp=use_amp):
                     o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-                    l_ce = F.cross_entropy(
-                        o_l, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                    l_ce = _vmap_cross_entropy(
+                        o_l,
+                        cls_y[ic],
+                        weight=ce_weights,
+                        label_smoothing=outcome_label_smoothing,
+                        prior_probs=prior_probs,
                     )
                 if polish_scaler is not None:
                     polish_scaler.scale(l_ce).backward()
@@ -1159,23 +1191,32 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             lambda_ce = kwargs["lambda_ce"]
             lambda_var = kwargs["lambda_var"]
             outcome_label_smoothing = float(kwargs.get("outcome_label_smoothing", 0.0))
+            prior_probs = kwargs.get("prior_probs", None)
+            tissue_context_dropout = float(kwargs.get("tissue_context_dropout", 0.0))
+            faithful_heteroscedastic = bool(kwargs.get("faithful_heteroscedastic", False))
             var_c = kwargs["var_c"]
             cov_c = kwargs["cov_c"]
 
             nc = cls_xv_b.shape[0]
             nt = tr_xv_b.shape[0]
-            z_all = self.encode(torch.cat([cls_xv_b, cls_xu_b, tr_xv_b, tr_xu_b, tr_xv_full_b], dim=0))
+            cls_xu_in = _apply_tissue_context_dropout(cls_xu_b, tissue_context_dropout, training=self.training)
+            z_all = self.encode(torch.cat([cls_xv_b, cls_xu_in, tr_xv_b, tr_xu_b, tr_xv_full_b], dim=0))
             zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
             o_logits = self.predict_outcome_logits(zc_v, zc_u, cls_rel_b, cls_anc_b)
             loss_ce = _vmap_cross_entropy(
-                o_logits, cls_y_b, weight=ce_weights, label_smoothing=outcome_label_smoothing
+                o_logits,
+                cls_y_b,
+                weight=ce_weights,
+                label_smoothing=outcome_label_smoothing,
+                prior_probs=prior_probs,
             )
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(zt_v, zt_u, tr_rel_b, tr_anc_b, tr_oidx_b)
             nn_b = (tr_oidx_b != 1)
             loss_delta = _non_null_delta_loss(mu_hat, tr_delta_b, nn_b)
 
-            loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta_b, beta=beta_nll, mask=nn_b, min_count=4)
+            mu_for_nll = mu_hat.detach() if faithful_heteroscedastic else mu_hat
+            loss_nll = beta_nll_loss(mu_for_nll, lv_hat, tr_delta_b, beta=beta_nll, mask=nn_b, min_count=4)
 
             dz_true = (zt_full - zt_v).detach()
             dz_pred = z_prime - zt_v
@@ -1290,6 +1331,7 @@ class CEFWProbabilisticEnsemble:
         self._stacked_params: Optional[Dict[str, torch.Tensor]] = None
         self._stacked_buffers: Optional[Dict[str, torch.Tensor]] = None
         self._stacked_meta: Optional[Tuple[torch.device, Tuple[Tuple[int, int], ...]]] = None
+        self.delta_scale: float = 1.0
 
     def _member_param_meta(self) -> Tuple[Tuple[int, int], ...]:
         return tuple((p.data_ptr(), p._version) for m in self.members for p in m.parameters())
@@ -1435,6 +1477,12 @@ class CEFWProbabilisticEnsemble:
             var_ep[:, 1] = 0.0
             sigma_tot = torch.sqrt((var_al + var_ep).clamp(min=0.0) + 1e-6)
             sigma_tot[:, 1] = 0.0
+            if self.delta_scale != 1.0:
+                s = float(self.delta_scale)
+                mu_bar = mu_bar * s
+                var_al = var_al * (s * s)
+                var_ep = var_ep * (s * s)
+                sigma_tot = sigma_tot * abs(s)
         return p_bar, mu_bar, sigma_tot, var_al, var_ep
 
     @torch.no_grad()
@@ -1565,6 +1613,8 @@ def _train_prob_member(
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
+    tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
+    faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
@@ -1588,6 +1638,7 @@ def _train_prob_member(
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
     ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     # Mild bootstrap subsample (85%) per member for healthy epistemic diversity
     n_cls = cls_xv.shape[0]
@@ -1613,18 +1664,24 @@ def _train_prob_member(
             nc = ic.shape[0]
             nt = it.shape[0]
             with amp_autocast(device, use_amp=use_amp):
-                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
+                cls_xu_in = _apply_tissue_context_dropout(cls_xu[ic], tissue_context_dropout, training=True)
+                z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-                loss_ce = F.cross_entropy(
-                    o_logits, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                loss_ce = _vmap_cross_entropy(
+                    o_logits,
+                    cls_y[ic],
+                    weight=ce_weights,
+                    label_smoothing=outcome_label_smoothing,
+                    prior_probs=prior_probs,
                 )
 
                 z_prime, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
                 nn_b = (tr_oidx[it] != 1)
                 loss_delta = _non_null_delta_loss(mu_hat, tr_delta[it], nn_b)
 
-                loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta[it], beta=beta_nll, mask=nn_b, min_count=4)
+                mu_for_nll = mu_hat.detach() if faithful_heteroscedastic else mu_hat
+                loss_nll = beta_nll_loss(mu_for_nll, lv_hat, tr_delta[it], beta=beta_nll, mask=nn_b, min_count=4)
 
                 dz_true = (zt_full - zt_v).detach()
                 dz_pred = z_prime - zt_v
@@ -1727,6 +1784,10 @@ def train_cefw_ensemble(
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
+    tissue_context_dropout = float(cfg.get("tissue_context_dropout", 0.0))
+    faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
+    calibrate_delta_scale = bool(cfg.get("calibrate_delta_scale", False))
+    early_stopping_patience = int(cfg.get("ens_early_stopping_patience", 0))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
@@ -1766,6 +1827,7 @@ def train_cefw_ensemble(
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
     ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     # Per-member 85% bootstrap subsampling for epistemic diversity
     n_cls = cls_xv.shape[0]
@@ -1802,6 +1864,9 @@ def train_cefw_ensemble(
         "lambda_ce": lambda_ce,
         "lambda_var": lambda_var,
         "outcome_label_smoothing": outcome_label_smoothing,
+        "prior_probs": prior_probs,
+        "tissue_context_dropout": tissue_context_dropout,
+        "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
         "cov_c": cov_c,
     }
@@ -1833,8 +1898,11 @@ def train_cefw_ensemble(
     best_scores = [-1e9] * M
     best_states: List[Optional[Dict[str, torch.Tensor]]] = [None] * M
     best_logs: List[dict] = [{} for _ in range(M)]
+    epochs_since_improve = 0
+    epochs_run = 0
 
     for ep in range(epochs):
+        epochs_run = ep + 1
         template.train()
         cls_member_batches = [_iter_epoch_batches(n_boot_cls, bs, steps_per_ep, device) for _ in range(M)]
         tr_member_batches = [_iter_epoch_batches(n_boot_tr, bs, steps_per_ep, device) for _ in range(M)]
@@ -1871,6 +1939,7 @@ def train_cefw_ensemble(
             val_tdelta_t = val_tensors["tr_delta_eta"]
             has_val_nn = bool(val_nn_mask.any())
 
+            any_improved = False
             for mi in range(M):
                 o_pred = o_probs_np[mi].argmax(axis=1) - 1
                 acc = float((o_pred == val_y_cls).mean())
@@ -1912,6 +1981,7 @@ def train_cefw_ensemble(
                     "val_ece": val_ece,
                 })
                 if score > best_scores[mi]:
+                    any_improved = True
                     best_scores[mi] = score
                     best_states[mi] = {
                         **{k: v[mi].detach().cpu().clone() for k, v in params.items()},
@@ -1927,6 +1997,16 @@ def train_cefw_ensemble(
                         "val_nll": round(val_nll, 4),
                         "val_ece": round(val_ece, 4),
                     }
+            if any_improved:
+                epochs_since_improve = 0
+            else:
+                epochs_since_improve += eval_every
+            if (
+                early_stopping_patience > 0
+                and (ep + 1) >= max(2 * eval_every, early_stopping_patience)
+                and epochs_since_improve >= early_stopping_patience
+            ):
+                break
 
     # Synchronize best per-member weights back into ensemble.members and refresh stacked cache
     for mi, m in enumerate(ensemble.members):
@@ -1939,7 +2019,23 @@ def train_cefw_ensemble(
             })
         m.to(device)
         m.eval()
+    ensemble.delta_scale = 1.0
     ensemble.sync_stacked_params()
+
+    if calibrate_delta_scale and bool(val_nn_mask.any()):
+        with torch.no_grad():
+            _, mu_val_t, _, _, _ = ensemble.predict_batch(val_txv, val_txu, val_trel, val_tanc, use_amp=use_amp)
+            toid_val = outcome_val_to_idx(val_data["tr_outcome"])
+            mu_val_np = mu_val_t.float().cpu().numpy()[np.arange(len(toid_val)), toid_val]
+            mu_nn = mu_val_np[val_nn_mask].astype(np.float64)
+            y_nn = val_tdelta_true[val_nn_mask].astype(np.float64)
+            denom = float(np.sum(mu_nn ** 2)) + 1e-3
+            if denom > 1e-2:
+                cand_scale = float(np.clip(float(np.sum(mu_nn * y_nn)) / denom, 0.75, 1.60))
+                rmse_before = float(np.sqrt(np.mean((mu_nn - y_nn) ** 2)))
+                rmse_after = float(np.sqrt(np.mean((cand_scale * mu_nn - y_nn) ** 2)))
+                if rmse_after < rmse_before - 1e-5:
+                    ensemble.delta_scale = cand_scale
 
     if cal_data is not None:
         audit = evaluate_cefw_ensemble(ensemble, cal_data, device, use_amp=use_amp)
@@ -1948,6 +2044,8 @@ def train_cefw_ensemble(
         audit = evaluate_cefw_ensemble(ensemble, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
         audit["eval_split"] = "val_data"
     audit["beta_nll"] = beta_nll
+    audit["delta_scale"] = round(float(ensemble.delta_scale), 4)
+    audit["epochs_run"] = int(epochs_run)
     audit["num_members"] = ensemble.num_members
     audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in best_logs]
     audit["member_selected_epochs"] = [ml["epoch"] for ml in best_logs]

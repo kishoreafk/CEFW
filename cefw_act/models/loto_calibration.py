@@ -567,6 +567,7 @@ def fit_ensemble_outcome_temperature(
     fold_ids: Optional[np.ndarray] = None,
     bias_l2: float = 1e-4,
     tissue_variance_shrinkage: bool = False,
+    nonnull_brier_weight: float = 0.0,
 ) -> Tuple[float, Optional[np.ndarray], dict]:
     """Fit scalar T_out on per-member OOF logits [M, N, 3] using exact ensemble aggregation.
 
@@ -625,6 +626,8 @@ def fit_ensemble_outcome_temperature(
     log_t_lo = float(np.log(max(t_bounds[0], 1e-4)))
     log_t_hi = float(np.log(max(t_bounds[1], t_bounds[0] + 1e-3)))
     eff_bias_l2 = max(float(bias_l2), 0.0)
+    eff_nn_brier_w = max(float(nonnull_brier_weight), 0.0)
+    y_nn_arr = (y_arr != 1).astype(np.float64)
 
     def _eval_nll(t: float, bias_vec: Optional[np.ndarray]) -> float:
         p = np.clip(
@@ -633,7 +636,13 @@ def fit_ensemble_outcome_temperature(
             1.0,
         )
         losses = -np.log(p[row_idx, y_arr])
-        return float(np.sum(sample_w * losses) / w_sum)
+        nll = float(np.sum(sample_w * losses) / w_sum)
+        if eff_nn_brier_w > 0.0:
+            p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7)
+            brier_nn = float(np.sum(sample_w * ((p_nn - y_nn_arr) ** 2)) / w_sum)
+            mean_cal_err_nn = float(np.sum(sample_w * (p_nn - y_nn_arr)) / w_sum) ** 2
+            return nll + eff_nn_brier_w * (brier_nn + 5.0 * mean_cal_err_nn)
+        return nll
 
     if class_prior_bias:
         # Joint optimization of (log_t, b_0, b_1) with zero-mean class bias b_2 = -(b_0 + b_1)
@@ -670,7 +679,7 @@ def fit_ensemble_outcome_temperature(
         bias_shrinkage: Optional[List[float]] = None
         if tissue_variance_shrinkage and tissue_balanced and fold_arr is not None and uniq_folds is not None:
             fold_biases = []
-            k_f = len(uniq_folds)
+            fold_log_ts = []
             for fid in uniq_folds:
                 mf = fold_arr == fid
                 if int(mf.sum()) < 4:
@@ -678,31 +687,63 @@ def fit_ensemble_outcome_temperature(
                 lm_f = logits_members[:, mf, :]
                 y_f = y_arr[mf]
                 r_f = np.arange(len(y_f))
+                y_nn_f = (y_f != 1).astype(np.float64)
 
-                def _fold_b_obj(b_2: np.ndarray) -> float:
-                    bv = np.array([float(b_2[0]), float(b_2[1]), -float(b_2[0] + b_2[1])], dtype=np.float64)
-                    pf = np.clip(ensemble_probs_from_member_logits_np(lm_f, temp=best_t, logit_bias=bv), 1e-7, 1.0)
-                    return float(-np.mean(np.log(pf[r_f, y_f]))) + eff_bias_l2 * float(np.sum(bv ** 2))
+                def _fold_joint_obj(p_3: np.ndarray) -> float:
+                    t_f = float(np.exp(p_3[0]))
+                    bv = np.array([float(p_3[1]), float(p_3[2]), -float(p_3[1] + p_3[2])], dtype=np.float64)
+                    pf = np.clip(ensemble_probs_from_member_logits_np(lm_f, temp=t_f, logit_bias=bv), 1e-7, 1.0)
+                    loss_f = float(-np.mean(np.log(pf[r_f, y_f])))
+                    if eff_nn_brier_w > 0.0:
+                        p_nn_f = np.clip(pf[:, 0] + pf[:, 2], 1e-7, 1.0 - 1e-7)
+                        loss_f += eff_nn_brier_w * (
+                            float(np.mean((p_nn_f - y_nn_f) ** 2))
+                            + 5.0 * (float(np.mean(p_nn_f - y_nn_f)) ** 2)
+                        )
+                    return loss_f + eff_bias_l2 * float(np.sum(bv ** 2))
 
-                res_fb = minimize(_fold_b_obj, x0=np.zeros(2, dtype=np.float64), method="L-BFGS-B", bounds=[(-4.0, 4.0), (-4.0, 4.0)])
-                fold_biases.append(np.array([res_fb.x[0], res_fb.x[1], -(res_fb.x[0] + res_fb.x[1])], dtype=np.float64))
+                res_fb = minimize(
+                    _fold_joint_obj,
+                    x0=np.array([float(np.log(best_t)), 0.0, 0.0], dtype=np.float64),
+                    method="L-BFGS-B",
+                    bounds=bounds_3,
+                )
+                fold_log_ts.append(float(res_fb.x[0]))
+                fold_biases.append(np.array([res_fb.x[1], res_fb.x[2], -(res_fb.x[1] + res_fb.x[2])], dtype=np.float64))
 
             if len(fold_biases) >= 2:
                 fb_mat = np.stack(fold_biases, axis=0)
-                mu_b = fb_mat.mean(axis=0)
-                se2_b = fb_mat.var(axis=0, ddof=1) / float(len(fold_biases))
-                shrink = np.clip((mu_b ** 2 - se2_b) / np.maximum(mu_b ** 2, 1e-8), 0.0, 1.0)
-                shrunk_b = best_b * shrink
+                k_fb = float(len(fold_biases))
+                if len(fold_biases) >= 3:
+                    # Robust median-of-folds (Huber/Minsker) prevents a single outlier observed tissue
+                    # (e.g., blood vs brain folds in G_0) from distorting or zeroing cross-tissue (T, bias).
+                    center_b = np.median(fb_mat, axis=0)
+                    center_b = center_b - center_b.mean()
+                    mad_b = np.median(np.abs(fb_mat - center_b[None, :]), axis=0) * 1.4826
+                    se2_b = (mad_b ** 2) / k_fb
+                    base_b = center_b
+                    best_t = float(np.exp(np.clip(float(np.median(fold_log_ts)), log_t_lo, log_t_hi)))
+                else:
+                    center_b = fb_mat.mean(axis=0)
+                    center_b = center_b - center_b.mean()
+                    se2_b = fb_mat.var(axis=0, ddof=1) / k_fb
+                    base_b = best_b
+                # Direction-preserving scalar James-Stein/EB shrinkage preserves zero-mean & NULL-vs-nonnull ratio
+                sig2 = float(np.sum(center_b ** 2))
+                noise2 = float(np.sum(se2_b))
+                shrink_scalar = float(np.clip(sig2 / max(sig2 + noise2, 1e-8), 0.35, 1.0))
+                shrunk_b = base_b * shrink_scalar
                 shrunk_b = shrunk_b - shrunk_b.mean()
-                res_t = minimize_scalar(
-                    lambda lt: _eval_nll(float(np.exp(lt)), shrunk_b),
-                    bounds=(log_t_lo, log_t_hi),
-                    method="bounded",
-                )
-                best_t = float(np.exp(res_t.x))
+                if len(fold_biases) < 3:
+                    res_t = minimize_scalar(
+                        lambda lt: _eval_nll(float(np.exp(lt)), shrunk_b),
+                        bounds=(log_t_lo, log_t_hi),
+                        method="bounded",
+                    )
+                    best_t = float(np.exp(res_t.x))
                 best_b = shrunk_b
                 best_nll = _eval_nll(best_t, best_b)
-                bias_shrinkage = [round(float(s), 4) for s in shrink]
+                bias_shrinkage = [round(shrink_scalar, 4)] * 3
 
         return best_t, best_b, {
             "obj_before": round(obj_before, 4),
@@ -710,6 +751,7 @@ def fit_ensemble_outcome_temperature(
             "class_weights": [round(float(w), 4) for w in inv_freq_w],
             "tissue_balanced": tissue_balanced,
             "bias_l2": eff_bias_l2,
+            "nonnull_brier_weight": eff_nn_brier_w,
             "bias_shrinkage": bias_shrinkage,
         }
 
@@ -754,6 +796,8 @@ def _train_loto_fold_ensemble_vmap(
     lambda_ce = float(fold_cfg.get("lambda_ce", 1.5))
     lambda_var = float(fold_cfg.get("lambda_var", 1.0))
     outcome_label_smoothing = float(fold_cfg.get("outcome_label_smoothing", 0.0))
+    tissue_context_dropout = float(fold_cfg.get("tissue_context_dropout", 0.0))
+    faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(fold_cfg.get("lambda_nll", 0.75))
@@ -796,6 +840,7 @@ def _train_loto_fold_ensemble_vmap(
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
     ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     n_cls = cls_xv.shape[0]
     n_tr = tr_xv.shape[0]
@@ -829,6 +874,9 @@ def _train_loto_fold_ensemble_vmap(
         "lambda_ce": lambda_ce,
         "lambda_var": lambda_var,
         "outcome_label_smoothing": outcome_label_smoothing,
+        "prior_probs": prior_probs,
+        "tissue_context_dropout": tissue_context_dropout,
+        "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
         "cov_c": cov_c,
     }
@@ -986,6 +1034,7 @@ def fit_loto_ensemble_outcome_temp(
     tissue_balanced: Optional[bool] = None,
     bias_l2: Optional[float] = None,
     tissue_variance_shrinkage: Optional[bool] = None,
+    nonnull_brier_weight: Optional[float] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -1040,6 +1089,11 @@ def fit_loto_ensemble_outcome_temp(
         bool(wm_cfg.get("loto_tissue_variance_shrinkage", False))
         if tissue_variance_shrinkage is None
         else bool(tissue_variance_shrinkage)
+    )
+    eff_nn_brier_w = (
+        float(wm_cfg.get("loto_nonnull_brier_weight", 0.0))
+        if nonnull_brier_weight is None
+        else float(nonnull_brier_weight)
     )
 
     for fi in range(n_obs_t):
@@ -1198,6 +1252,7 @@ def fit_loto_ensemble_outcome_temp(
         fold_ids=F_oof,
         bias_l2=eff_bias_l2,
         tissue_variance_shrinkage=eff_tvs,
+        nonnull_brier_weight=eff_nn_brier_w,
     )
     before_metrics = compute_3class_cal_metrics(
         ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
@@ -1238,6 +1293,7 @@ def fit_loto_ensemble_outcome_temp(
             fold_ids=F_oof,
             bias_l2=eff_bias_l2,
             tissue_variance_shrinkage=eff_tvs,
+            nonnull_brier_weight=eff_nn_brier_w,
         )
         audit["T_out_loto_masked16"] = round(t_m16, 4)
         audit["plain_before"] = before_metrics
