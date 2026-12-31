@@ -665,3 +665,153 @@ def test_verify_outputs_rejects_nan_fail_and_missing(tmp_path: Path):
     ok, errors, _ = kbw.verify_outputs(fail_dir)
     assert ok is False
     assert any("status=FAIL" in e for e in errors)
+
+
+def test_render_runner_clones_repo_outside_kaggle_working():
+    runner_src = kbw.render_runner_script(
+        repository="kishoreafk/CEFW",
+        git_ref="deadbeef1234",
+        script="scripts/run_stage1_sanity.py",
+        script_args=["--seed", "7"],
+        expected_machine_shape="NvidiaTeslaT4X2",
+    )
+    ast.parse(runner_src)
+    assert "import tempfile" in runner_src
+    assert 'work_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path.cwd()' in runner_src
+    assert 'repo_dir = Path(tempfile.gettempdir()) / "cefw_repo"' in runner_src
+    assert 'work_dir / "cefw_repo"' not in runner_src
+    assert 'reports_export_dir = work_dir / "cefw_reports"' in runner_src
+    assert f'metrics_path = work_dir / "{kbw.METRICS_FILENAME}"' in runner_src
+    assert 'log_path = work_dir / "benchmark_runner.log"' in runner_src
+
+
+def test_verify_outputs_ignores_cefw_repo_historical_reports_but_catches_real_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    summary = tmp_path / "summary.md"
+
+    metrics = {
+        "status": "PASS",
+        "exit_code": 0,
+        "error": "",
+        "script": "scripts/run_stage1_sanity.py",
+        "git_ref": "abcdef123456",
+        "resolved_commit": "abcdef1234567890",
+        "duration_sec": 18.5,
+        "gpu_topology": {
+            "cuda_available": True,
+            "device_count": 2,
+            "expected_machine_shape": "NvidiaTeslaT4X2",
+            "devices": [
+                {"index": 0, "name": "Tesla T4", "total_memory_gb": 14.74},
+                {"index": 1, "name": "Tesla T4", "total_memory_gb": 14.74},
+            ],
+        },
+        "reports": {
+            "stage1_verdict.json": {"status": "PASS", "metrics": {"rollout_sec": 0.41}},
+        },
+    }
+    (out_dir / kbw.METRICS_FILENAME).write_text(json.dumps(metrics), encoding="utf-8")
+
+    # Current-run passing report under cefw_reports/
+    reports_dir = out_dir / "cefw_reports"
+    reports_dir.mkdir()
+    (reports_dir / "stage1_verdict.json").write_text(
+        json.dumps({"status": "PASS", "metrics": {"rollout_sec": 0.41}}),
+        encoding="utf-8",
+    )
+
+    # Historical committed FAIL / NaN / malformed reports inside cefw_repo/ must be ignored
+    hist_reports = out_dir / "cefw_repo" / "cefw_act" / "reports"
+    hist_reports.mkdir(parents=True)
+    (hist_reports / "old_fail_verdict.json").write_text(
+        json.dumps({"status": "FAIL", "reason": "historical"}),
+        encoding="utf-8",
+    )
+    (hist_reports / "old_nan_verdict.json").write_text(
+        '{"status": "PASS", "metric": NaN}',
+        encoding="utf-8",
+    )
+    (hist_reports / "old_corrupt.json").write_text("{not-json", encoding="utf-8")
+
+    ok, errors, _ = kbw.verify_outputs(out_dir, summary_path=summary)
+    assert ok is True
+    assert errors == []
+
+    # Summary is both written to summary_path and printed to stdout
+    stdout = capsys.readouterr().out
+    md = summary.read_text(encoding="utf-8")
+    for text in (stdout, md):
+        assert "## Kaggle GPU Benchmark Summary (PASS)" in text
+        assert "Tesla T4" in text
+        assert "scripts/run_stage1_sanity.py" in text
+        assert "abcdef123456" in text
+        assert "18.5 s" in text
+        assert "stage1_verdict.json" in text
+        assert "| Downloaded Files | 2 |" in text
+
+    # A real FAIL report under cefw_reports/ must still fail verification
+    (reports_dir / "stage1_verdict.json").write_text(
+        json.dumps({"status": "FAIL", "metrics": {"rollout_sec": 0.41}}),
+        encoding="utf-8",
+    )
+    ok_fail, errors_fail, _ = kbw.verify_outputs(out_dir)
+    assert ok_fail is False
+    assert any("cefw_reports/stage1_verdict.json" in e and "FAIL" in e for e in errors_fail)
+
+    # Restoring cefw_reports/ to PASS but setting benchmark_metrics.json to FAIL must still fail
+    (reports_dir / "stage1_verdict.json").write_text(
+        json.dumps({"status": "PASS", "metrics": {"rollout_sec": 0.41}}),
+        encoding="utf-8",
+    )
+    metrics_fail = dict(metrics, status="FAIL", exit_code=1, error="boom")
+    (out_dir / kbw.METRICS_FILENAME).write_text(json.dumps(metrics_fail), encoding="utf-8")
+    ok_mfail, errors_mfail, _ = kbw.verify_outputs(out_dir)
+    assert ok_mfail is False
+    assert any("exit_code=1" in e for e in errors_mfail)
+    assert any("expected 'PASS'" in e for e in errors_mfail)
+
+
+def test_cli_verify_prints_summary_to_stdout_without_github_step_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    (out_dir / kbw.METRICS_FILENAME).write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "exit_code": 0,
+                "error": "",
+                "script": "scripts/run_stage1_sanity.py",
+                "git_ref": "main",
+                "resolved_commit": "1234567890abcdef",
+                "duration_sec": 9.25,
+                "gpu_topology": {
+                    "cuda_available": True,
+                    "device_count": 2,
+                    "expected_machine_shape": "NvidiaTeslaT4X2",
+                    "devices": [
+                        {"index": 0, "name": "Tesla T4", "total_memory_gb": 15.0},
+                        {"index": 1, "name": "Tesla T4", "total_memory_gb": 15.0},
+                    ],
+                },
+                "reports": {"stage1_verdict.json": {"status": "PASS"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setenv("POLL_OUTCOME", "success")
+
+    rc = kbw.main(["verify", "--out-dir", str(out_dir)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "## Kaggle GPU Benchmark Summary (PASS)" in out
+    assert "Tesla T4" in out
+    assert "1234567890ab" in out
+    assert "stage1_verdict.json" in out
+    assert "Benchmark output and metrics verification passed." in out
+

@@ -293,6 +293,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -392,7 +393,7 @@ def ensure_dependencies() -> list[str]:
 
 def main() -> int:
     work_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path.cwd()
-    repo_dir = work_dir / "cefw_repo"
+    repo_dir = Path(tempfile.gettempdir()) / "cefw_repo"
     reports_export_dir = work_dir / "cefw_reports"
     metrics_path = work_dir / "{METRICS_FILENAME}"
     log_path = work_dir / "benchmark_runner.log"
@@ -421,7 +422,7 @@ def main() -> int:
 
     try:
         repo_url = f"https://github.com/{{CONFIG['repository']}}.git"
-        print(f"[runner] Cloning {{repo_url}} @ {{CONFIG['git_ref']}}", flush=True)
+        print(f"[runner] Cloning {{repo_url}} @ {{CONFIG['git_ref']}} into {{repo_dir}}", flush=True)
         resolved_commit = clone_exact_commit(repo_url, CONFIG["git_ref"], repo_dir)
         print(f"[runner] Checked out commit {{resolved_commit}}", flush=True)
 
@@ -748,13 +749,28 @@ def _find_non_finite_values(obj: Any, path: str = "$") -> List[str]:
     return issues
 
 
+def _is_in_cloned_repo(path: Path, out_dir: Path) -> bool:
+    """Return True if ``path`` lies under a ``cefw_repo/`` subdirectory of ``out_dir``."""
+    try:
+        rel_parts = path.relative_to(out_dir).parts
+    except ValueError:
+        return False
+    return "cefw_repo" in rel_parts[:-1]
+
+
 def verify_outputs(
     out_dir: Path,
     *,
     summary_path: Optional[Path] = None,
     poll_outcome: str = "success",
+    print_summary: bool = True,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """Verify downloaded Kaggle outputs and optionally write a Markdown summary.
+
+    Defensively ignores files under any ``cefw_repo/`` subdirectory so historical
+    committed reports from a cloned repository are never treated as current-run
+    outputs. Always renders the Markdown summary and prints it to stdout when
+    ``print_summary`` is True, in addition to writing ``summary_path`` if given.
 
     Returns ``(ok, errors, summary_data)``.
     """
@@ -767,10 +783,11 @@ def verify_outputs(
 
     if not out_dir.exists():
         errors.append(f"Output directory does not exist: {out_dir}")
-        all_files: List[Path] = []
+        output_files: List[Path] = []
     else:
         all_files = sorted(p for p in out_dir.rglob("*") if p.is_file())
-        if not all_files:
+        output_files = [p for p in all_files if not _is_in_cloned_repo(p, out_dir)]
+        if not output_files:
             errors.append(f"No output files were downloaded into {out_dir}.")
 
     metrics_file = out_dir / METRICS_FILENAME
@@ -817,8 +834,8 @@ def verify_outputs(
                     if rep_status in {"FAIL", "ERROR"}:
                         errors.append(f"Report {rep_name} reported status={rep_status}.")
 
-    # Also validate any standalone JSON files downloaded under out_dir
-    for jf in all_files:
+    # Also validate current-run standalone JSON outputs outside cefw_repo/
+    for jf in output_files:
         if jf.suffix.lower() != ".json" or jf.name in {METRICS_FILENAME, "kernel-metadata.json"}:
             continue
         if jf.stat().st_size == 0:
@@ -844,8 +861,17 @@ def verify_outputs(
 
     ok = len(errors) == 0
 
+    md = format_step_summary(
+        ok=ok,
+        errors=errors,
+        metrics=metrics_data,
+        files=output_files,
+        out_dir=out_dir,
+    )
+    if print_summary:
+        print(md, flush=True)
+
     if summary_path is not None:
-        md = format_step_summary(ok=ok, errors=errors, metrics=metrics_data, files=all_files, out_dir=out_dir)
         summary_path = Path(summary_path)
         summary_path.parent.mkdir(parents=True, exist_ok=True)
         with open(summary_path, "a", encoding="utf-8") as f:
