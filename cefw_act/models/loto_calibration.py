@@ -24,7 +24,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
-from scipy.optimize import minimize_scalar
+from scipy.optimize import minimize, minimize_scalar
 from scipy.stats import spearmanr
 from sklearn.metrics import roc_auc_score
 from torch.func import functional_call, stack_module_state, vmap
@@ -36,7 +36,10 @@ from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
     _clip_stacked_grad_norm_,
     _iter_epoch_batches,
+    _score_prob_member,
     _train_prob_member,
+    beta_nll_loss,
+    compute_multiclass_ece,
     compute_retrieval_recall_at_k,
     outcome_val_to_idx,
     prepare_val_tensors,
@@ -109,10 +112,11 @@ def mask_replay_dict(d: Dict[str, np.ndarray], zero_cols: Optional[Sequence[int]
 
 
 def _softmax_np(logits: np.ndarray, temp: float = 1.0, logit_bias: Optional[np.ndarray] = None) -> np.ndarray:
-    """Softmax over last axis of logits ([..., 3])."""
-    z = logits.astype(np.float64) / max(float(temp), 1e-4)
+    """Softmax over last axis of logits ([..., 3]) using (logits + logit_bias) / temp."""
+    z = logits.astype(np.float64)
     if logit_bias is not None:
         z = z + np.asarray(logit_bias, dtype=np.float64)
+    z = z / max(float(temp), 1e-4)
     z = z - np.max(z, axis=-1, keepdims=True)
     ez = np.exp(np.clip(z, -40.0, 40.0))
     return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
@@ -124,7 +128,7 @@ def ensemble_probs_from_member_logits_np(
     logit_bias: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Exact NumPy match to CEFWProbabilisticEnsemble.predict_batch:
-    mean_m softmax(logits_m / T [+ logit_bias]).
+    mean_m softmax((logits_m [+ logit_bias]) / T).
 
     Args:
         logits_m: Per-member raw 3-class logits of shape [M, N, 3].
@@ -593,20 +597,58 @@ def fit_ensemble_outcome_temperature(
 
     w_sum = float(np.maximum(sample_w.sum(), 1e-12))
     row_idx = np.arange(len(y_arr))
+    log_t_lo = float(np.log(max(t_bounds[0], 1e-4)))
+    log_t_hi = float(np.log(max(t_bounds[1], t_bounds[0] + 1e-3)))
 
-    def objective(log_t: float) -> float:
-        t = float(np.exp(log_t))
+    def _eval_nll(t: float, bias_vec: Optional[np.ndarray]) -> float:
         p = np.clip(
-            ensemble_probs_from_member_logits_np(logits_members, temp=t, logit_bias=logit_bias),
+            ensemble_probs_from_member_logits_np(logits_members, temp=t, logit_bias=bias_vec),
             1e-7,
             1.0,
         )
         losses = -np.log(p[row_idx, y_arr])
         return float(np.sum(sample_w * losses) / w_sum)
 
+    if class_prior_bias:
+        # Joint optimization of (log_t, b_0, b_1) with zero-mean class bias b_2 = -(b_0 + b_1)
+        # grounded in Menon et al. (ICLR 2021) + Guo et al. (ICML 2017).
+        assert logit_bias is not None
+        b_init = logit_bias.copy()
+        obj_before = _eval_nll(1.0, None)
+
+        def _joint_obj(params_3: np.ndarray) -> float:
+            lt, b0, b1 = float(params_3[0]), float(params_3[1]), float(params_3[2])
+            b_vec = np.array([b0, b1, -(b0 + b1)], dtype=np.float64)
+            return _eval_nll(float(np.exp(lt)), b_vec) + 1e-4 * float(np.sum(b_vec ** 2))
+
+        best_nll = obj_before
+        best_t = 1.0
+        best_b = np.zeros(3, dtype=np.float64)
+        bounds_3 = [(log_t_lo, log_t_hi), (-4.0, 4.0), (-4.0, 4.0)]
+        for x0 in (
+            np.array([0.0, float(np.clip(b_init[0], -3.9, 3.9)), float(np.clip(b_init[1], -3.9, 3.9))], dtype=np.float64),
+            np.array([0.0, 0.0, 0.0], dtype=np.float64),
+        ):
+            res_j = minimize(_joint_obj, x0=x0, method="L-BFGS-B", bounds=bounds_3)
+            cand_t = float(np.exp(res_j.x[0]))
+            cand_b = np.array([res_j.x[1], res_j.x[2], -(res_j.x[1] + res_j.x[2])], dtype=np.float64)
+            cand_nll = _eval_nll(cand_t, cand_b)
+            if cand_nll < best_nll:
+                best_nll = cand_nll
+                best_t = cand_t
+                best_b = cand_b
+        return best_t, best_b, {
+            "obj_before": round(obj_before, 4),
+            "obj_after": round(best_nll, 4),
+            "class_weights": [round(float(w), 4) for w in inv_freq_w],
+        }
+
+    def objective(log_t: float) -> float:
+        return _eval_nll(float(np.exp(log_t)), logit_bias)
+
     res = minimize_scalar(
         objective,
-        bounds=(np.log(max(t_bounds[0], 1e-4)), np.log(max(t_bounds[1], t_bounds[0] + 1e-3))),
+        bounds=(log_t_lo, log_t_hi),
         method="bounded",
     )
     t_opt = float(np.exp(res.x))
@@ -767,16 +809,26 @@ def _train_loto_fold_ensemble_vmap(
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
             template.eval()
             with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
-                o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all = vmapped_eval_val(params, buffers)
+                o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all, lv_all = vmapped_eval_val(params, buffers)
             o_probs_np = o_probs_all.float().cpu().numpy()
             dh_np_all = dh_all.float().cpu().numpy()
             dz_p_all = (zp_all.float() - ztv_all.float()).cpu().numpy()
             dz_t_all = (ztf_all.float() - ztv_all.float()).cpu().numpy()
             ed_np_all = ed_all.float().cpu().numpy()
+            val_y_idx = outcome_val_to_idx(val_y_cls)
+            val_nn_t = torch.from_numpy(val_nn_mask).to(device)
+            val_tdelta_t = vt["tr_delta_eta"]
+            has_val_nn = bool(val_nn_mask.any())
 
             for mi in range(M):
                 o_pred = o_probs_np[mi].argmax(axis=1) - 1
                 acc = float((o_pred == val_y_cls).mean())
+                val_ece = compute_multiclass_ece(o_probs_np[mi], val_y_idx, n_bins=10)
+                val_nll = (
+                    float(beta_nll_loss(dh_all[mi][val_nn_t], lv_all[mi][val_nn_t], val_tdelta_t[val_nn_t], beta=0.0).item())
+                    if has_val_nn
+                    else 0.0
+                )
                 dh_np = dh_np_all[mi]
                 rho = (
                     float(spearmanr(dh_np, val_tdelta_true).statistic)
@@ -799,13 +851,15 @@ def _train_loto_fold_ensemble_vmap(
                     dz_t_all[mi][val_nn_mask][:300],
                     k=10,
                 )
-                score = (
-                    0.7 * rho
-                    + 0.6 * rho_exp
-                    + 1.2 * delta_r10
-                    + 0.6 * acc
-                    - 0.4 * delta_rmse
-                )
+                score = _score_prob_member({
+                    "spearman_rho": rho,
+                    "spearman_rho_expected": rho_exp,
+                    "recall_at_10": delta_r10,
+                    "outcome_acc": acc,
+                    "delta_rmse": delta_rmse,
+                    "val_nll": val_nll,
+                    "val_ece": val_ece,
+                })
                 if score > best_scores[mi]:
                     best_scores[mi] = score
                     best_states[mi] = {
@@ -845,7 +899,7 @@ def fit_loto_ensemble_outcome_temp(
     tissue_matched_neg: bool = True,
     zero_cols: Optional[Sequence[int]] = None,
     nll_weighting: str = "unweighted",
-    class_prior_bias: bool = False,
+    class_prior_bias: bool = True,
     min_fold_train_edges: int = 32,
     min_fold_val_edges: int = 8,
     min_fold_val_pos: int = 4,

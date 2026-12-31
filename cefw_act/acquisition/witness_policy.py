@@ -13,7 +13,7 @@ Implements:
 from __future__ import annotations
 
 import inspect
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -635,6 +635,7 @@ def score_ecsc_queries(
     use_rem_var_only: bool = False,
     tau_seed: Optional[int] = None,
     use_amp: bool = True,
+    outcome_logit_bias: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -701,6 +702,11 @@ def score_ecsc_queries(
         z_all_single = torch.cat(zs, dim=0)
 
     t_out = max(float(outcome_temp), 1e-4)
+    bias_t = (
+        torch.as_tensor(outcome_logit_bias, device=device, dtype=torch.float32)
+        if outcome_logit_bias is not None
+        else None
+    )
     # Pass 1: predict (p, mu, sigma) for all unmeasured edges in U_t
     pred_probs_t = torch.zeros((m, 3), device=device, dtype=torch.float32)
     pred_mu_t = torch.zeros((m, 3), device=device, dtype=torch.float32)
@@ -715,13 +721,33 @@ def score_ecsc_queries(
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
         if use_ens_latents:
-            p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
-                z_all_ens[:, vi], z_all_ens[:, ui], rt, at, outcome_temp=t_out
-            )
+            if bias_t is not None:
+                p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
+                    z_all_ens[:, vi],
+                    z_all_ens[:, ui],
+                    rt,
+                    at,
+                    outcome_temp=t_out,
+                    outcome_logit_bias=bias_t,
+                )
+            else:
+                p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
+                    z_all_ens[:, vi], z_all_ens[:, ui], rt, at, outcome_temp=t_out
+                )
         elif is_ensemble:
-            p_b, mu_b, sig_b, _, _ = wm.predict_batch(
-                ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out
-            )
+            if bias_t is not None:
+                p_b, mu_b, sig_b, _, _ = wm.predict_batch(
+                    ego_x_t[vi],
+                    ego_x_t[ui],
+                    rt,
+                    at,
+                    outcome_temp=t_out,
+                    outcome_logit_bias=bias_t,
+                )
+            else:
+                p_b, mu_b, sig_b, _, _ = wm.predict_batch(
+                    ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out
+                )
         else:
             zv = z_all_single[vi]
             zu = z_all_single[ui]
@@ -753,7 +779,8 @@ def score_ecsc_queries(
                     torch.cat([at, at], dim=0),
                     ok_02,
                 )
-            p_b = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
+            logits_adj = o_logits + bias_t if bias_t is not None else o_logits
+            p_b = F.softmax(logits_adj / t_out if t_out != 1.0 else logits_adj, dim=-1)
             d_0, d_2 = d_02.chunk(2, dim=0)
             mu_b = torch.stack([d_0, torch.zeros_like(d_0), d_2], dim=-1)
             sig_b = torch.full((bsz, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)

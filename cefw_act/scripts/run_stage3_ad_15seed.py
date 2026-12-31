@@ -412,6 +412,7 @@ def _run_stage3_ad_seed(seed: int, device: torch.device, shared_data: dict, work
         edges=oracle.obs_edges_0,
         max_neighbors_hop1=cfg["ego_cache"]["max_neighbors_hop1"],
         max_neighbors_hop2=cfg["ego_cache"]["max_neighbors_hop2"],
+        summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
     )
     scorer = SignedHGTScorer(
         in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],

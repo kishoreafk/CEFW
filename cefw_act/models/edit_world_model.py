@@ -256,6 +256,51 @@ def compute_retrieval_recall_at_k(
     return float(recall_per_query.mean())
 
 
+class _ResidualMLPBlock(nn.Module):
+    """vmap-compatible pre-norm residual MLP block for counterfactual delta regression."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.fc1 = nn.Linear(dim, dim)
+        self.fc2 = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
+
+
+def _non_null_delta_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    nn_mask: torch.Tensor,
+) -> torch.Tensor:
+    """vmap-compatible non-null-focused MSE + Huber (SmoothL1) delta regression loss."""
+    with fp32_autocast(pred.device):
+        p_f = pred.float()
+        t_f = target.float()
+        nn_f = nn_mask.to(dtype=torch.float32)
+        denom = nn_f.sum().clamp(min=1.0)
+        sq_err = (p_f - t_f).pow(2)
+        huber_err = F.smooth_l1_loss(p_f, t_f, beta=0.1, reduction="none")
+        loss_mse_nn = (sq_err * nn_f).sum() / denom
+        loss_huber_nn = (huber_err * nn_f).sum() / denom
+        return 0.6 * loss_mse_nn + 0.4 * loss_huber_nn
+
+
+def _resolve_logit_bias(
+    logit_bias: Optional[torch.Tensor | Sequence[float]],
+    outcome_logit_bias: Optional[Sequence[float] | torch.Tensor],
+    device: torch.device,
+    dtype: torch.dtype = torch.float32,
+) -> Optional[torch.Tensor]:
+    eff = outcome_logit_bias if outcome_logit_bias is not None else logit_bias
+    if eff is None:
+        return None
+    if isinstance(eff, torch.Tensor):
+        return eff.to(device=device, dtype=dtype)
+    return torch.as_tensor(eff, device=device, dtype=dtype)
+
+
 class CEFWWorldModel(nn.Module):
     """Edit-anchored counterfactual edge-flip world model with bilinear compatibility head."""
 
@@ -330,9 +375,11 @@ class CEFWWorldModel(nn.Module):
         delta_in = embed_dim + 16 + 8 + 3
         self.delta_head = PaddedSequential(
             delta_in,
-            nn.Linear(align_dim_8(delta_in), hidden_dim // 2),
+            nn.Linear(align_dim_8(delta_in), hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim // 2, 1),
+            _ResidualMLPBlock(hidden_dim),
+            nn.Linear(hidden_dim, 1),
         )
 
     def set_observed_support(
@@ -515,13 +562,13 @@ def train_cefw_world_model(
                 loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
 
                 z_prime, delta_hat = model.rollout(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
-                loss_mse = F.mse_loss(delta_hat, tr_delta[it])
+                nn_b = (tr_oidx[it] != 1)
+                loss_mse = _non_null_delta_loss(delta_hat, tr_delta[it], nn_b)
                 # Edit-anchored delta latent supervision (detached target + InfoNCE prevents shrinkage collapse!)
                 dz_true = (zt_full - zt_v).detach()
                 dz_pred = z_prime - zt_v
                 loss_lat = F.mse_loss(dz_pred, dz_true)
 
-                nn_b = (tr_oidx[it] != 1)
                 loss_nce = masked_infonce_loss(dz_pred, dz_true, nn_b, temperature=0.12, min_count=8)
 
                 z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
@@ -834,13 +881,15 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             num_ancestries=num_ancestries,
             dropout=dropout,
         )
-        # Replace scalar delta_head output with (mu, logvar) head
+        # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim + 16 + 8 + 3
         self.delta_head = PaddedSequential(
             delta_in,
-            nn.Linear(align_dim_8(delta_in), hidden_dim // 2),
+            nn.Linear(align_dim_8(delta_in), hidden_dim),
+            nn.LayerNorm(hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim // 2, 2),
+            _ResidualMLPBlock(hidden_dim),
+            nn.Linear(hidden_dim, 2),
         )
         # Initialize logvar bias near log(0.25^2) ~ -2.77 for gentle early training
         nn.init.zeros_(self.delta_head[-1].weight[1])
@@ -903,9 +952,8 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         t_out = max(float(outcome_temp), 1e-4)
         b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
         o_logits = self.predict_outcome_logits(z_v, z_u, rel_type, ancestry, compat_feats=(b_prod, s_feats))
-        scaled = o_logits / t_out if t_out != 1.0 else o_logits
-        if logit_bias is not None:
-            scaled = scaled + logit_bias
+        logits_adj = o_logits + logit_bias if logit_bias is not None else o_logits
+        scaled = logits_adj / t_out if t_out != 1.0 else logits_adj
         probs = F.softmax(scaled, dim=-1)
 
         zv_2 = torch.cat([z_v, z_v], dim=0)
@@ -961,9 +1009,9 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             loss_ce = F.cross_entropy(o_logits, cls_y_b, weight=ce_weights)
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(zt_v, zt_u, tr_rel_b, tr_anc_b, tr_oidx_b)
-            loss_mse = F.mse_loss(mu_hat, tr_delta_b)
-
             nn_b = (tr_oidx_b != 1)
+            loss_delta = _non_null_delta_loss(mu_hat, tr_delta_b, nn_b)
+
             loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta_b, beta=beta_nll, mask=nn_b, min_count=4)
 
             dz_true = (zt_full - zt_v).detach()
@@ -974,7 +1022,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
             loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
             return (
-                0.5 * loss_mse
+                1.0 * loss_delta
                 + lambda_nll * loss_nll
                 + 0.35 * loss_lat
                 + 1.05 * loss_nce
@@ -989,7 +1037,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             z_v, z_u, zt_v, zt_full, zt_u = torch.split(z_all, [n_c, n_c, n_t, n_t, n_t], dim=0)
             o_probs = F.softmax(self.predict_outcome_logits(z_v, z_u, rel, anc), dim=-1)
             b_prod_t, s_feats_t = self._compat_features(zt_v, zt_u, trel, tanc)
-            z_prime, delta_hat, _ = self.rollout_dist(zt_v, zt_u, trel, tanc, toid, s_feats=s_feats_t)
+            z_prime, delta_hat, lv_hat = self.rollout_dist(zt_v, zt_u, trel, tanc, toid, s_feats=s_feats_t)
             val_o_probs = F.softmax(
                 self.predict_outcome_logits(zt_v, zt_u, trel, tanc, compat_feats=(b_prod_t, s_feats_t)),
                 dim=-1,
@@ -1005,7 +1053,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             )
             d_0, d_2 = d_02.chunk(2, dim=0)
             exp_delta = val_o_probs[:, 0] * d_0 + val_o_probs[:, 2] * d_2
-            return o_probs, delta_hat, z_prime, zt_v, zt_full, exp_delta
+            return o_probs, delta_hat, z_prime, zt_v, zt_full, exp_delta, lv_hat
         if _mode == "loto_train_step":
             xv_b, xu_b, rt_b, at_b, yy_b, ce_w = args
             var_c = kwargs["var_c"]
@@ -1022,9 +1070,9 @@ class CEFWProbabilisticMember(CEFWWorldModel):
 def ensemble_outcome_probs_from_logits(
     logits_members: torch.Tensor,
     outcome_temp: float = 1.0,
-    logit_bias: Optional[torch.Tensor] = None,
+    logit_bias: Optional[torch.Tensor | Sequence[float]] = None,
 ) -> torch.Tensor:
-    """Exact ensemble probability aggregation: mean_m softmax(logits_m / T [+ logit_bias]).
+    """Exact ensemble probability aggregation: mean_m softmax((logits_m [+ logit_bias]) / T).
 
     Args:
         logits_members: Per-member outcome logits of shape [M, B, 3].
@@ -1034,10 +1082,15 @@ def ensemble_outcome_probs_from_logits(
         Ensemble-averaged 3-class probabilities of shape [B, 3].
     """
     t_out = max(float(outcome_temp), 1e-4)
-    scaled = logits_members / t_out if t_out != 1.0 else logits_members
+    logits_adj = logits_members
     if logit_bias is not None:
-        bias_t = logit_bias.to(device=scaled.device, dtype=scaled.dtype)
-        scaled = scaled + bias_t
+        bias_t = (
+            logit_bias.to(device=logits_adj.device, dtype=logits_adj.dtype)
+            if isinstance(logit_bias, torch.Tensor)
+            else torch.as_tensor(logit_bias, device=logits_adj.device, dtype=logits_adj.dtype)
+        )
+        logits_adj = logits_adj + bias_t
+    scaled = logits_adj / t_out if t_out != 1.0 else logits_adj
     return F.softmax(scaled, dim=-1).mean(dim=0)
 
 
@@ -1184,6 +1237,7 @@ class CEFWProbabilisticEnsemble:
         anc: torch.Tensor,
         outcome_temp: float = 1.0,
         logit_bias: Optional[torch.Tensor] = None,
+        outcome_logit_bias: Optional[Sequence[float] | torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Predict from pre-encoded member latents [M, B, D] -> (probs, mu, sigma_tot, var_al, var_ep)."""
         self.eval()
@@ -1193,7 +1247,7 @@ class CEFWProbabilisticEnsemble:
             z = torch.zeros((0, 3), device=device, dtype=torch.float32)
             return z, z.clone(), z.clone(), z.clone(), z.clone()
         t_out = max(float(outcome_temp), 1e-4)
-        bias_t = logit_bias.to(device=device, dtype=torch.float32) if logit_bias is not None else None
+        bias_t = _resolve_logit_bias(logit_bias, outcome_logit_bias, device=device, dtype=torch.float32)
         params, buffers = self._get_stacked_state(device)
         template = self.members[0]
         template.eval()
@@ -1230,6 +1284,7 @@ class CEFWProbabilisticEnsemble:
         outcome_temp: float = 1.0,
         logit_bias: Optional[torch.Tensor] = None,
         use_amp: bool = True,
+        outcome_logit_bias: Optional[Sequence[float] | torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (probs [B,3], mu [B,3], sigma_tot [B,3], var_al [B,3], var_ep [B,3])."""
         B = xv.shape[0]
@@ -1240,7 +1295,13 @@ class CEFWProbabilisticEnsemble:
             z_both = self.encode_members(torch.cat([xv, xu], dim=0))
             zv_all, zu_all = z_both.chunk(2, dim=1)
             return self.predict_batch_from_latents(
-                zv_all, zu_all, rel, anc, outcome_temp=outcome_temp, logit_bias=logit_bias
+                zv_all,
+                zu_all,
+                rel,
+                anc,
+                outcome_temp=outcome_temp,
+                logit_bias=logit_bias,
+                outcome_logit_bias=outcome_logit_bias,
             )
 
 
@@ -1393,9 +1454,9 @@ def _train_prob_member(
                 loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
 
                 z_prime, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
-                loss_mse = F.mse_loss(mu_hat, tr_delta[it])
-
                 nn_b = (tr_oidx[it] != 1)
+                loss_delta = _non_null_delta_loss(mu_hat, tr_delta[it], nn_b)
+
                 loss_nll = beta_nll_loss(mu_hat, lv_hat, tr_delta[it], beta=beta_nll, mask=nn_b, min_count=4)
 
                 dz_true = (zt_full - zt_v).detach()
@@ -1406,7 +1467,7 @@ def _train_prob_member(
                 z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
                 loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
                 loss = (
-                    0.5 * loss_mse
+                    1.0 * loss_delta
                     + lambda_nll * loss_nll
                     + 0.35 * loss_lat
                     + 1.05 * loss_nce
@@ -1630,16 +1691,26 @@ def train_cefw_ensemble(
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
             template.eval()
             with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
-                o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all = vmapped_eval_val(params, buffers)
+                o_probs_all, dh_all, zp_all, ztv_all, ztf_all, ed_all, lv_all = vmapped_eval_val(params, buffers)
             o_probs_np = o_probs_all.float().cpu().numpy()
             dh_np_all = dh_all.float().cpu().numpy()
             dz_p_all = (zp_all.float() - ztv_all.float()).cpu().numpy()
             dz_t_all = (ztf_all.float() - ztv_all.float()).cpu().numpy()
             ed_np_all = ed_all.float().cpu().numpy()
+            val_y_idx = outcome_val_to_idx(val_y_cls)
+            val_nn_t = torch.from_numpy(val_nn_mask).to(device)
+            val_tdelta_t = val_tensors["tr_delta_eta"]
+            has_val_nn = bool(val_nn_mask.any())
 
             for mi in range(M):
                 o_pred = o_probs_np[mi].argmax(axis=1) - 1
                 acc = float((o_pred == val_y_cls).mean())
+                val_ece = compute_multiclass_ece(o_probs_np[mi], val_y_idx, n_bins=10)
+                val_nll = (
+                    float(beta_nll_loss(dh_all[mi][val_nn_t], lv_all[mi][val_nn_t], val_tdelta_t[val_nn_t], beta=0.0).item())
+                    if has_val_nn
+                    else 0.0
+                )
                 dh_np = dh_np_all[mi]
                 rho = (
                     float(spearmanr(dh_np, val_tdelta_true).statistic)
@@ -1662,13 +1733,15 @@ def train_cefw_ensemble(
                     dz_t_all[mi][val_nn_mask][:300],
                     k=10,
                 )
-                score = (
-                    0.7 * rho
-                    + 0.6 * rho_exp
-                    + 1.2 * delta_r10
-                    + 0.6 * acc
-                    - 0.4 * delta_rmse
-                )
+                score = _score_prob_member({
+                    "spearman_rho": rho,
+                    "spearman_rho_expected": rho_exp,
+                    "recall_at_10": delta_r10,
+                    "outcome_acc": acc,
+                    "delta_rmse": delta_rmse,
+                    "val_nll": val_nll,
+                    "val_ece": val_ece,
+                })
                 if score > best_scores[mi]:
                     best_scores[mi] = score
                     best_states[mi] = {
@@ -1682,6 +1755,8 @@ def train_cefw_ensemble(
                         "spearman_rho_expected": round(rho_exp, 4),
                         "delta_rmse": round(delta_rmse, 4),
                         "recall_at_10": round(delta_r10, 4),
+                        "val_nll": round(val_nll, 4),
+                        "val_ece": round(val_ece, 4),
                     }
 
     # Synchronize best per-member weights back into ensemble.members and refresh stacked cache

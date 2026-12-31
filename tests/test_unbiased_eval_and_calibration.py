@@ -143,12 +143,12 @@ def test_eval_g3_conformal_sweep_marks_locked_t2d_fail(tmp_path):
     verdict = json.loads(out_verdict.read_text())
     sweep = json.loads(out_sweep.read_text())
     assert verdict["g3_gate_metric"] == "mean_per_seed_worst_stratum_cov"
-    assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8361, abs=1e-4)
-    assert verdict["primary_t2d"]["worst_stratum_final_cov"] == pytest.approx(0.8825, abs=1e-4)
+    assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8636, abs=1e-4)
+    assert verdict["primary_t2d"]["worst_stratum_final_cov"] == pytest.approx(0.9070, abs=1e-4)
     assert verdict["primary_t2d"]["mean_per_seed_worst_stratum_cov"] < verdict["primary_t2d"]["worst_stratum_final_cov"]
     assert verdict["primary_t2d"]["g3_pass"] is False
     assert verdict["primary_t2d_verdict"] == "FAIL"
-    assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8415, abs=1e-4)
+    assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] == pytest.approx(0.8619, abs=1e-4)
     assert verdict["primary_ad"]["mean_per_seed_worst_stratum_cov"] < verdict["primary_ad"]["worst_stratum_final_cov"]
     assert verdict["primary_ad_verdict"] == "FAIL"
     assert verdict["verdict"] == "FAIL"

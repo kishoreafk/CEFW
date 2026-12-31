@@ -463,37 +463,6 @@ class ChannelDecoupledSignedHGT(nn.Module):
             stats[:, 6] = max_neg
             stats[:, 7] = sas_sum / denom
             return stats
-        pos_m = torch.where(c_sign >= 0, c_beta, torch.zeros_like(c_beta))
-        neg_m = torch.where(c_sign < 0, c_beta, torch.zeros_like(c_beta))
-        signed_b = c_sign * c_beta
-        sas_b = torch.where(c_anc == 1, signed_b, torch.zeros_like(signed_b))
-
-        pos_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        neg_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        deg_c = torch.bincount(c_dst, minlength=num_nodes).to(dtype)
-        sas_sum = torch.zeros(num_nodes, dtype=dtype, device=device)
-        pos_sum.index_add_(0, c_dst, pos_m)
-        neg_sum.index_add_(0, c_dst, neg_m)
-        sas_sum.index_add_(0, c_dst, sas_b)
-
-        # Smooth max via scatter_reduce (PyTorch >= 1.12)
-        max_pos = torch.zeros(num_nodes, dtype=dtype, device=device)
-        max_neg = torch.zeros(num_nodes, dtype=dtype, device=device)
-        max_pos.scatter_reduce_(0, c_dst, pos_m, reduce="amax", include_self=True)
-        max_neg.scatter_reduce_(0, c_dst, neg_m, reduce="amax", include_self=True)
-
-        disagree = (2.0 * torch.minimum(pos_sum, neg_sum)) / (pos_sum + neg_sum + 1e-6)
-        # Normalize mass sums by sqrt(causal_deg) only (never total PrimeKG degree!)
-        denom = torch.sqrt(deg_c.clamp(min=1.0))
-        stats[:, 0] = pos_sum / denom
-        stats[:, 1] = neg_sum / denom
-        stats[:, 2] = disagree
-        stats[:, 3] = (pos_sum - neg_sum) / denom
-        stats[:, 4] = torch.log1p(deg_c)
-        stats[:, 5] = max_pos
-        stats[:, 6] = max_neg
-        stats[:, 7] = sas_sum / denom
-        return stats
 
     def split_graph_edges(
         self,
