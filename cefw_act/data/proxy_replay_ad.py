@@ -43,6 +43,7 @@ from cefw_act.data.proxy_replay_v3 import (
     load_gtex_v10_matrix,
 )
 from cefw_act.data.split_transforms import (
+    fit_apply_log1p_max_scale,
     fit_apply_pca_zscore,
     fit_apply_quantile_threshold,
     fit_apply_zscore,
@@ -485,7 +486,9 @@ class RealADPrimeKGReplayOracle:
         )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.node_features[:, core_dim + 4], self.obs_deg_scale = fit_apply_log1p_max_scale(
+            obs_deg, self.tr_fit
+        )
         # Raw static count shortcut columns: obs_t_counts (dim 9), node_ancestry (core_dim + 3), obs_deg (core_dim + 4)
         self.summary_mask_feat_cols: Tuple[int, ...] = (9, core_dim + 3, core_dim + 4)
 
@@ -544,7 +547,15 @@ class RealADPrimeKGReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        verify_oracle_integrity(self, context="RealADPrimeKGReplayOracle")
+        if len(self.tr_val) > 0:
+            verify_oracle_integrity(
+                self,
+                train_fit_genes=self.tr_fit,
+                val_genes=self.tr_val,
+                context="RealADPrimeKGReplayOracle",
+            )
+        else:
+            verify_oracle_integrity(self, context="RealADPrimeKGReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]

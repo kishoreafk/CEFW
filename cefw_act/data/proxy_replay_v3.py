@@ -45,6 +45,7 @@ from cefw_act.data.primekg_strip import (
     strip_disease_and_2hop_drugs,
 )
 from cefw_act.data.split_transforms import (
+    fit_apply_log1p_max_scale,
     fit_apply_median_threshold,
     fit_apply_pca_zscore,
     fit_apply_quantile_threshold,
@@ -710,7 +711,9 @@ class RealT2DPrimeKGReplayOracle:
         )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.node_features[:, core_dim + 4], self.obs_deg_scale = fit_apply_log1p_max_scale(
+            obs_deg, self.tr_fit
+        )
         self.summary_mask_feat_cols: Tuple[int, ...] = (core_dim + 4,)
 
         # Build candidate-incident real hidden oracle pool U_0
@@ -780,7 +783,15 @@ class RealT2DPrimeKGReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        verify_oracle_integrity(self, context="RealT2DPrimeKGReplayOracle")
+        if len(self.tr_val) > 0:
+            verify_oracle_integrity(
+                self,
+                train_fit_genes=self.tr_fit,
+                val_genes=self.tr_val,
+                context="RealT2DPrimeKGReplayOracle",
+            )
+        else:
+            verify_oracle_integrity(self, context="RealT2DPrimeKGReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]

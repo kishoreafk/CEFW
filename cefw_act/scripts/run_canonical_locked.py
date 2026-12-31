@@ -581,7 +581,7 @@ def main() -> int:
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
         tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed + 101
+            oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
         )
         assert_disjoint_splits(
             train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
@@ -603,7 +603,7 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         obs_rels, obs_ancs = compute_observed_support(
             oracle.obs_edges_0.rel_type, oracle.obs_edges_0.ancestry, num_rel_types=4, num_ancestries=2

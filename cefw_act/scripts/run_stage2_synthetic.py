@@ -481,9 +481,9 @@ def _run_stage2_seed(seed: int, device: torch.device, _shared_data: dict, worker
         f"  Scorer G_0 val: {scorer_metrics} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}",
     ]
 
-    # Build offline masked-edge replay dataset from G_0 ONLY (train genes strictly)
+    # Build offline masked-edge replay dataset from G_0 ONLY (tr_fit genes strictly)
     validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-    allowed = oracle.train_genes
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_cache_0, scorer, allowed,
