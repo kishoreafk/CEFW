@@ -10,6 +10,12 @@ import numpy as np
 from scipy.stats import norm, wilcoxon
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from cefw_act.provenance import build_provenance, check_provenance_files
+
 REPORTS = ROOT / "reports"
 
 
@@ -276,9 +282,30 @@ def summarize_disease(res: dict, target: str = "cefw_v4_ecsc_cal") -> dict:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: compute_v4_rigor_stats.py merge <out.json> <c1.json> ... | stats <t2d.json> <ad.json>")
+        print(
+            "Usage: compute_v4_rigor_stats.py merge <out.json> <c1.json> ... "
+            "| stats <t2d.json> <ad.json> "
+            "| --check-provenance [summary.json ...]"
+        )
         return 1
     cmd = sys.argv[1]
+    if cmd == "--check-provenance":
+        target_paths = (
+            [Path(p) for p in sys.argv[2:]]
+            if len(sys.argv) > 2
+            else [REPORTS / "v4_rigor_stats_summary.json"]
+        )
+        ok, errs_map = check_provenance_files(target_paths)
+        for path_str, errs in errs_map.items():
+            if errs:
+                print(f"[FAIL] {path_str}:", file=sys.stderr)
+                for msg in errs[:10]:
+                    print(f"  - {msg}", file=sys.stderr)
+                if len(errs) > 10:
+                    print(f"  ... and {len(errs) - 10} more error(s)", file=sys.stderr)
+            else:
+                print(f"[PASS] {path_str}")
+        return 0 if ok else 1
     if cmd == "merge":
         out = Path(sys.argv[2])
         chunks = [Path(x) for x in sys.argv[3:]]
@@ -286,13 +313,15 @@ def main() -> int:
         print(f"Merged {len(chunks)} chunks -> {out} ({len(merged['seeds'])} seeds, {merged['elapsed_sec']:.1f}s)")
     elif cmd == "stats":
         summary = {}
-        for p_str in sys.argv[2:]:
-            p = Path(p_str)
+        input_paths = [Path(p_str) for p_str in sys.argv[2:]]
+        for p in input_paths:
             d = json.loads(p.read_text())
             s = summarize_disease(d)
             summary[d["disease"]] = s
         apply_multiple_testing_correction(summary)
         for d_name, s in summary.items():
+            if d_name == "provenance" or not isinstance(s, dict):
+                continue
             print(f"\n=== {d_name.upper()} ({s['n_seeds']} seeds) valAUC={s['val_auroc_mean']:.4f} ===")
             print("  WM:", s["world_model_audit"])
             for b, bm in s["paired_vs_baselines"].items():
@@ -304,6 +333,10 @@ def main() -> int:
                     f"t50W {tw['mean_a']:.4f} vs {tw['mean_b']:.4f} (p={tw['wilcoxon_p']:.5f}, bh={tw['wilcoxon_p_bh']:.5f}) | "
                     f"P@50 {p50['mean_a']:.4f} vs {p50['mean_b']:.4f} (p={p50['wilcoxon_p']:.5f}, bh={p50['wilcoxon_p_bh']:.5f})"
                 )
+        summary["provenance"] = build_provenance(
+            script_name="cefw_act/scripts/compute_v4_rigor_stats.py",
+            input_files=input_paths,
+        )
         out_p = REPORTS / "v4_rigor_stats_summary.json"
         out_p.write_text(json.dumps(summary, indent=2))
         print(f"\nSaved {out_p}")

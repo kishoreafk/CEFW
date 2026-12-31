@@ -39,6 +39,7 @@ from cefw_act.models.replay_dataset import build_masked_edge_replay_data
 from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.acquisition.witness_policy import score_cefw_act_queries
 from cefw_act.reproducibility import split_train_val_genes
+from cefw_act.seeding import seed_all
 
 
 def get_mem_stats() -> dict:
@@ -64,8 +65,7 @@ def main() -> int:
         cfg = yaml.safe_load(f)
 
     seed = int(cfg.get("seed", 42))
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    seed_all(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print(f"[Stage 1] Running sanity gate on device={device} seed={seed}")

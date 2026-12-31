@@ -105,9 +105,9 @@ def resolve_worker_devices(
 
 def seed_worker_rng(seed: int, device: torch.device) -> None:
     """Isolate Python, NumPy, CPU Torch, and assigned-device CUDA RNG state."""
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
+    from cefw_act.seeding import seed_all
+
+    seed_all(seed)
     torch.use_deterministic_algorithms(True, warn_only=True)
     if device.type == "cuda" and torch.cuda.is_available():
         torch.cuda.set_device(device)

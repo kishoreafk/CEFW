@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.provenance import build_provenance, check_provenance_files
 from cefw_act.scripts.eval_g3_conformal_sweep import replay_trace_config, verify_ranking_invariance
 from cefw_act.scripts.run_v4_gates import strata_names_for
 
@@ -501,10 +502,32 @@ def main() -> int:
     ap.add_argument("--ad-json", default=str(default_reports_dir / "canon_ad_15seed.json"))
     ap.add_argument("--out-json", default=str(default_reports_dir / "canonical_locked_summary.json"))
     ap.add_argument("--out-fig", default=str(default_reports_dir / "v4_canonical_locked_summary.png"))
+    ap.add_argument(
+        "--check-provenance",
+        nargs="?",
+        const="",
+        default=None,
+        help="Validate provenance and statistical schema on --out-json (or an explicit JSON path) and exit.",
+    )
     args = ap.parse_args()
 
+    if args.check_provenance is not None:
+        target_path = Path(args.check_provenance) if args.check_provenance else Path(args.out_json)
+        ok, errs_map = check_provenance_files([target_path])
+        errs = errs_map.get(str(target_path), [])
+        if ok:
+            print(f"[PASS] Provenance and statistical schema valid: {target_path}")
+            return 0
+        print(f"[FAIL] Provenance/schema check failed for {target_path}:", file=sys.stderr)
+        for msg in errs[:10]:
+            print(f"  - {msg}", file=sys.stderr)
+        if len(errs) > 10:
+            print(f"  ... and {len(errs) - 10} more error(s)", file=sys.stderr)
+        return 1
+
     out = {}
-    for dn, p in [("t2d", Path(args.t2d_json)), ("ad", Path(args.ad_json))]:
+    input_paths = [Path(args.t2d_json), Path(args.ad_json)]
+    for dn, p in [("t2d", input_paths[0]), ("ad", input_paths[1])]:
         data = json.loads(p.read_text())
         out[dn] = summarize_locked(dn, data)
 
@@ -512,6 +535,8 @@ def main() -> int:
     print(f"Applied Holm-Bonferroni & BH-FDR across full family of {n_mtc} paired Wilcoxon tests.")
 
     for dn, s in out.items():
+        if dn == "provenance" or not isinstance(s, dict):
+            continue
         wm = s["wm_summary"]
         print(f"\n=== LOCKED CANONICAL SUMMARY: {dn.upper()} (n={s['num_seeds']}, {s['elapsed_sec']}s, VRAM={s['peak_vram_gb']} GB) ===")
         print(f"  valAUC={wm['val_auroc_mean']:.4f} | obs_nnAUC={wm['obs_val_nn_auc_mean']} | T_out_loto={wm['T_out_loto_mean']:.3f}±{wm['T_out_loto_std']:.3f} (LOTO nnAUC={wm['loto_nn_auc_mean']})")
@@ -536,6 +561,10 @@ def main() -> int:
                 f"{pa['mean_cov']:6.4f} {pa['mean_per_seed_worst_stratum_cov']:6.4f} {pa['worst_stratum_final_cov']:6.4f} {pa['mean_shortlist_size']:5.1f} | {vs}"
             )
 
+    out["provenance"] = build_provenance(
+        script_name="cefw_act/scripts/analyze_canonical_locked.py",
+        input_files=input_paths,
+    )
     Path(args.out_json).write_text(json.dumps(out, indent=2))
     print(f"\nSaved {args.out_json}")
     make_figure(out, Path(args.out_fig))
