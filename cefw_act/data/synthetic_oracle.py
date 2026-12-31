@@ -24,6 +24,7 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from cefw_act.data.split_transforms import (
+    fit_apply_log1p_max_scale,
     fit_quantile_threshold,
     split_gene_indices,
 )
@@ -404,9 +405,11 @@ class SyntheticConflictOracle:
         self.obs_edges_0 = self.full_edges.subset(~is_hidden)
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        # Recompute observed degree feature from G_0 ONLY (zero leakage!)
+        # Recompute observed degree feature from G_0 ONLY, scaled strictly on tr_fit (zero leakage!)
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, self.feature_dim - 1] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.node_features[:, self.feature_dim - 1], self.obs_deg_scale = fit_apply_log1p_max_scale(
+            obs_deg, self.tr_fit
+        )
         self.summary_mask_feat_cols: Tuple[int, ...] = (self.feature_dim - 1,)
 
         sas_or_t = (all_rel == REL_GENE_TISSUE) | (all_anc == ANC_SAS)
@@ -481,7 +484,15 @@ class SyntheticConflictOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        verify_oracle_integrity(self, context="SyntheticConflictOracle")
+        if len(self.tr_val) > 0:
+            verify_oracle_integrity(
+                self,
+                train_fit_genes=self.tr_fit,
+                val_genes=self.tr_val,
+                context="SyntheticConflictOracle",
+            )
+        else:
+            verify_oracle_integrity(self, context="SyntheticConflictOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]

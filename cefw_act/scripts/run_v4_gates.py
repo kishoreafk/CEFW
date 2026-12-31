@@ -279,7 +279,7 @@ def run_g0(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
             # Measure delta_R@10 on masked-edge replay with ChannelDecoupledSignedHGT
             ego_0 = make_ego_cache(oracle, cfg)
             validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-            allowed = oracle.train_genes
+            allowed = oracle.tr_fit
             forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -351,6 +351,9 @@ def _run_g1_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg:
     gtex_c = shared_data["gtex_c"]
 
     oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c)
+    verify_oracle_integrity(
+        oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_v4_gates.g1:worker:{disease}:seed={seed}"
+    )
     scorer = ChannelDecoupledSignedHGT(
         in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
         num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
@@ -361,7 +364,8 @@ def _run_g1_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg:
         oracle.tr_fit, oracle.tr_val, oracle.label_2609, cfg["base_scorer"], device,
     )
     ego_0 = make_ego_cache(oracle, cfg)
-    allowed = oracle.train_genes
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -437,7 +441,7 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
             )
             ego_0 = make_ego_cache(oracle, cfg)
             validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-            allowed = oracle.train_genes
+            allowed = oracle.tr_fit
             forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -801,6 +805,9 @@ def _run_g2_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg:
     gtex_c = shared_data["gtex_c"]
 
     oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c)
+    verify_oracle_integrity(
+        oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_v4_gates.g2:worker:{disease}:seed={seed}"
+    )
     ego_0 = make_ego_cache(oracle, cfg)
     scorer = ChannelDecoupledSignedHGT(
         in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -816,7 +823,8 @@ def _run_g2_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg:
     cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
     j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-    allowed = oracle.train_genes
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -916,7 +924,7 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,

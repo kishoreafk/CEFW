@@ -27,6 +27,7 @@ import polars as pl
 
 from cefw_act.data.inductive_pipeline import aggregate_train_only_node_features
 from cefw_act.data.split_transforms import (
+    fit_apply_log1p_max_scale,
     fit_apply_median_threshold,
     fit_apply_quantile_threshold,
     fit_apply_zscore,
@@ -349,9 +350,11 @@ class RealT2DProxyReplayOracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        # Compute observed node degree feature from G_0 ONLY
+        # Compute observed node degree feature from G_0 ONLY, scaled strictly on tr_fit
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
-        self.node_features[:, feat_z.shape[1] + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)
+        self.node_features[:, feat_z.shape[1] + 4], self.obs_deg_scale = fit_apply_log1p_max_scale(
+            obs_deg, self.tr_fit
+        )
 
         # Build candidate-incident real hidden oracle pool U_0 (held-out tissues + Pan-UKBB CSA + null pairs)
         cand_hid_mask = np.array([int(d) in cand_set for d in hid_dst], dtype=bool)
@@ -416,11 +419,11 @@ class RealT2DProxyReplayOracle:
         self._queried_mask = np.zeros(len(q_src), dtype=bool)
         self.round_idx = 0
 
-        # Refresh tissue & EUR panel node features as average of connected train_genes ONLY (zero leakage!)
+        # Refresh tissue & EUR panel node features as average of connected tr_fit genes ONLY (zero leakage!)
         aggregate_train_only_node_features(
             node_features=self.node_features,
             obs_edges_0=self.obs_edges_0,
-            train_genes=self.train_genes,
+            train_genes=self.tr_fit,
             num_genes=self.num_genes,
             core_dim=feat_z.shape[1],
             tissue_to_nid=tissue_to_nid,
@@ -440,7 +443,15 @@ class RealT2DProxyReplayOracle:
         self.assert_no_leakage()
 
     def assert_no_leakage(self) -> None:
-        verify_oracle_integrity(self, context="RealT2DProxyReplayOracle")
+        if len(self.tr_val) > 0:
+            verify_oracle_integrity(
+                self,
+                train_fit_genes=self.tr_fit,
+                val_genes=self.tr_val,
+                context="RealT2DProxyReplayOracle",
+            )
+        else:
+            verify_oracle_integrity(self, context="RealT2DProxyReplayOracle")
 
     def get_unmeasured_queries(self) -> QueryPoolMetadata:
         idx = np.where(~self._queried_mask)[0]

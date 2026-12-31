@@ -209,18 +209,42 @@ def fit_tissue_pca_zscore(
     n_components: int = 16,
     seed: int = 42,
     clip: float = 6.0,
+    obs_tissue_idx: Optional[np.ndarray] = None,
+    exclude_tissue_idx: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, PCATransformParams]:
-    """Fit tissue-level PCA across GTEx tissues using ONLY `tr_fit` genes.
+    """Fit tissue-level PCA across observed GTEx tissues using ONLY `tr_fit` genes.
 
     `gtex_mat` has shape `[num_genes, num_tissues]`. Only `gtex_mat[fit_idx, :]` is read,
-    so the resulting `[num_tissues, n_components]` tissue coordinates are completely
-    invariant to any gene outside `fit_idx`.
+    and when `obs_tissue_idx` or `exclude_tissue_idx` is provided, centering, PCA fitting,
+    and post-PCA z-scoring are fitted strictly on observed tissue columns before projecting
+    all tissues. Held-out tissues and non-`fit_idx` genes have zero influence on fitted
+    parameters.
     """
     idx = np.asarray(fit_idx, dtype=np.int64)
     if idx.size == 0:
         raise ValueError("fit_idx must be non-empty when fitting tissue PCA.")
     x_t_fit = _sanitize_float32(gtex_mat[idx, :]).T  # [T, len(fit_idx)]
-    tissue_idx = np.arange(x_t_fit.shape[0], dtype=np.int64)
+    n_tissues = int(x_t_fit.shape[0])
+
+    if obs_tissue_idx is not None and exclude_tissue_idx is not None:
+        raise ValueError("Specify at most one of obs_tissue_idx or exclude_tissue_idx.")
+    if obs_tissue_idx is not None:
+        tissue_idx = np.asarray(obs_tissue_idx, dtype=np.int64).ravel()
+        if tissue_idx.size == 0:
+            raise ValueError("obs_tissue_idx must be non-empty when fitting tissue PCA.")
+        if int(tissue_idx.min()) < 0 or int(tissue_idx.max()) >= n_tissues:
+            raise ValueError(
+                f"obs_tissue_idx out of bounds for {n_tissues} tissues: "
+                f"[{int(tissue_idx.min())}, {int(tissue_idx.max())}]"
+            )
+    elif exclude_tissue_idx is not None:
+        excl = set(np.asarray(exclude_tissue_idx, dtype=np.int64).ravel().tolist())
+        tissue_idx = np.array([i for i in range(n_tissues) if i not in excl], dtype=np.int64)
+        if tissue_idx.size == 0:
+            raise ValueError("exclude_tissue_idx excluded all GTEx tissue columns.")
+    else:
+        tissue_idx = np.arange(n_tissues, dtype=np.int64)
+
     return fit_apply_pca_zscore(
         x_t_fit,
         tissue_idx,
@@ -229,6 +253,43 @@ def fit_tissue_pca_zscore(
         center=True,
         clip=clip,
     )
+
+
+def fit_log1p_max_scale(
+    values: np.ndarray,
+    fit_idx: np.ndarray,
+    min_scale: float = 1.0,
+) -> float:
+    """Fit a frozen `max(log1p(values[fit_idx]).max(), min_scale)` denominator strictly on `fit_idx`."""
+    idx = np.asarray(fit_idx, dtype=np.int64)
+    if idx.size == 0:
+        raise ValueError("fit_idx must be non-empty when fitting log1p max scale.")
+    v_fit = np.maximum(_sanitize_float32(values[idx]), 0.0)
+    return max(float(np.log1p(v_fit).max()), float(min_scale))
+
+
+def apply_log1p_max_scale(
+    values: np.ndarray,
+    scale: float,
+    clip_max: Optional[float] = 1.0,
+) -> np.ndarray:
+    """Apply a frozen `log1p` max-normalization denominator with safe clipping."""
+    v = np.maximum(_sanitize_float32(values), 0.0)
+    out = np.log1p(v) / max(float(scale), 1e-6)
+    if clip_max is not None:
+        out = np.clip(out, 0.0, float(clip_max))
+    return out.astype(np.float32)
+
+
+def fit_apply_log1p_max_scale(
+    values: np.ndarray,
+    fit_idx: np.ndarray,
+    min_scale: float = 1.0,
+    clip_max: Optional[float] = 1.0,
+) -> Tuple[np.ndarray, float]:
+    """Fit `log1p` max scale strictly on `fit_idx` and transform all elements with safe clipping."""
+    scale = fit_log1p_max_scale(values, fit_idx, min_scale=min_scale)
+    return apply_log1p_max_scale(values, scale, clip_max=clip_max), scale
 
 
 def fit_median_threshold(values: np.ndarray, fit_idx: np.ndarray) -> float:

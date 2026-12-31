@@ -85,7 +85,7 @@ def main() -> int:
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
         tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed + 101
+            oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
         )
         assert_disjoint_splits(
             train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
@@ -104,7 +104,7 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         # Build exact true delta_eta targets using UNMASKED scorer + ego_0
         tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(

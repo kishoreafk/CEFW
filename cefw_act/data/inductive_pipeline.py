@@ -227,7 +227,7 @@ def fit_inductive_gtex_features(
     frozen centering, PCA, and z-score parameters fit on observed tissues and train_genes.
     """
     from types import SimpleNamespace
-    from cefw_act.data.split_transforms import fit_apply_zscore
+    from cefw_act.data.split_transforms import fit_apply_zscore, fit_tissue_pca_zscore
 
     n_genes, n_tissues = gtex_mat.shape
     obs_gtex_names = {eqtl_to_gtex[t] for t in obs_tissues if t in eqtl_to_gtex}
@@ -245,18 +245,18 @@ def fit_inductive_gtex_features(
     # 1. Tissue PCA fit strictly on (obs_gtex_cols x train_genes), then projected to all tissues
     X_t_obs = gtex_mat[train_genes][:, obs_gtex_cols].T  # [T_obs, N_train]
     X_t_mu = X_t_obs.mean(axis=0, keepdims=True)
-    X_t_obs_c = X_t_obs - X_t_mu
-    n_comp_t = min(tissue_pca_dim, X_t_obs_c.shape[0] - 1, X_t_obs_c.shape[1])
+    n_comp_t = min(tissue_pca_dim, X_t_obs.shape[0] - 1, X_t_obs.shape[1])
 
     tissue_pca_all = np.zeros((n_tissues, tissue_pca_dim), dtype=np.float32)
-    pca_t = None
+    tissue_pca_params = SimpleNamespace(pca=None, mean=X_t_mu)
     if n_comp_t >= 1:
-        pca_t = PCA(n_components=n_comp_t, random_state=seed)
-        pca_t.fit(X_t_obs_c)
-        X_t_all = gtex_mat[train_genes, :].T  # [T_all, N_train]
-        proj_all = pca_t.transform(X_t_all - X_t_mu).astype(np.float32)
-        proj_all = zscore_train_only(proj_all, obs_gtex_cols)
-        tissue_pca_all[:, :n_comp_t] = proj_all
+        tissue_pca_all, tissue_pca_params = fit_tissue_pca_zscore(
+            gtex_mat,
+            train_genes,
+            n_components=tissue_pca_dim,
+            seed=seed,
+            obs_tissue_idx=obs_gtex_cols,
+        )
 
     # 2. Gene expression PCA fit strictly on (train_genes x obs_gtex_cols)
     X_g_obs = gtex_mat[:, obs_gtex_cols]
@@ -284,7 +284,7 @@ def fit_inductive_gtex_features(
     )
     if return_params:
         params = {
-            "tissue_pca_params": SimpleNamespace(pca=pca_t, mean=X_t_mu),
+            "tissue_pca_params": tissue_pca_params,
             "gene_pca8_params": SimpleNamespace(pca=pca_g),
             "gene_t_pca16_zscore_params": gene_t_pca_zscore_params,
         }

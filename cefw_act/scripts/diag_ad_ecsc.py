@@ -28,9 +28,11 @@ from cefw_act.acquisition.witness_policy import (
 )
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import CAUSAL_REL_TYPES
+from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.models.base_scorer import ChannelDecoupledSignedHGT, predict_logits, train_base_scorer
 from cefw_act.models.edit_world_model import CEFWProbabilisticEnsemble, train_cefw_ensemble
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
+from cefw_act.models.split_guards import validate_gene_splits
 from cefw_act.reproducibility import make_policy_rng
 from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_v4_gates import jaccard_topk, make_ego_cache, make_oracle, strata_names_for
@@ -65,6 +67,9 @@ def main() -> int:
         for seed in seeds:
             seed_all(seed)
             oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
+            verify_oracle_integrity(
+                oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"diag_ad_ecsc:{disease}:seed={seed}"
+            )
             ego_0 = make_ego_cache(oracle, cfg)
             scorer = ChannelDecoupledSignedHGT(
                 in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
@@ -84,7 +89,7 @@ def main() -> int:
             print(f"  [s={seed}] valAUC={sm['val_auroc']:.3f} tau_50_0={tau_0:.3f} (p={p_50_0:.3f}) -> tau_50_full={tau_full:.3f} (dTau={tau_full-tau_0:+.3f}) J50_0={jaccard_topk(c_0, c_full, 50):.3f}", flush=True)
 
             validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-            allowed = oracle.train_genes
+            allowed = oracle.tr_fit
             forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
             tr_data, va_data = build_masked_edge_replay_data(
                 oracle.obs_edges_0, ego_0, scorer, allowed,

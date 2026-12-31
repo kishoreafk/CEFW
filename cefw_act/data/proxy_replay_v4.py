@@ -628,7 +628,15 @@ class RealT2Dv4Oracle:
                 raise AssertionError(
                     f"LEAKAGE DETECTED: {len(leaked)} unmeasured query edge(s) found in observed graph"
                 )
-            verify_oracle_integrity(self, context="RealT2Dv4Oracle")
+            if len(self.tr_val) > 0:
+                verify_oracle_integrity(
+                    self,
+                    train_fit_genes=self.tr_fit,
+                    val_genes=self.tr_val,
+                    context="RealT2Dv4Oracle",
+                )
+            else:
+                verify_oracle_integrity(self, context="RealT2Dv4Oracle")
             if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
                 self._base_leakage_checked = True
         else:
@@ -1076,7 +1084,15 @@ class RealADv4Oracle:
                 raise AssertionError(
                     f"LEAKAGE DETECTED: {len(leaked)} unmeasured query edge(s) found in observed graph"
                 )
-            verify_oracle_integrity(self, context="RealADv4Oracle")
+            if len(self.tr_val) > 0:
+                verify_oracle_integrity(
+                    self,
+                    train_fit_genes=self.tr_fit,
+                    val_genes=self.tr_val,
+                    context="RealADv4Oracle",
+                )
+            else:
+                verify_oracle_integrity(self, context="RealADv4Oracle")
             if (not self._obs_keys_added) and (not np.any(self._queried_mask)):
                 self._base_leakage_checked = True
         else:

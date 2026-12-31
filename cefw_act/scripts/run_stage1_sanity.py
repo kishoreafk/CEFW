@@ -145,9 +145,9 @@ def main() -> int:
     local_diff = float(np.max(np.abs(full_logits - local_logits.cpu().numpy())))
     print(f"[Stage 1] Local 2-hop vs full-graph max logit diff: {local_diff:.5f}")
 
-    # 4. Build offline masked-edge replay dataset from G_0 (strictly train genes)
+    # 4. Build offline masked-edge replay dataset from G_0 (strictly tr_fit genes)
     validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-    allowed = oracle.train_genes
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     t_replay = time.perf_counter()
     tr_data, va_data = build_masked_edge_replay_data(

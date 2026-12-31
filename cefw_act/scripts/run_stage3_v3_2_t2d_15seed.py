@@ -459,12 +459,13 @@ def _run_stage3_t2d_seed(seed: int, device: torch.device, shared_data: dict, wor
         num_heads=cfg["base_scorer"]["num_heads"],
         dropout=cfg["base_scorer"]["dropout"],
     )
-    tr_rng = np.random.default_rng(seed + 101)
-    tr_perm = tr_rng.permutation(oracle.train_genes)
-    n_fit = int(len(tr_perm) * 0.8)
+    tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+    verify_oracle_integrity(
+        oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_v3_2_t2d_15seed:worker:seed={seed}"
+    )
     scorer, sm = train_base_scorer(
         scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-        tr_perm[:n_fit], tr_perm[n_fit:], oracle.label_2609,
+        tr_fit, tr_val, oracle.label_2609,
         cfg["base_scorer"], device,
     )
     ref_edges = oracle.get_full_reference_edges()
@@ -472,7 +473,8 @@ def _run_stage3_t2d_seed(seed: int, device: torch.device, shared_data: dict, wor
     cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
     j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-    allowed = oracle.train_genes
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -581,10 +583,7 @@ def main() -> int:
             num_heads=cfg["base_scorer"]["num_heads"],
             dropout=cfg["base_scorer"]["dropout"],
         )
-        tr_rng = np.random.default_rng(seed + 101)
-        tr_perm = tr_rng.permutation(oracle.train_genes)
-        n_fit = int(len(tr_perm) * 0.8)
-        tr_fit, tr_val = tr_perm[:n_fit], tr_perm[n_fit:]
+        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
         verify_oracle_integrity(
             oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_v3_2_t2d_15seed:seed={seed}"
         )
@@ -599,7 +598,7 @@ def main() -> int:
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
         validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,

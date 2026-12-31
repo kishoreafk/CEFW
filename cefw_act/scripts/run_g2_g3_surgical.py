@@ -668,10 +668,13 @@ def _run_surgical_seed(
         causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
     )
     tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-        oracle.train_genes, seed=seed, labels=oracle.label_2609
+        oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
     )
     assert_disjoint_splits(
         train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
+    )
+    verify_oracle_integrity(
+        oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_g2_g3_surgical:worker:{disease}:seed={seed}"
     )
     scorer, sm = train_base_scorer(
         scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
@@ -685,7 +688,7 @@ def _run_surgical_seed(
     cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
     j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-    allowed = oracle.train_genes
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -809,7 +812,7 @@ def main() -> int:
             causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
         )
         tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed, labels=oracle.label_2609
+            oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
         )
         assert_disjoint_splits(
             train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
@@ -829,7 +832,7 @@ def main() -> int:
         cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
         j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
 
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
         tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(

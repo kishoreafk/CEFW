@@ -379,6 +379,9 @@ def _run_stage3_proxy_seed(seed: int, device: torch.device, shared: dict, worker
         dropout=cfg["base_scorer"]["dropout"],
     )
     tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+    verify_oracle_integrity(
+        oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_stage3_proxy_replay:worker:seed={seed}"
+    )
     scorer, sm = train_base_scorer(
         scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
         tr_fit, tr_val, oracle.label_2609,
@@ -390,7 +393,8 @@ def _run_stage3_proxy_seed(seed: int, device: torch.device, shared: dict, worker
     print(f"  Scorer 26.09 val: {sm} | J50(G_0 vs G_full)={jaccard_topk(cand_logits_0, cand_logits_full, 50):.3f}", flush=True)
 
     # Offline exact masked-edge replay strictly on G_0 OBSERVED tissues (NO heldout_tissue==null shortcut!)
-    allowed = oracle.train_genes
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
     tr_data, va_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
@@ -528,7 +532,7 @@ def main() -> int:
 
         # Offline exact masked-edge replay strictly on G_0 OBSERVED tissues (NO heldout_tissue==null shortcut!)
         validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-        allowed = oracle.train_genes
+        allowed = oracle.tr_fit
         forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
         tr_data, va_data = build_masked_edge_replay_data(
             oracle.obs_edges_0, ego_0, scorer, allowed,
