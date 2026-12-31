@@ -41,9 +41,15 @@ base_scorer:
   early_stopping_patience: 9
   selection_metric: "val_auroc_bce"
   use_feature_skip: true
-  num_ensemble_members: 5
+  num_ensemble_members: 3
   ensemble_bootstrap_frac: 0.85
   val_auroc_weighted_ensemble: true
+  use_sign_mlp_ensemble: true
+  sign_mlp_num_members: 3
+  sign_mlp_epochs: 40
+  sign_mlp_lr: 0.002
+  sign_mlp_weight_decay: 0.05
+  sign_mlp_dropout: 0.35
 
 world_model:
   embed_dim: 64
@@ -67,9 +73,14 @@ world_model:
   faithful_heteroscedastic: true
   calibrate_delta_scale: true
   wide_delta_head: true
+  delta_raw_feature_skip: true
+  wm_ema_decay: 0.92
   weighted_ensemble_members: true
   use_cosine_outcome_head: true
   vrex_outcome_weight: 1.5
+  tissue_balanced_outcome_ce: true
+  tissue_cal_reg_weight: 2.5
+  tissue_coral_weight: 0.25
   lambda_delta: 6.0
   lambda_nll: 0.75
   lambda_ce: 1.5

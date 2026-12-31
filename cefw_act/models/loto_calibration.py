@@ -35,6 +35,7 @@ from cefw_act.models.base_scorer import exact_counterfactual_logit_shifts
 from cefw_act.models.edit_world_model import (
     CEFWProbabilisticEnsemble,
     _clip_stacked_grad_norm_,
+    _compute_tissue_sample_weights,
     _encode_tissue_ids,
     _iter_epoch_batches,
     _score_prob_member,
@@ -831,6 +832,9 @@ def _train_loto_fold_ensemble_vmap(
     outcome_label_smoothing = float(fold_cfg.get("outcome_label_smoothing", 0.0))
     tissue_context_dropout = float(fold_cfg.get("tissue_context_dropout", 0.0))
     vrex_outcome_weight = float(fold_cfg.get("vrex_outcome_weight", 0.0))
+    tissue_balanced_outcome_ce = bool(fold_cfg.get("tissue_balanced_outcome_ce", False))
+    tissue_cal_reg_weight = float(fold_cfg.get("tissue_cal_reg_weight", 0.0))
+    tissue_coral_weight = float(fold_cfg.get("tissue_coral_weight", 0.0))
     faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
@@ -848,7 +852,14 @@ def _train_loto_fold_ensemble_vmap(
     cls_rel = torch.from_numpy(fold_train["cls_rel"]).to(device)
     cls_anc = torch.from_numpy(fold_train["cls_anc"]).to(device)
     cls_y = torch.from_numpy(outcome_val_to_idx(fold_train["cls_outcome"])).to(device)
-    cls_tid, num_tissues = _encode_tissue_ids(fold_train, device) if vrex_outcome_weight > 0.0 else (None, 0)
+    need_tids = (
+        vrex_outcome_weight > 0.0
+        or tissue_balanced_outcome_ce
+        or tissue_cal_reg_weight > 0.0
+        or tissue_coral_weight > 0.0
+    )
+    cls_tid, num_tissues = _encode_tissue_ids(fold_train, device) if need_tids else (None, 0)
+    cls_tissue_w = _compute_tissue_sample_weights(cls_tid, num_tissues) if tissue_balanced_outcome_ce else None
 
     tr_xv = torch.from_numpy(fold_train["tr_xv"]).to(device)
     tr_xv_full = torch.from_numpy(fold_train["tr_xv_full"]).to(device)
@@ -912,6 +923,8 @@ def _train_loto_fold_ensemble_vmap(
         "prior_probs": prior_probs,
         "tissue_context_dropout": tissue_context_dropout,
         "vrex_outcome_weight": vrex_outcome_weight,
+        "tissue_cal_reg_weight": tissue_cal_reg_weight,
+        "tissue_coral_weight": tissue_coral_weight,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
@@ -919,7 +932,13 @@ def _train_loto_fold_ensemble_vmap(
     }
 
     def _member_train_step(p, b, ic_m, it_m):
-        kw = step_kwargs if cls_tid is None else {**step_kwargs, "cls_tid": cls_tid[ic_m]}
+        kw = step_kwargs
+        if cls_tid is not None or cls_tissue_w is not None:
+            kw = dict(step_kwargs)
+            if cls_tid is not None:
+                kw["cls_tid"] = cls_tid[ic_m]
+            if cls_tissue_w is not None:
+                kw["cls_tissue_w"] = cls_tissue_w[ic_m]
         return functional_call(
             template,
             (p, b),
@@ -1141,6 +1160,7 @@ def fit_loto_ensemble_outcome_temp(
     )
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
+    delta_raw_skip = bool(wm_cfg.get("delta_raw_feature_skip", False))
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1181,6 +1201,7 @@ def fit_loto_ensemble_outcome_temp(
             num_rel_types=4,
             use_cosine_outcome_head=use_cosine_head,
             wide_delta_head=wide_delta,
+            delta_raw_feature_skip=delta_raw_skip,
         )
         obs_r, obs_a = compute_train_data_support(
             fold_train,
