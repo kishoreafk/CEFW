@@ -537,6 +537,7 @@ def train_cefw_world_model(
     lambda_delta = float(cfg.get("lambda_delta", 3.0))
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 0.25))
+    outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     use_amp = bool(cfg.get("use_amp", True))
@@ -586,7 +587,9 @@ def train_cefw_world_model(
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-                loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
+                loss_ce = F.cross_entropy(
+                    o_logits, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                )
 
                 z_prime, delta_hat = model.rollout(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
                 nn_b = (tr_oidx[it] != 1)
@@ -674,7 +677,9 @@ def train_cefw_world_model(
                 opt_h.zero_grad()
                 with amp_autocast(device, use_amp=use_amp):
                     o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-                    l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
+                    l_ce = F.cross_entropy(
+                        o_l, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                    )
                 if polish_scaler is not None:
                     polish_scaler.scale(l_ce).backward()
                     polish_scaler.unscale_(opt_h)
@@ -702,6 +707,110 @@ def train_cefw_world_model(
     else:
         final_logs = {**best_train_stats, **best_val_metrics, "eval_split": "val_data"}
     return model, final_logs
+
+
+@torch.no_grad()
+def fit_world_model_outcome_temperature(
+    model: CEFWWorldModel,
+    val_data: Dict[str, np.ndarray],
+    device: torch.device,
+    use_amp: bool = True,
+    t_bounds: Tuple[float, float] = (0.25, 10.0),
+) -> Tuple[float, dict]:
+    """Fit post-hoc outcome-head temperature scaling T_out strictly on validation replay data.
+
+    Implements single-parameter temperature scaling (Guo et al., ICML 2017) minimizing
+    3-class negative log-likelihood on `val_data['cls_*']` (never touches cal/cand/U_0).
+    """
+    from scipy.optimize import minimize_scalar
+
+    model.eval()
+    n_cls = int(len(val_data.get("cls_outcome", [])))
+    if n_cls == 0:
+        return 1.0, {
+            "outcome_temp": 1.0,
+            "val_nll_raw": 0.0,
+            "val_nll_cal": 0.0,
+            "val_ece_raw": 0.0,
+            "val_ece_cal": 0.0,
+        }
+
+    vt = prepare_val_tensors(val_data, device)
+    xv = vt["cls_xv"]
+    xu = vt["cls_xu"]
+    rel = vt["cls_rel"]
+    anc = vt["cls_anc"]
+    y_idx = torch.from_numpy(outcome_val_to_idx(val_data["cls_outcome"])).to(device)
+
+    with amp_autocast(device, use_amp=use_amp):
+        z_both = model.encode(torch.cat([xv, xu], dim=0))
+        z_v, z_u = z_both.chunk(2, dim=0)
+        o_logits = model.predict_outcome_logits(z_v, z_u, rel, anc)
+    o_logits_f = o_logits.float()
+
+    nll_raw = float(F.cross_entropy(o_logits_f, y_idx).item())
+    probs_raw = F.softmax(o_logits_f, dim=-1).cpu().numpy()
+    y_np = y_idx.cpu().numpy()
+    ece_raw = compute_multiclass_ece(probs_raw, y_np)
+
+    def _nll_at_temp(temp: float) -> float:
+        t_safe = max(float(temp), 1e-4)
+        return float(F.cross_entropy(o_logits_f / t_safe, y_idx).item())
+
+    res = minimize_scalar(
+        _nll_at_temp,
+        bounds=(float(t_bounds[0]), float(t_bounds[1])),
+        method="bounded",
+    )
+    t_opt = float(np.clip(res.x, t_bounds[0], t_bounds[1])) if np.isfinite(res.x) else 1.0
+    nll_cal = _nll_at_temp(t_opt)
+    if nll_cal > nll_raw:
+        t_opt = 1.0
+        nll_cal = nll_raw
+    probs_cal = F.softmax(o_logits_f / t_opt, dim=-1).cpu().numpy()
+    ece_cal = compute_multiclass_ece(probs_cal, y_np)
+
+    # Also compute calibrated outcome-blind expected shift correlation on val_data['tr_*']
+    rho_exp_cal = 0.0
+    n_tr = int(len(val_data.get("tr_delta_eta", [])))
+    if n_tr > 0:
+        txv = vt["tr_xv"]
+        txu = vt["tr_xu"]
+        trel = vt["tr_rel"]
+        tanc = vt["tr_anc"]
+        toid = vt["tr_oidx"]
+        with amp_autocast(device, use_amp=use_amp):
+            zt_both = model.encode(torch.cat([txv, txu], dim=0))
+            zt_v, zt_u = zt_both.chunk(2, dim=0)
+            b_prod_t, s_feats_t = model._compat_features(zt_v, zt_u, trel, tanc)
+            val_o_logits = model.predict_outcome_logits(
+                zt_v, zt_u, trel, tanc, compat_feats=(b_prod_t, s_feats_t)
+            )
+            ok_02 = torch.cat([torch.zeros_like(toid), torch.full_like(toid, 2)], dim=0)
+            _, d_02 = model.rollout(
+                torch.cat([zt_v, zt_v], dim=0),
+                torch.cat([zt_u, zt_u], dim=0),
+                torch.cat([trel, trel], dim=0),
+                torch.cat([tanc, tanc], dim=0),
+                ok_02,
+                s_feats=torch.cat([s_feats_t, s_feats_t], dim=0),
+            )
+        val_o_probs_cal = F.softmax(val_o_logits.float() / t_opt, dim=-1)
+        d_0, d_2 = d_02.float().chunk(2, dim=0)
+        ed_np = (val_o_probs_cal[:, 0] * d_0 + val_o_probs_cal[:, 2] * d_2).cpu().numpy()
+        tdelta_true = val_data["tr_delta_eta"]
+        if np.std(ed_np) > 1e-8 and np.std(tdelta_true) > 1e-8:
+            rho_val = float(spearmanr(ed_np, tdelta_true).statistic)
+            rho_exp_cal = 0.0 if np.isnan(rho_val) else rho_val
+
+    return t_opt, {
+        "outcome_temp": round(t_opt, 4),
+        "val_nll_raw": round(nll_raw, 4),
+        "val_nll_cal": round(nll_cal, 4),
+        "val_ece_raw": round(ece_raw, 4),
+        "val_ece_cal": round(ece_cal, 4),
+        "spearman_rho_expected_cal": round(rho_exp_cal, 4),
+    }
 
 
 @torch.no_grad()

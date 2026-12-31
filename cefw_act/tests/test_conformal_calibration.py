@@ -241,3 +241,35 @@ def test_mvcp_and_mondrian_ess_gated_shrinkage_and_finite_sample_denom():
     q0_unshrunk = weighted_conformal_quantile(sc_g0, w_skew[:30], 0.10, test_weight=1.0)
     assert q_mvcp_skew[0] > q0_unshrunk
     assert q_mvcp_skew[0] <= q_base
+
+
+def test_density_ratio_adaptive_bins_and_eb_shrinkage_exchangeable_vs_shifted():
+    """Exchangeable small pools shrink weights toward 1.0 (high Kish ESS); shifted pools preserve strong reweighting."""
+    rng = np.random.default_rng(2026)
+    n_cal, n_cand = 400, 200
+    cal_g = rng.integers(0, 4, size=n_cal)
+    cand_g = rng.integers(0, 4, size=n_cand)
+    cal_l = rng.normal(0.0, 1.0, size=n_cal)
+    cand_l_iid = rng.normal(0.0, 1.0, size=n_cand)
+
+    w_iid = compute_density_ratio_weights(
+        cal_l, cal_g, cand_l_iid, cand_g, adaptive_bins=True, eb_shrinkage=True
+    )
+    ess_iid = float((w_iid.sum() ** 2) / max(float((w_iid ** 2).sum()), 1e-12))
+    # Under i.i.d. exchangeability, EB shrinkage keeps Kish ESS close to n_cal (well above 90%)
+    assert ess_iid >= 0.90 * n_cal
+    assert float(np.std(w_iid)) < 0.25
+
+    # Under genuine covariate shift, weights still strongly upweight the shifted region
+    cand_l_shift = rng.normal(1.8, 1.0, size=n_cand)
+    w_shift = compute_density_ratio_weights(
+        cal_l, cal_g, cand_l_shift, cand_g, adaptive_bins=True, eb_shrinkage=True
+    )
+    assert float(w_shift[cal_l > 0.5].mean()) > 1.5 * float(w_shift[cal_l < -0.5].mean())
+
+    # Positive temperature scale invariance is preserved
+    w_shift_scaled = compute_density_ratio_weights(
+        3.7 * cal_l, cal_g, 3.7 * cand_l_shift, cand_g, adaptive_bins=True, eb_shrinkage=True
+    )
+    assert np.allclose(w_shift, w_shift_scaled, atol=1e-12)
+

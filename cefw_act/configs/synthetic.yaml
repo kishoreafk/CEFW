@@ -49,6 +49,8 @@ world_model:
   hidden_dim: 160
   lr: 0.0025
   weight_decay: 0.001
+  dropout: 0.15
+  outcome_label_smoothing: 0.0
   epochs: 120
   batch_size: 512
   lambda_delta: 3.0
@@ -83,7 +85,9 @@ conformal:
   alpha: 0.10
   eps_min: 0.05
   tv_gamma: 0.95
-  use_mvcp: true
+  use_mvcp: false
+  use_mondrian_tv: false
+  adaptive_density_ratio: true
   mvcp_eta: 0.08
   top_k_pool: 400
 
@@ -92,8 +96,10 @@ acquisition:
   batch_size: 20
   eps_greedy: 0.05
   temperature: 0.5
-  cefw_temperature: 0.12
-  diversity_rho: 0.4
+  cefw_temperature: 0.02
+  diversity_rho: 1.0
+  use_rem_var_only: false
+  use_tau_cal: false
   stability_top_k: 50
   stability_threshold: 0.90
   stage1_rollout_count: 2000

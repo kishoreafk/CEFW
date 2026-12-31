@@ -102,6 +102,7 @@ class ConformalShortlistTracker:
         use_mondrian_tv: bool = False,
         min_mondrian_group_n: int = 10,
         max_weight: Optional[float] = None,
+        adaptive_density_ratio: bool = False,
     ):
         self.alpha = float(alpha)
         # Kept for API backward compatibility; no longer used as a 0.05 clamp on O(1/|U_t|) propensities.
@@ -112,6 +113,7 @@ class ConformalShortlistTracker:
         self.use_mondrian_tv = bool(use_mondrian_tv)
         self.min_mondrian_group_n = int(min_mondrian_group_n)
         self.max_weight = float(max_weight) if max_weight is not None else None
+        self.adaptive_density_ratio = bool(adaptive_density_ratio)
 
         # History of per-calibration-node round tags & inverse-propensity / density-ratio weights
         self._cal_round_weights: Optional[np.ndarray] = None
@@ -165,6 +167,8 @@ class ConformalShortlistTracker:
             cand_groups=cand_groups,
             cal_degrees=cal_degrees,
             cand_degrees=cand_degrees,
+            adaptive_bins=self.adaptive_density_ratio,
+            eb_shrinkage=self.adaptive_density_ratio,
         )
         if self.max_weight is not None:
             w_dr = np.minimum(w_dr, self.max_weight)
@@ -235,7 +239,11 @@ class ConformalShortlistTracker:
             and cand_logits is not None
             and cand_groups is not None
         ):
-            w_dr = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+            w_dr = compute_density_ratio_weights(
+                cal_logits, cal_groups, cand_logits, cand_groups,
+                adaptive_bins=self.adaptive_density_ratio,
+                eb_shrinkage=self.adaptive_density_ratio,
+            )
             if self.max_weight is not None:
                 w_dr = np.minimum(w_dr, self.max_weight)
             self._cal_round_weights = w_dr
@@ -469,7 +477,11 @@ class ConformalShortlistTracker:
             and not self._has_density_ratio_updates
             and self._disjoint_weights_updated_round != int(round_idx)
         ):
-            w_dr = compute_density_ratio_weights(cal_logits, cal_groups, cand_logits, cand_groups)
+            w_dr = compute_density_ratio_weights(
+                cal_logits, cal_groups, cand_logits, cand_groups,
+                adaptive_bins=self.adaptive_density_ratio,
+                eb_shrinkage=self.adaptive_density_ratio,
+            )
             if self.max_weight is not None:
                 w_dr = np.minimum(w_dr, self.max_weight)
             w_iw = w_iw * w_dr
@@ -538,12 +550,19 @@ def compute_density_ratio_weights(
     cal_degrees: Optional[np.ndarray] = None,
     cand_degrees: Optional[np.ndarray] = None,
     clip_bounds: Tuple[float, float] = (0.25, 4.0),
+    adaptive_bins: bool = False,
+    eb_shrinkage: bool = False,
 ) -> np.ndarray:
     """Estimate smooth covariate shift ratio p_cand(eta, deg, g) / p_cal(eta, deg, g).
 
     Uses strictly unlabeled observables (logits, Mondrian group IDs, and optional observed node
     degrees — zero label leakage) with pooled quantile binning and Laplace smoothing, clipped
     to clip_bounds (default [0.25, 4.0]) for small-stratum stability.
+
+    When adaptive_bins=True, adapts the logit-bin count to min(n_cal, n_cand) / (25 * n_groups)
+    so small candidate pools do not fragment into sparse cells. When eb_shrinkage=True, applies
+    Empirical Bayes two-sample Pearson chi-squared shrinkage toward uniform (1.0) when shift
+    is statistically indistinguishable from exchangeability.
     """
     n_cal_int = len(cal_logits)
     n_cand_int = len(cand_logits)
@@ -555,10 +574,18 @@ def compute_density_ratio_weights(
     cal_g = np.asarray(cal_groups, dtype=np.int64)
     cand_g = np.asarray(cand_groups, dtype=np.int64)
 
+    groups = np.unique(np.concatenate([cal_g, cand_g]))
+    n_groups = max(len(groups), 1)
+    if adaptive_bins:
+        n_bins_target = int(np.clip(min(n_cal_int, n_cand_int) // (n_groups * 25), 1, 8))
+    else:
+        n_bins_target = 8
+
     # Scale-invariant pooled quantile edges for logits (invariant to positive temperature scaling)
     pooled_l = np.concatenate([cal_l, cand_l])
-    l_edges = np.unique(np.quantile(pooled_l, np.linspace(0.125, 0.875, 7)))
-    if len(l_edges) > 0 and float(pooled_l.max() - pooled_l.min()) > 1e-12:
+    if n_bins_target > 1 and float(pooled_l.max() - pooled_l.min()) > 1e-12:
+        q_pts = np.linspace(1.0 / float(n_bins_target), 1.0 - 1.0 / float(n_bins_target), n_bins_target - 1)
+        l_edges = np.unique(np.quantile(pooled_l, q_pts))
         cal_bin = np.digitize(cal_l, l_edges)
         cand_bin = np.digitize(cand_l, l_edges)
         n_l_bins = len(l_edges) + 1
@@ -568,23 +595,40 @@ def compute_density_ratio_weights(
         n_l_bins = 1
 
     w = np.ones(n_cal_int, dtype=np.float64)
-    groups = np.unique(np.concatenate([cal_g, cand_g]))
     n_cal = float(n_cal_int)
     n_cand = float(n_cand_int)
-    n_cells = float(len(groups) * n_l_bins)
+    n_cells = float(n_groups * n_l_bins)
+    n_tot = n_cal + n_cand
 
     lo_clip, hi_clip = float(clip_bounds[0]), float(clip_bounds[1])
 
     # Match (group, logit_bin) marginals with Laplace smoothing
+    chi2_stat = 0.0
     for g in groups:
         for b in range(n_l_bins):
             mc = (cal_g == g) & (cal_bin == b)
-            if not np.any(mc):
-                continue
             mt = (cand_g == g) & (cand_bin == b)
-            p_cand = (mt.sum() + 0.5) / (n_cand + 0.5 * n_cells)
-            p_cal = (mc.sum() + 0.5) / (n_cal + 0.5 * n_cells)
-            w[mc] = np.clip(p_cand / p_cal, lo_clip, hi_clip)
+            c_cal = float(mc.sum())
+            c_cand = float(mt.sum())
+            if eb_shrinkage:
+                c_tot = c_cal + c_cand
+                if c_tot > 0.0:
+                    e_cal = c_tot * (n_cal / n_tot)
+                    e_cand = c_tot * (n_cand / n_tot)
+                    chi2_stat += (
+                        ((c_cal - e_cal) ** 2) / max(e_cal, 1e-12)
+                        + ((c_cand - e_cand) ** 2) / max(e_cand, 1e-12)
+                    )
+            if c_cal > 0.0:
+                p_cand = (c_cand + 0.5) / (n_cand + 0.5 * n_cells)
+                p_cal = (c_cal + 0.5) / (n_cal + 0.5 * n_cells)
+                w[mc] = np.clip(p_cand / p_cal, lo_clip, hi_clip)
+
+    if eb_shrinkage:
+        df = max(n_cells - 1.0, 1.0)
+        shrink = max(0.0, (chi2_stat - df) / max(chi2_stat, 1e-12))
+        w = 1.0 + shrink * (w - 1.0)
+        w = np.clip(w, lo_clip, hi_clip)
     return w
 
 
