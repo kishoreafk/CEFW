@@ -87,7 +87,15 @@ from cefw_act.models.loto_calibration import (
     mask_replay_dict,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.multi_gpu import add_num_gpus_arg, gpu_telemetry_dict
+from cefw_act.multi_gpu import (
+    add_num_gpus_arg,
+    format_device_banner,
+    gpu_telemetry_dict,
+    resolve_worker_devices,
+    run_multi_gpu_pool,
+    seed_worker_rng,
+)
+from cefw_act.scripts.runner_utils import resolve_yaml_first_config
 from cefw_act.reproducibility import make_policy_rng
 from cefw_act.seeding import derive_seed, seed_all
 from cefw_act.scripts.run_g2_g3_surgical import (
@@ -480,223 +488,178 @@ def run_locked_episode(
 
 def resolve_canonical_config(cfg: dict, args: argparse.Namespace) -> Tuple[dict, dict]:
     """Resolve effective canonical parameters from YAML config with explicit CLI overrides."""
-    conformal_cfg = cfg.get("conformal", {})
-    wm_cfg = cfg.get("world_model", {})
-    go_cfg = cfg.get("go_cbed_baseline", {})
-
-    resolved = {
-        "tv_gamma": float(conformal_cfg.get("tv_gamma", 0.80)),
-        "use_mvcp": bool(conformal_cfg.get("use_mvcp", False)),
-        "use_mondrian_tv": bool(conformal_cfg.get("use_mondrian_tv", True)),
-        "loto_epochs": int(wm_cfg.get("loto_epochs", 35)),
-        "go_lr": float(go_cfg.get("lr", 0.003)),
-        "go_epochs": int(go_cfg.get("epochs", 30)),
-        "go_beta_kl": float(go_cfg.get("beta_kl", 0.05)),
-    }
-    overrides = {}
-    if getattr(args, "primary_gamma", None) is not None:
-        resolved["tv_gamma"] = float(args.primary_gamma)
-        overrides["primary_gamma"] = resolved["tv_gamma"]
-    if getattr(args, "use_mvcp", None) is not None:
-        resolved["use_mvcp"] = bool(args.use_mvcp)
-        overrides["use_mvcp"] = resolved["use_mvcp"]
-    if getattr(args, "use_mondrian_tv", None) is not None:
-        resolved["use_mondrian_tv"] = bool(args.use_mondrian_tv)
-        overrides["use_mondrian_tv"] = resolved["use_mondrian_tv"]
-    if getattr(args, "loto_epochs", None) is not None:
-        resolved["loto_epochs"] = int(args.loto_epochs)
-        overrides["loto_epochs"] = resolved["loto_epochs"]
-    if getattr(args, "go_epochs", None) is not None:
-        resolved["go_epochs"] = int(args.go_epochs)
-        overrides["go_epochs"] = resolved["go_epochs"]
-    return resolved, overrides
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=str(ROOT / "cefw_act/configs/canonical_locked.yaml"))
-    ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
-    ap.add_argument("--seeds", required=True)
-    ap.add_argument("--out-name", required=True)
-    ap.add_argument("--beta-nll", type=float, default=0.3)
-    ap.add_argument("--diversity-rho", type=float, default=0.5)
-    ap.add_argument("--primary-gamma", type=float, default=0.80)
-    ap.add_argument("--loto-num-members", type=int, default=5)
-    ap.add_argument("--loto-epochs", type=int, default=60)
-    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
-    ap.add_argument("--loto-class-prior-bias", action="store_true")
-    ap.add_argument("--log-surr-corr", action="store_true", default=False)
-    add_num_gpus_arg(ap)
-    args = ap.parse_args()
-
-    cfg_path = Path(args.config)
-    cfg = yaml.safe_load(cfg_path.read_text())
-    eff, overrides = resolve_canonical_config(cfg, args)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    disease = args.disease
-    seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
-
-    policies = [
-        "random", "entropy", "bald", "jepa", "go_cbed",
-        "cefw_disc_amb", "cefw_ecsc_det", "cefw_ecsc_nodiv",
-        "cefw_ecsc_raw_taucal", "cefw_canonical",
-    ]
-    trace_pols = {"cefw_canonical", "entropy", "random"}
-
-    t0 = time.perf_counter()
-
-    base_o = make_oracle(disease, seeds[0], None, 0, None, None)
-    base_ego = make_ego_cache(base_o, cfg)
-    masked_cols = list(base_ego.summary_mask_cols)
-    zero_cols = None
-    print(
-        f"\n=== [LOCKED CANONICAL] disease={disease.upper()} seeds={seeds} mask_cols={masked_cols} "
-        f"config={cfg_path} tissue_matched_neg=True primary_gamma={eff['tv_gamma']} "
-        f"use_mvcp={eff['use_mvcp']} use_mondrian_tv={eff['use_mondrian_tv']} "
-        f"loto_epochs={eff['loto_epochs']} go_epochs={eff['go_epochs']} "
-        f"alpha={cfg['conformal']['alpha']} device={device} ===",
-        flush=True,
+    return resolve_yaml_first_config(
+        cfg,
+        args,
+        specs=[
+            ("tv_gamma", ("conformal", "tv_gamma"), 0.80, float, "primary_gamma"),
+            ("use_mvcp", ("conformal", "use_mvcp"), False, bool, "use_mvcp"),
+            ("use_mondrian_tv", ("conformal", "use_mondrian_tv"), True, bool, "use_mondrian_tv"),
+            ("loto_epochs", ("world_model", "loto_epochs"), 35, int, "loto_epochs"),
+            ("go_lr", ("go_cbed_baseline", "lr"), 0.003, float, "go_lr"),
+            ("go_epochs", ("go_cbed_baseline", "epochs"), 30, int, "go_epochs"),
+            ("go_beta_kl", ("go_cbed_baseline", "beta_kl"), 0.05, float, "go_beta_kl"),
+        ],
     )
-    if overrides:
-        print(f"  [CLI OVERRIDES] {overrides}", flush=True)
-    t0 = time.perf_counter()
 
-    seed_all(seeds[0])
-    pkg_c = base_o.primekg_meta
-    gtex_c = base_o.gtex_cache
-    ov_c = base_o.overlay_cache
 
-    per_seed = {}
-    for si, seed in enumerate(seeds):
-        ts = time.perf_counter()
-        seed_all(seed)
+def _worker_canonical_seed(
+    seed: int,
+    device: torch.device,
+    shared_data: dict,
+    worker_cfg: dict,
+) -> dict:
+    ts = time.perf_counter()
+    seed_worker_rng(seed, device)
+    seed_all(seed)
 
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, None, 0, pkg_c, gtex_c, overlay_cache=ov_c)
-        ego_raw_0 = make_ego_cache(oracle, cfg)
-        ego_wm_0 = ego_raw_0
+    disease = worker_cfg["disease"]
+    cfg = worker_cfg["cfg"]
+    eff = worker_cfg["eff"]
+    policies = worker_cfg["policies"]
+    trace_pols = set(worker_cfg["trace_pols"])
+    zero_cols = worker_cfg["zero_cols"]
+    beta_nll = float(worker_cfg["beta_nll"])
+    diversity_rho = float(worker_cfg["diversity_rho"])
+    loto_num_members = int(worker_cfg["loto_num_members"])
+    loto_nll_weighting = str(worker_cfg["loto_nll_weighting"])
+    loto_class_prior_bias = bool(worker_cfg["loto_class_prior_bias"])
+    log_surr_corr = bool(worker_cfg["log_surr_corr"])
 
-        scorer = ChannelDecoupledSignedHGT(
-            in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
-            num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
-            causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
+    pkg_c = shared_data["pkg_c"]
+    gtex_c = shared_data["gtex_c"]
+    ov_c = shared_data["ov_c"]
+    base_o = shared_data.get("base_o")
+    base_seed = shared_data.get("base_seed")
+
+    oracle = (
+        base_o
+        if (base_o is not None and seed == base_seed)
+        else make_oracle(disease, seed, None, 0, pkg_c, gtex_c, overlay_cache=ov_c)
+    )
+    ego_raw_0 = make_ego_cache(oracle, cfg)
+    ego_wm_0 = ego_raw_0
+
+    scorer = ChannelDecoupledSignedHGT(
+        in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
+        causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
+    )
+    tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
+        oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
+    )
+    assert_disjoint_splits(
+        train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
+    )
+    tr_es = tr_val_select
+    tr_cal = tr_temp_cal
+    tr_eval = oracle.tr_val
+    verify_oracle_integrity(
+        oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_canonical_locked:{disease}:seed={seed}"
+    )
+    scorer, sm = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
+    )
+    t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
+
+    ref_edges = oracle.get_full_reference_edges()
+    cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
+    cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
+    j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
+
+    allowed = oracle.tr_fit
+    forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+    obs_rels, obs_ancs = compute_observed_support(
+        oracle.obs_edges_0.rel_type, oracle.obs_edges_0.ancestry, num_rel_types=4, num_ancestries=2
+    )
+    tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_raw_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+        node_ancestry=oracle.node_ancestry, device=device, seed=seed,
+        max_pos_edges=4000, neg_null_ratio=0.30, cal_frac=0.15,
+        target_rel_types=CAUSAL_REL_TYPES, tissue_matched_neg=True,
+        forbidden_genes=forbidden_genes, return_cal_split=True,
+    )
+    tr_wm = mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
+    va_sel_wm = mask_replay_dict(va_sel_raw, zero_cols) if zero_cols else va_sel_raw
+    va_cal_wm = mask_replay_dict(va_cal_raw, zero_cols) if zero_cols else va_cal_raw
+
+    t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+        oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
+        seed=seed,
+        loto_num_members=loto_num_members,
+        loto_epochs=eff["loto_epochs"],
+        beta_nll=beta_nll,
+        tissue_matched_neg=True,
+        zero_cols=zero_cols,
+        nll_weighting=loto_nll_weighting,
+        class_prior_bias=loto_class_prior_bias,
+    )
+
+    det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    det_wm, det_val = train_cefw_world_model(
+        det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
+    )
+
+    ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    ens_wm, ens_val = train_cefw_ensemble(
+        ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,
+        base_seed=seed, beta_nll=beta_nll, cal_data=va_cal_wm,
+    )
+
+    jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_sel_wm, cfg["jepa_baseline"], device)
+
+    go_model = VariationalEIGProxy(ego_dim=ego_wm_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
+    go_model = train_go_cbed_proxy(
+        go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
+        oracle.label_2609[oracle.train_genes],
+        {"lr": eff["go_lr"], "epochs": eff["go_epochs"], "beta_kl": eff["go_beta_kl"]}, device,
+        observed_rels=obs_rels, observed_ancestries=obs_ancs,
+    )
+    go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
+
+    u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device)
+
+    pol_res, traces = {}, {}
+    for pol in policies:
+        ep, tr = run_locked_episode(
+            pol, oracle, scorer, det_wm, ens_wm, jepa, go_init,
+            delta_res_std=max(det_val["delta_res_std"], 0.15),
+            t_out_loto=t_out_loto, t_scorer=t_scorer,
+            cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
+            device=device, seed=seed, zero_cols=zero_cols,
+            diversity_rho=diversity_rho, primary_gamma=eff["tv_gamma"],
+            use_mvcp=eff["use_mvcp"], use_mondrian_tv=eff["use_mondrian_tv"],
+            save_trace=(pol in trace_pols),
+            log_surr_corr=log_surr_corr,
+            ego_raw_0=ego_raw_0,
         )
-        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
-        )
-        assert_disjoint_splits(
-            train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
-        )
-        tr_es = tr_val_select
-        tr_cal = tr_temp_cal
-        tr_eval = oracle.tr_val
-        verify_oracle_integrity(
-            oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_canonical_locked:{disease}:seed={seed}"
-        )
-        scorer, sm = train_base_scorer(
-            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
-        )
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
+        pol_res[pol] = ep
+        if tr is not None:
+            traces[pol] = tr
 
-        ref_edges = oracle.get_full_reference_edges()
-        cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
-        cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
-        j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
-
-        allowed = oracle.tr_fit
-        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-        obs_rels, obs_ancs = compute_observed_support(
-            oracle.obs_edges_0.rel_type, oracle.obs_edges_0.ancestry, num_rel_types=4, num_ancestries=2
-        )
-        # Build exact true delta_eta targets using UNMASKED scorer + ego_raw_0, with multi-relation + TISSUE-MATCHED neg_null!
-        tr_raw, va_sel_raw, va_cal_raw = build_masked_edge_replay_data(
-            oracle.obs_edges_0, ego_raw_0, scorer, allowed,
-            tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed,
-            max_pos_edges=4000, neg_null_ratio=0.30, cal_frac=0.15,
-            target_rel_types=CAUSAL_REL_TYPES, tissue_matched_neg=True,
-            forbidden_genes=forbidden_genes, return_cal_split=True,
-        )
-        tr_wm = mask_replay_dict(tr_raw, zero_cols) if zero_cols else tr_raw
-        va_sel_wm = mask_replay_dict(va_sel_raw, zero_cols) if zero_cols else va_sel_raw
-        va_cal_wm = mask_replay_dict(va_cal_raw, zero_cols) if zero_cols else va_cal_raw
-
-        # Matched multi-task ensemble LOTO T_out strictly inside G_0
-        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
-            oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
-            seed=seed,
-            loto_num_members=args.loto_num_members,
-            loto_epochs=args.loto_epochs,
-            beta_nll=args.beta_nll,
-            tissue_matched_neg=True,
-            zero_cols=zero_cols,
-            nll_weighting=args.loto_nll_weighting,
-            class_prior_bias=args.loto_class_prior_bias,
-        )
-
-        # Train ALL world models & baselines inside the exact same seed loop on identical tr_wm / va_sel_wm / va_cal_wm
-        det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        det_wm, det_val = train_cefw_world_model(
-            det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
-        )
-
-        ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(
-            ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,
-            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_wm,
-        )
-
-        jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_sel_wm, cfg["jepa_baseline"], device)
-
-        go_model = VariationalEIGProxy(ego_dim=ego_wm_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
-        go_model = train_go_cbed_proxy(
-            go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
-            oracle.label_2609[oracle.train_genes],
-            {"lr": eff["go_lr"], "epochs": eff["go_epochs"], "beta_kl": eff["go_beta_kl"]}, device,
-            observed_rels=obs_rels, observed_ancestries=obs_ancs,
-        )
-        go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
-
-        # Read-only U_0 calibration audit
-        u0_audit = audit_u0_per_study(ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device)
-
-        pol_res, traces = {}, {}
-        for pol in policies:
-            ep, tr = run_locked_episode(
-                pol, oracle, scorer, det_wm, ens_wm, jepa, go_init,
-                delta_res_std=max(det_val["delta_res_std"], 0.15),
-                t_out_loto=t_out_loto, t_scorer=t_scorer,
-                cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
-                device=device, seed=seed, zero_cols=zero_cols,
-                diversity_rho=args.diversity_rho, primary_gamma=eff["tv_gamma"],
-                use_mvcp=eff["use_mvcp"], use_mondrian_tv=eff["use_mondrian_tv"],
-                save_trace=(pol in trace_pols),
-                log_surr_corr=args.log_surr_corr,
-                ego_raw_0=ego_raw_0,
-            )
-            pol_res[pol] = ep
-            if tr is not None:
-                traces[pol] = tr
-
-        cc = pol_res["cefw_canonical"]
-        ee = pol_res["entropy"]
-        rr = pol_res["random"]
-        rt = pol_res["cefw_ecsc_raw_taucal"]
-        print(
-            f"  [{disease.upper()} {si+1}/{len(seeds)} s={seed:4d} {time.perf_counter()-ts:.1f}s] "
-            f"esAUC={sm['val_auroc']:.3f} esBCE={sm['val_bce']:.4f} "
-            f"evalNLL={t_scorer_info['nll_before']:.4f}->{t_scorer_info['nll_after']:.4f} "
-            f"evalECE={t_scorer_info['ece_before']:.3f}->{t_scorer_info['ece_after']:.3f} "
-            f"T_sc={t_scorer:.2f} T_out={t_out_loto:.2f} loto_nnAUC={loto_audit['before'].get('nonnull_auc')} "
-            f"u0_ECE={u0_audit['u0_all_raw']['ece_nn']:.3f}->{u0_audit['u0_all_Tout']['ece_nn']:.3f} | "
-            f"CAN={cc['aussc_jaccard50']:.3f} raw={rt['aussc_jaccard50']:.3f} ent={ee['aussc_jaccard50']:.3f} "
-            f"rnd={rr['aussc_jaccard50']:.3f} jepa={pol_res['jepa']['aussc_jaccard50']:.3f} go={pol_res['go_cbed']['aussc_jaccard50']:.3f} | "
-            f"t50W={cc['final_top50_witness_precision']:.3f}/{ee['final_top50_witness_precision']:.3f} "
-            f"dR10={ens_val['recall_at_10']:.3f}/{jepa_val['recall_at_10']:.3f} cov={cc['mean_coverage']:.3f}",
-            flush=True,
-        )
-        per_seed[str(seed)] = {
+    cc = pol_res["cefw_canonical"]
+    ee = pol_res["entropy"]
+    rr = pol_res["random"]
+    rt = pol_res["cefw_ecsc_raw_taucal"]
+    summary_line = (
+        f"s={seed:4d} {time.perf_counter()-ts:.1f}s dev={device}] "
+        f"esAUC={sm['val_auroc']:.3f} esBCE={sm['val_bce']:.4f} "
+        f"evalNLL={t_scorer_info['nll_before']:.4f}->{t_scorer_info['nll_after']:.4f} "
+        f"evalECE={t_scorer_info['ece_before']:.3f}->{t_scorer_info['ece_after']:.3f} "
+        f"T_sc={t_scorer:.2f} T_out={t_out_loto:.2f} loto_nnAUC={loto_audit['before'].get('nonnull_auc')} "
+        f"u0_ECE={u0_audit['u0_all_raw']['ece_nn']:.3f}->{u0_audit['u0_all_Tout']['ece_nn']:.3f} | "
+        f"CAN={cc['aussc_jaccard50']:.3f} raw={rt['aussc_jaccard50']:.3f} ent={ee['aussc_jaccard50']:.3f} "
+        f"rnd={rr['aussc_jaccard50']:.3f} jepa={pol_res['jepa']['aussc_jaccard50']:.3f} go={pol_res['go_cbed']['aussc_jaccard50']:.3f} | "
+        f"t50W={cc['final_top50_witness_precision']:.3f}/{ee['final_top50_witness_precision']:.3f} "
+        f"dR10={ens_val['recall_at_10']:.3f}/{jepa_val['recall_at_10']:.3f} cov={cc['mean_coverage']:.3f}"
+    )
+    return {
+        "seed": seed,
+        "summary_line": summary_line,
+        "seed_result": {
             "split_summary": {
                 "n_train_total": int(len(oracle.train_genes)),
                 "n_tr_fit": int(len(tr_fit)),
@@ -713,7 +676,96 @@ def main() -> int:
             "u0_audit": u0_audit,
             "policies": pol_res,
             "conformal_traces": traces,
-        }
+        },
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=str(ROOT / "cefw_act/configs/canonical_locked.yaml"))
+    ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
+    ap.add_argument("--seeds", required=True)
+    ap.add_argument("--out-name", required=True)
+    ap.add_argument("--beta-nll", type=float, default=0.3)
+    ap.add_argument("--diversity-rho", type=float, default=0.5)
+    ap.add_argument("--primary-gamma", type=float, default=None)
+    ap.add_argument("--loto-num-members", type=int, default=5)
+    ap.add_argument("--loto-epochs", type=int, default=None)
+    ap.add_argument("--go-epochs", type=int, default=None)
+    ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
+    ap.add_argument("--loto-class-prior-bias", action="store_true")
+    ap.add_argument("--log-surr-corr", action="store_true", default=False)
+    add_num_gpus_arg(ap)
+    args = ap.parse_args()
+
+    cfg_path = Path(args.config)
+    cfg = yaml.safe_load(cfg_path.read_text())
+    eff, overrides = resolve_canonical_config(cfg, args)
+    disease = args.disease
+    seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
+    devices = resolve_worker_devices(len(seeds), num_gpus=args.num_gpus)
+
+    policies = [
+        "random", "entropy", "bald", "jepa", "go_cbed",
+        "cefw_disc_amb", "cefw_ecsc_det", "cefw_ecsc_nodiv",
+        "cefw_ecsc_raw_taucal", "cefw_canonical",
+    ]
+    trace_pols = {"cefw_canonical", "entropy", "random"}
+
+    t0 = time.perf_counter()
+
+    seed_all(seeds[0])
+    base_o = make_oracle(disease, seeds[0], None, 0, None, None)
+    base_ego = make_ego_cache(base_o, cfg)
+    masked_cols = list(base_ego.summary_mask_cols)
+    zero_cols = None
+    print(
+        f"\n=== [LOCKED CANONICAL] disease={disease.upper()} seeds={seeds} mask_cols={masked_cols} "
+        f"config={cfg_path} tissue_matched_neg=True primary_gamma={eff['tv_gamma']} "
+        f"use_mvcp={eff['use_mvcp']} use_mondrian_tv={eff['use_mondrian_tv']} "
+        f"loto_epochs={eff['loto_epochs']} go_epochs={eff['go_epochs']} "
+        f"alpha={cfg['conformal']['alpha']} {format_device_banner(devices)} ===",
+        flush=True,
+    )
+    if overrides:
+        print(f"  [CLI OVERRIDES] {overrides}", flush=True)
+
+    pkg_c = base_o.primekg_meta
+    gtex_c = base_o.gtex_cache
+    ov_c = base_o.overlay_cache
+    shared_payload = {
+        "pkg_c": pkg_c,
+        "gtex_c": gtex_c,
+        "ov_c": ov_c,
+        "base_o": base_o if len(devices) <= 1 else None,
+        "base_seed": seeds[0],
+    }
+
+    pool_res = run_multi_gpu_pool(
+        items=seeds,
+        worker_fn=_worker_canonical_seed,
+        shared_data=shared_payload,
+        worker_cfg={
+            "disease": disease,
+            "cfg": cfg,
+            "eff": eff,
+            "policies": policies,
+            "trace_pols": sorted(trace_pols),
+            "zero_cols": zero_cols,
+            "beta_nll": args.beta_nll,
+            "diversity_rho": args.diversity_rho,
+            "loto_num_members": args.loto_num_members,
+            "loto_nll_weighting": args.loto_nll_weighting,
+            "loto_class_prior_bias": args.loto_class_prior_bias,
+            "log_surr_corr": args.log_surr_corr,
+        },
+        num_gpus=args.num_gpus,
+        on_result=lambda idx, _s, res, _d: print(
+            f"  [{disease.upper()} {idx + 1}/{len(seeds)} {res['summary_line']}", flush=True
+        ),
+    )
+
+    per_seed = {str(r["seed"]): r["seed_result"] for r in pool_res.results}
 
     elapsed = time.perf_counter() - t0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
@@ -725,9 +777,9 @@ def main() -> int:
         "masked_cols": masked_cols,
         "tissue_matched_neg": True,
         "primary_alpha": 0.10,
-        "primary_gamma": args.primary_gamma,
+        "primary_gamma": eff["tv_gamma"],
         "loto_num_members": args.loto_num_members,
-        "loto_epochs": args.loto_epochs,
+        "loto_epochs": eff["loto_epochs"],
         "loto_nll_weighting": args.loto_nll_weighting,
         "loto_class_prior_bias": args.loto_class_prior_bias,
         "seeds": seeds,

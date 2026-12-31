@@ -907,6 +907,8 @@ DEFAULT_SPLIT_FRACTIONS: dict = {
 def clear_full_graph_cache() -> None:
     """Clear the cached full-graph GPU/CPU tensor store."""
     _FULL_GRAPH_CACHE.clear()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def _get_cached_full_graph(

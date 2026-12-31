@@ -143,6 +143,8 @@ def train_ema_jepa_baseline(
         context="train_ema_jepa_baseline",
     )
     model = model.to(device)
+    if "ema_momentum" in cfg and cfg["ema_momentum"] is not None:
+        model.ema_momentum = float(cfg["ema_momentum"])
     obs_rels, obs_ancs = compute_train_data_support(
         train_data,
         num_rel_types=model.num_rel_types,

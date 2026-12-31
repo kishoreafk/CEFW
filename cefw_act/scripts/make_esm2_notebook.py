@@ -272,15 +272,20 @@ t_total = time.perf_counter()
 
 if NUM_SHARDS == 1 and n_gpus >= 2 and len(all_records) >= 2:
     print(f"Dual-GPU mode enabled: splitting {len(all_records)} proteins across cuda:0 (0::2) and cuda:1 (1::2)", flush=True)
-    # Warm HuggingFace cache once in parent so spawned workers do not race on downloads
+    # Warm HuggingFace cache once in parent without loading 650M model weights into host RAM
     print(f"transformers={transformers.__version__} | Warming local cache for {MODEL_ID} ...", flush=True)
     _t_warm = time.perf_counter()
-    _warm_tok = AutoTokenizer.from_pretrained(MODEL_ID)
     try:
-        _warm_m = AutoModel.from_pretrained(MODEL_ID, dtype=torch.float16, add_pooling_layer=False)
-    except TypeError:
-        _warm_m = AutoModel.from_pretrained(MODEL_ID, torch_dtype=torch.float16, add_pooling_layer=False)
-    del _warm_tok, _warm_m
+        from huggingface_hub import snapshot_download
+        snapshot_download(
+            repo_id=MODEL_ID,
+            allow_patterns=["*.json", "*.txt", "*.safetensors", "*.bin", "*.model", "*.py"],
+        )
+    except Exception:
+        from transformers import AutoConfig
+        _warm_tok = AutoTokenizer.from_pretrained(MODEL_ID)
+        _warm_cfg = AutoConfig.from_pretrained(MODEL_ID)
+        del _warm_tok, _warm_cfg
     gc.collect()
     print(f"HF cache warm in {time.perf_counter()-_t_warm:.1f}s", flush=True)
 

@@ -653,13 +653,23 @@ def _run_surgical_seed(
     esm2_pca_dim = worker_cfg["esm2_pca_dim"]
     beta_nll = worker_cfg["beta_nll"]
     diversity_rho = worker_cfg["diversity_rho"]
+    loto_num_members = worker_cfg["loto_num_members"]
     loto_epochs = worker_cfg["loto_epochs"]
+    loto_nll_weighting = worker_cfg["loto_nll_weighting"]
+    loto_class_prior_bias = worker_cfg["loto_class_prior_bias"]
 
     esm2_map = shared_data["esm2_map"]
     pkg_c = shared_data["pkg_c"]
     gtex_c = shared_data["gtex_c"]
+    ov_c = shared_data.get("ov_c")
+    base_o = shared_data.get("base_o")
+    base_seed = shared_data.get("base_seed")
 
-    oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c)
+    oracle = (
+        base_o
+        if (base_o is not None and seed == base_seed)
+        else make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c, overlay_cache=ov_c)
+    )
     ego_0 = make_ego_cache(oracle, cfg)
 
     scorer = ChannelDecoupledSignedHGT(
@@ -673,6 +683,9 @@ def _run_surgical_seed(
     assert_disjoint_splits(
         train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
     )
+    tr_es = tr_val_select
+    tr_cal = tr_temp_cal
+    tr_eval = oracle.tr_val
     verify_oracle_integrity(
         oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_g2_g3_surgical:worker:{disease}:seed={seed}"
     )
@@ -690,23 +703,36 @@ def _run_surgical_seed(
 
     allowed = oracle.tr_fit
     forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-    tr_data, va_data = build_masked_edge_replay_data(
+    tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(
         oracle.obs_edges_0, ego_0, scorer, allowed,
         tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
         node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+        val_frac=0.15, cal_frac=0.15,
+        target_rel_types=CAUSAL_REL_TYPES,
         forbidden_genes=forbidden_genes,
+        return_cal_split=True,
     )
-    # Step 2 (G2): Leave-One-Observed-Tissue-Out temperature T_out strictly inside G_0
-    t_out_loto, loto_audit = fit_loto_outcome_temp(
-        oracle, ego_0, allowed, cfg["world_model"], device, seed=seed, loto_epochs=loto_epochs,
-        forbidden_genes=forbidden_genes,
+    # Step 2 (G2): Matched multi-task ensemble LOTO temperature T_out strictly inside G_0
+    t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
+        oracle, ego_0, scorer, allowed, cfg["world_model"], device,
+        seed=seed,
+        loto_num_members=loto_num_members,
+        loto_epochs=loto_epochs,
+        beta_nll=beta_nll,
+        tissue_matched_neg=True,
+        nll_weighting=loto_nll_weighting,
+        class_prior_bias=loto_class_prior_bias,
+        include_masked16_diag=True,
     )
     # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
     ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-    ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=beta_nll)
+    ens_wm, ens_val = train_cefw_ensemble(
+        ens_wm, tr_data, va_sel_data, cfg["world_model"], device,
+        base_seed=seed, beta_nll=beta_nll, cal_data=va_cal_data,
+    )
 
-    # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_data
-    u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_data, t_out_loto, device)
+    # Step 1a: Read-only per-study calibration audit on full U_0 + obs va_cal_data
+    u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device)
 
     if disease == "ad":
         pol_specs = {
@@ -757,6 +783,13 @@ def _run_surgical_seed(
         "seed": seed,
         "summary_line": summary_line,
         "seed_result": {
+            "split_summary": {
+                "n_train_total": int(len(oracle.train_genes)),
+                "n_tr_fit": int(len(tr_fit)),
+                "n_tr_es": int(len(tr_es)),
+                "n_tr_cal": int(len(tr_cal)),
+                "n_tr_eval": int(len(tr_eval)),
+            },
             "scorer_metrics": sm,
             "t_scorer_info": t_scorer_info,
             "j50_0": round(float(j50_0), 4),
@@ -799,136 +832,35 @@ def main() -> int:
     gtex_c = base_o.gtex_cache
     ov_c = base_o.overlay_cache
 
-    per_seed = {}
-    for si, seed in enumerate(seeds):
-        ts = time.perf_counter()
-        seed_all(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-        ego_0 = make_ego_cache(oracle, cfg)
+    pool_res = run_multi_gpu_pool(
+        items=seeds,
+        worker_fn=_run_surgical_seed,
+        shared_data={
+            "esm2_map": esm2_map,
+            "pkg_c": pkg_c,
+            "gtex_c": gtex_c,
+            "ov_c": ov_c,
+            "base_o": base_o if len(devices) <= 1 else None,
+            "base_seed": seeds[0],
+        },
+        worker_cfg={
+            "disease": disease,
+            "cfg": cfg,
+            "esm2_pca_dim": args.esm2_pca_dim,
+            "beta_nll": args.beta_nll,
+            "diversity_rho": args.diversity_rho,
+            "loto_num_members": args.loto_num_members,
+            "loto_epochs": args.loto_epochs,
+            "loto_nll_weighting": args.loto_nll_weighting,
+            "loto_class_prior_bias": args.loto_class_prior_bias,
+        },
+        num_gpus=args.num_gpus,
+        on_result=lambda idx, _s, res, _d: print(
+            f"  [{disease.upper()} {idx + 1}/{len(seeds)} {res['summary_line']}", flush=True
+        ),
+    )
 
-        scorer = ChannelDecoupledSignedHGT(
-            in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
-            num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
-            causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
-        )
-        tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
-            oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
-        )
-        assert_disjoint_splits(
-            train_fit=tr_fit, val_select=tr_val_select, temp_cal=tr_temp_cal
-        )
-        verify_oracle_integrity(
-            oracle, train_fit_genes=oracle.tr_fit, val_genes=oracle.tr_val, context=f"run_g2_g3_surgical:{disease}:seed={seed}"
-        )
-        scorer, sm = train_base_scorer(
-            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
-        )
-        # Fix 1 (G3): post-hoc temperature scaling T_scorer strictly on disjoint tr_temp_cal NLL
-        t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
-
-        ref_edges = oracle.get_full_reference_edges()
-        cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
-        cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
-        j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
-
-        allowed = oracle.tr_fit
-        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-        obs_rels, obs_ancs = compute_observed_support(oracle.obs_edges_0, num_rel_types=4, num_ancestries=2)
-        tr_data, va_sel_data, va_cal_data = build_masked_edge_replay_data(
-            oracle.obs_edges_0, ego_0, scorer, allowed,
-            tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-            val_frac=0.15, cal_frac=0.15,
-            target_rel_types=CAUSAL_REL_TYPES,
-            forbidden_genes=forbidden_genes,
-            return_cal_split=True,
-        )
-        # Step 2 (G2): Matched multi-task ensemble LOTO temperature T_out strictly inside G_0
-        t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
-            oracle, ego_0, scorer, allowed, cfg["world_model"], device,
-            seed=seed,
-            loto_num_members=args.loto_num_members,
-            loto_epochs=args.loto_epochs,
-            beta_nll=args.beta_nll,
-            tissue_matched_neg=True,
-            nll_weighting=args.loto_nll_weighting,
-            class_prior_bias=args.loto_class_prior_bias,
-            include_masked16_diag=True,
-        )
-        # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
-        ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(
-            ens_wm, tr_data, va_sel_data, cfg["world_model"], device,
-            base_seed=seed, beta_nll=args.beta_nll, cal_data=va_cal_data,
-        )
-
-        # Step 1a: Read-only per-study calibration audit on full U_0 + obs val_cal_data
-        u0_audit = audit_u0_per_study(ens_wm, ego_0, oracle, scorer, va_cal_data, t_out_loto, device)
-
-        if disease == "ad":
-            pol_specs = {
-                "entropy": {"kind": "entropy"},
-                "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": args.diversity_rho},
-                "ecsc_raw_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": 1.0, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "diversity_rho": args.diversity_rho},
-                "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": args.diversity_rho},
-                "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_remvar_notau": {"kind": "ecsc", "include_margin": False, "use_tau_cal": False, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-            }
-            trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
-        else:
-            pol_specs = {
-                "entropy": {"kind": "entropy"},
-                "ecsc_raw_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "diversity_rho": args.diversity_rho},
-                "ecsc_pflat_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "uniform_nonnull": True, "diversity_rho": args.diversity_rho},
-                "ecsc_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": 1.0, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-                "ecsc_Tout_remvar_taucal": {"kind": "ecsc", "include_margin": False, "use_tau_cal": True, "outcome_temp": t_out_loto, "use_rem_var_only": True, "diversity_rho": args.diversity_rho},
-            }
-            trace_pols = {"entropy", "ecsc_raw_taucal", "ecsc_Tout_taucal", "ecsc_Tout_remvar_taucal"}
-
-        pol_res, traces = {}, {}
-        for pn, pcfg in pol_specs.items():
-            ep, tr = run_surgical_episode(
-                pn, pcfg, oracle, scorer, ens_wm,
-                delta_res_std=max(ens_val["delta_res_std"], 0.15),
-                cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
-                device=device, seed=seed, t_scorer=t_scorer,
-                save_trace=(pn in trace_pols),
-            )
-            pol_res[pn] = ep
-            if tr is not None:
-                traces[pn] = tr
-
-        print(
-            f"  [{disease.upper()} {si+1}/{len(seeds)} s={seed:4d} {time.perf_counter()-ts:.1f}s] "
-            f"valAUC={sm['val_auroc']:.3f} T_sc={t_scorer:.3f} T_out={t_out_loto:.3f} "
-            f"u0_ECE(raw/cal/anc0)={u0_audit['u0_all_raw']['ece_nn']:.3f}/{u0_audit['u0_all_Tout']['ece_nn']:.3f}/{u0_audit['u0_all_diag_anc0_raw']['ece_nn']:.3f} | "
-            f"ent={pol_res['entropy']['aussc_jaccard50']:.3f} raw={pol_res['ecsc_raw_taucal']['aussc_jaccard50']:.3f} "
-            f"Tout={pol_res['ecsc_Tout_taucal']['aussc_jaccard50']:.3f} remV={pol_res['ecsc_remvar_taucal']['aussc_jaccard50']:.3f} "
-            f"T+rV={pol_res['ecsc_Tout_remvar_taucal']['aussc_jaccard50']:.3f} pF={pol_res['ecsc_pflat_taucal']['aussc_jaccard50']:.3f}",
-            flush=True,
-        )
-        per_seed[str(seed)] = {
-            "split_summary": {
-                "n_train_total": int(len(oracle.train_genes)),
-                "n_tr_fit": int(len(tr_fit)),
-                "n_tr_es": int(len(tr_es)),
-                "n_tr_cal": int(len(tr_cal)),
-                "n_tr_eval": int(len(tr_eval)),
-            },
-            "scorer_metrics": sm,
-            "t_scorer_info": t_scorer_info,
-            "j50_0": round(float(j50_0), 4),
-            "ens_val": ens_val,
-            "loto_audit": loto_audit,
-            "u0_audit": u0_audit,
-            "policies": pol_res,
-            "conformal_traces": traces,
-        }
+    per_seed = {str(r["seed"]): r["seed_result"] for r in pool_res.results}
 
     elapsed = time.perf_counter() - t0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)

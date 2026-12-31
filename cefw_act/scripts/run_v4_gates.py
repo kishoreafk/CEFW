@@ -22,6 +22,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import psutil
@@ -53,7 +54,15 @@ from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.proxy_replay_ad import load_primekg_ad_stripped_context
 from cefw_act.data.proxy_replay_v3 import load_gtex_v10_matrix, load_primekg_stripped_context
 from cefw_act.data.split_verifier import verify_oracle_integrity
-from cefw_act.multi_gpu import add_num_gpus_arg
+from cefw_act.multi_gpu import (
+    add_num_gpus_arg,
+    format_device_banner,
+    gpu_telemetry_dict,
+    merge_gpu_telemetry,
+    resolve_worker_devices,
+    run_multi_gpu_pool,
+    seed_worker_rng,
+)
 from cefw_act.reproducibility import make_policy_rng
 from cefw_act.data.proxy_replay_v4 import (
     CAUSAL_REL_TYPES,
@@ -209,6 +218,89 @@ def make_ego_cache(oracle, cfg: dict, device: Optional[torch.device] = None) -> 
         causal_rel_types=CAUSAL_REL_TYPES,
         summary_mask_feat_cols=getattr(oracle, "summary_mask_feat_cols", None),
     )
+
+
+def _worker_g0_seed(seed: int, device: torch.device, shared_data: dict, worker_cfg: dict) -> dict:
+    seed_worker_rng(seed, device)
+    disease = worker_cfg["disease"]
+    cfg = worker_cfg["cfg"]
+    esm2_pca_dim = worker_cfg["esm2_pca_dim"]
+    esm2_map = shared_data["esm2_map"]
+    pkg_c = shared_data["pkg_c"]
+    gtex_c = shared_data["gtex_c"]
+    ov_c = shared_data.get("ov_c")
+
+    oracle = make_oracle(disease, seed, esm2_map, esm2_pca_dim, pkg_c, gtex_c, overlay_cache=ov_c)
+    tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
+    verify_oracle_integrity(
+        oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g0:worker:{disease}:seed={seed}"
+    )
+
+    scorer = ChannelDecoupledSignedHGT(
+        in_dim=oracle.feature_dim,
+        hidden_dim=cfg["base_scorer"]["hidden_dim"],
+        num_heads=cfg["base_scorer"]["num_heads"],
+        num_rel_types=4,
+        causal_rel_types=CAUSAL_REL_TYPES,
+        dropout=cfg["base_scorer"]["dropout"],
+    )
+    scorer, sm = train_base_scorer(
+        scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
+        tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
+    )
+
+    if esm2_pca_dim > 0:
+        oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c, overlay_cache=ov_c)
+        verify_oracle_integrity(
+            oracle_no_esm, train_fit_genes=tr_fit, val_genes=tr_val,
+            context=f"run_v4_gates.g0_no_esm:worker:{disease}:seed={seed}",
+        )
+        sc_no_esm = ChannelDecoupledSignedHGT(
+            in_dim=oracle_no_esm.feature_dim,
+            hidden_dim=cfg["base_scorer"]["hidden_dim"],
+            num_heads=cfg["base_scorer"]["num_heads"],
+            num_rel_types=4,
+            causal_rel_types=CAUSAL_REL_TYPES,
+            dropout=cfg["base_scorer"]["dropout"],
+        )
+        sc_no_esm, sm_no_esm = train_base_scorer(
+            sc_no_esm, oracle_no_esm.node_features, oracle_no_esm.node_type, oracle_no_esm.obs_edges_0,
+            tr_fit, tr_val, oracle_no_esm.label_2609, cfg["base_scorer"], device,
+        )
+    else:
+        sm_no_esm = sm
+
+    probe = run_tabular_probe(oracle, tr_fit, tr_val)
+
+    ego_0 = make_ego_cache(oracle, cfg)
+    validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
+    allowed = oracle.tr_fit
+    forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
+    tr_data, va_data = build_masked_edge_replay_data(
+        oracle.obs_edges_0, ego_0, scorer, allowed,
+        tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
+        node_ancestry=oracle.node_ancestry,
+        device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
+        forbidden_genes=forbidden_genes,
+    )
+    wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
+
+    mean_abs_shift = float(np.mean(np.abs(va_data["tr_delta_eta"][va_data["tr_outcome"] != 0])))
+
+    row = {
+        "seed": seed,
+        "esm2_cov": oracle.esm2_coverage,
+        "decoupled_esm2": sm,
+        "decoupled_no_esm2": sm_no_esm,
+        "tabular_probe": probe,
+        "wm_val": wm_val,
+        "mean_abs_single_edge_shift": round(mean_abs_shift, 4),
+    }
+    summary_line = (
+        f"  [{disease} s={seed:4d} dev={device}] valAUC={sm['val_auroc']:.4f} (noESM={sm_no_esm['val_auroc']:.4f}, {probe['probe_model']}={probe['probe_val_auroc']:.4f}) | "
+        f"dR@10={wm_val['recall_at_10']:.4f} rho={wm_val['spearman_rho']:.4f} rmse={wm_val['delta_rmse']:.4f} | |dEta|={mean_abs_shift:.4f}"
+    )
     return {"row": row, "summary_line": summary_line}
 
 
@@ -221,94 +313,24 @@ def run_g0(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
     pool_results = []
 
     for disease in ["t2d", "ad"]:
-        print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} ===", flush=True)
+        print(f"\n=== [G0] Disease={disease.upper()} | seeds={seeds} | {format_device_banner(devices)} ===", flush=True)
         seed_all(seeds[0])
         base_o = make_oracle(disease, seeds[0], esm2_map, args.esm2_pca_dim, None, None)
         pkg_c = base_o.primekg_meta
         gtex_c = base_o.gtex_cache
         ov_c = base_o.overlay_cache
 
-        rows = []
-        for si, seed in enumerate(seeds):
-            seed_all(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-            tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
-            verify_oracle_integrity(
-                oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g0:{disease}:seed={seed}"
-            )
-
-            # Main G0 model: ChannelDecoupledSignedHGT + ESM-2 PCA-32
-            scorer = ChannelDecoupledSignedHGT(
-                in_dim=oracle.feature_dim,
-                hidden_dim=cfg["base_scorer"]["hidden_dim"],
-                num_heads=cfg["base_scorer"]["num_heads"],
-                num_rel_types=4,
-                causal_rel_types=CAUSAL_REL_TYPES,
-                dropout=cfg["base_scorer"]["dropout"],
-            )
-            scorer, sm = train_base_scorer(
-                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-                tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
-            )
-
-            # Check single-seed ESM-2 ablation (without ESM-2)
-            if args.esm2_pca_dim > 0:
-                oracle_no_esm = make_oracle(disease, seed, None, 0, pkg_c, gtex_c)
-                verify_oracle_integrity(
-                    oracle_no_esm, train_fit_genes=tr_fit, val_genes=tr_val,
-                    context=f"run_v4_gates.g0_no_esm:{disease}:seed={seed}",
-                )
-                sc_no_esm = ChannelDecoupledSignedHGT(
-                    in_dim=oracle_no_esm.feature_dim,
-                    hidden_dim=cfg["base_scorer"]["hidden_dim"],
-                    num_heads=cfg["base_scorer"]["num_heads"],
-                    num_rel_types=4,
-                    causal_rel_types=CAUSAL_REL_TYPES,
-                    dropout=cfg["base_scorer"]["dropout"],
-                )
-                sc_no_esm, sm_no_esm = train_base_scorer(
-                    sc_no_esm, oracle_no_esm.node_features, oracle_no_esm.node_type, oracle_no_esm.obs_edges_0,
-                    tr_fit, tr_val, oracle_no_esm.label_2609, cfg["base_scorer"], device,
-                )
-            else:
-                sm_no_esm = sm
-
-            # Tabular probe on full v4 features (with ESM-2) to test label-intrinsic ceiling
-            probe = run_tabular_probe(oracle, tr_fit, tr_val)
-
-            # Measure delta_R@10 on masked-edge replay with ChannelDecoupledSignedHGT
-            ego_0 = make_ego_cache(oracle, cfg)
-            validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-            allowed = oracle.tr_fit
-            forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-            tr_data, va_data = build_masked_edge_replay_data(
-                oracle.obs_edges_0, ego_0, scorer, allowed,
-                tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-                node_ancestry=oracle.node_ancestry,
-                device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-                forbidden_genes=forbidden_genes,
-            )
-            wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-            wm, wm_val = train_cefw_world_model(wm, tr_data, va_data, cfg["world_model"], device)
-
-            # Exact single-edge shift magnitude audit (verifies un-diluted causal jumps)
-            mean_abs_shift = float(np.mean(np.abs(va_data["tr_delta_eta"][va_data["tr_outcome"] != 0])))
-
-            r = {
-                "seed": seed,
-                "esm2_cov": oracle.esm2_coverage,
-                "decoupled_esm2": sm,
-                "decoupled_no_esm2": sm_no_esm,
-                "tabular_probe": probe,
-                "wm_val": wm_val,
-                "mean_abs_single_edge_shift": round(mean_abs_shift, 4),
-            }
-            rows.append(r)
-            print(
-                f"  [{disease} s={seed:4d}] valAUC={sm['val_auroc']:.4f} (noESM={sm_no_esm['val_auroc']:.4f}, {probe['probe_model']}={probe['probe_val_auroc']:.4f}) | "
-                f"dR@10={wm_val['recall_at_10']:.4f} rho={wm_val['spearman_rho']:.4f} rmse={wm_val['delta_rmse']:.4f} | |dEta|={mean_abs_shift:.4f}",
-                flush=True,
-            )
+        pr = run_multi_gpu_pool(
+            items=seeds,
+            worker_fn=_worker_g0_seed,
+            shared_data={"esm2_map": esm2_map, "pkg_c": pkg_c, "gtex_c": gtex_c, "ov_c": ov_c},
+            worker_cfg={"disease": disease, "cfg": cfg, "esm2_pca_dim": args.esm2_pca_dim},
+            num_gpus=num_gpus,
+            on_result=lambda _i, _s, res, _d: print(res["summary_line"], flush=True),
+            _devices_override=[str(device)] if device is not None else None,
+        )
+        pool_results.append(pr)
+        rows = [r["row"] for r in pr.results]
 
         out["diseases"][disease] = {
             "rows": rows,
@@ -422,63 +444,17 @@ def run_g1(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
         gtex_c = base_o.gtex_cache
         ov_c = base_o.overlay_cache
 
-        d_rows = []
-        for seed in seeds:
-            seed_all(seed)
-            oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-            tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
-            verify_oracle_integrity(
-                oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g1:{disease}:seed={seed}"
-            )
-            scorer = ChannelDecoupledSignedHGT(
-                in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
-                num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
-                causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
-            )
-            scorer, sm = train_base_scorer(
-                scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-                tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
-            )
-            ego_0 = make_ego_cache(oracle, cfg)
-            validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-            allowed = oracle.tr_fit
-            forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-            tr_data, va_data = build_masked_edge_replay_data(
-                oracle.obs_edges_0, ego_0, scorer, allowed,
-                tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-                node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-                forbidden_genes=forbidden_genes,
-            )
-
-            det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-            det_wm, det_val = train_cefw_world_model(det_wm, tr_data, va_data, cfg["world_model"], device)
-
-            ens_by_beta = {}
-            for b in betas:
-                ens = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-                ens, ens_val = train_cefw_ensemble(ens, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=b)
-                # Benchmark single-round rollout latency over full U_0
-                q = oracle.get_unmeasured_queries()
-                c_logits, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                t_r = time.perf_counter()
-                _, _ = score_ecsc_queries(
-                    ens, ego_0, q, oracle.cand_genes, c_logits, np.full(len(oracle.cand_genes), 0.85), 50, device,
-                    tau_seed=derive_seed(seed, "g1_bench", b),
-                )
-                if torch.cuda.is_available():
-                    torch.cuda.synchronize()
-                ens_val["rollout_sec"] = round(time.perf_counter() - t_r, 4)
-                ens_val["num_queries_bench"] = len(q)
-                ens_by_beta[str(b)] = ens_val
-                print(
-                    f"  [{disease} s={seed:4d} beta={b}] det_rmse={det_val['delta_rmse']:.4f} -> ens_rmse={ens_val['delta_rmse']:.4f} | "
-                    f"r(|err|,sig)={ens_val['err_sigma_pearson']:.4f} (rho={ens_val['err_sigma_spearman']:.4f}, ep={ens_val['err_sigma_ep_pearson']:.4f}) | "
-                    f"dR@10={ens_val['recall_at_10']:.4f} | sig_al={ens_val['sigma_al_mean']:.3f} sig_ep={ens_val['sigma_ep_mean']:.3f} | rollout={ens_val['rollout_sec']:.3f}s",
-                    flush=True,
-                )
-            d_rows.append({"seed": seed, "scorer": sm, "det_val": det_val, "ens_by_beta": ens_by_beta})
+        pr = run_multi_gpu_pool(
+            items=seeds,
+            worker_fn=_run_g1_seed,
+            shared_data={"esm2_map": esm2_map, "pkg_c": pkg_c, "gtex_c": gtex_c, "ov_c": ov_c},
+            worker_cfg={"disease": disease, "cfg": cfg, "esm2_pca_dim": args.esm2_pca_dim, "betas": betas},
+            num_gpus=num_gpus,
+            on_result=lambda _i, _s, res, _d: print("\n".join(res["summary_lines"]), flush=True),
+            _devices_override=[str(device)] if device is not None else None,
+        )
+        pool_results.append(pr)
+        d_rows = [r["row"] for r in pr.results]
 
         summary = {"det_rmse_mean": round(float(np.mean([r["det_val"]["delta_rmse"] for r in d_rows])), 4), "by_beta": {}}
         for b in betas:
@@ -899,79 +875,27 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
     gtex_c = base_o.gtex_cache
     ov_c = base_o.overlay_cache
 
-    all_seeds = {}
-    wm_audits = []
-    for si, seed in enumerate(seeds):
-        seed_all(seed)
-        oracle = base_o if seed == seeds[0] else make_oracle(disease, seed, esm2_map, args.esm2_pca_dim, pkg_c, gtex_c)
-        ego_0 = make_ego_cache(oracle, cfg)
-        scorer = ChannelDecoupledSignedHGT(
-            in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
-            num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
-            causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
-        )
-        tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
-        verify_oracle_integrity(
-            oracle, train_fit_genes=tr_fit, val_genes=tr_val, context=f"run_v4_gates.g2:{disease}:seed={seed}"
-        )
-        scorer, sm = train_base_scorer(
-            scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0,
-            tr_fit, tr_val, oracle.label_2609, cfg["base_scorer"], device,
-        )
-        ref_edges = oracle.get_full_reference_edges()
-        cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
-        cand_logits_0, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, oracle.obs_edges_0, oracle.cand_genes, device)
-        j50_0 = jaccard_topk(cand_logits_0, cand_logits_full, 50)
+    pool_res = run_multi_gpu_pool(
+        items=seeds,
+        worker_fn=_run_g2_seed,
+        shared_data={"esm2_map": esm2_map, "pkg_c": pkg_c, "gtex_c": gtex_c, "ov_c": ov_c},
+        worker_cfg={
+            "disease": disease,
+            "cfg": cfg,
+            "esm2_pca_dim": args.esm2_pca_dim,
+            "beta_nll": beta_nll,
+            "div_rho": div_rho,
+            "policies": policies,
+        },
+        num_gpus=num_gpus,
+        on_result=lambda idx, _s, res, _d: print(
+            f"  [{disease} {idx + 1:2d}/{len(seeds)} {res['summary_line']}", flush=True
+        ),
+        _devices_override=[str(device)] if device is not None else None,
+    )
 
-        validate_gene_splits(oracle.train_genes, oracle.cal_genes, oracle.cand_genes)
-        allowed = oracle.tr_fit
-        forbidden_genes = np.concatenate([oracle.cal_genes, oracle.cand_genes])
-        tr_data, va_data = build_masked_edge_replay_data(
-            oracle.obs_edges_0, ego_0, scorer, allowed,
-            tissue_range=(oracle.tissue_offset, oracle.tissue_offset + len(oracle.obs_tissues)),
-            node_ancestry=oracle.node_ancestry, device=device, seed=seed, max_pos_edges=4000, neg_null_ratio=0.30,
-            forbidden_genes=forbidden_genes,
-        )
-        det_wm = CEFWWorldModel(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        det_wm, det_val = train_cefw_world_model(det_wm, tr_data, va_data, cfg["world_model"], device)
-        ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        ens_wm, ens_val = train_cefw_ensemble(ens_wm, tr_data, va_data, cfg["world_model"], device, base_seed=seed, beta_nll=beta_nll)
-        jepa = EMAGraphJEPA(ego_dim=ego_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
-        jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_data, va_data, cfg["jepa_baseline"], device)
-        go_model = VariationalEIGProxy(ego_dim=ego_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
-        go_model = train_go_cbed_proxy(
-            go_model, tr_data, ego_0.get_ego_summaries(oracle.train_genes.tolist()),
-            oracle.label_2609[oracle.train_genes], {"lr": 0.003, "epochs": 30, "beta_kl": 0.05}, device,
-        )
-        go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
-        wm_audits.append({"seed": seed, "det_val": det_val, "ens_val": ens_val, "jepa_val": jepa_val})
-
-        seed_pol = {}
-        for pol in policies:
-            seed_pol[pol] = run_g2_episode(
-                pol, oracle, scorer, det_wm, ens_wm, jepa, go_init,
-                delta_res_std=max(det_val["delta_res_std"], 0.15),
-                cand_logits_full=cand_logits_full, cfg=cfg, disease=disease,
-                device=device, seed=seed, diversity_rho=div_rho,
-            )
-        c_ep = seed_pol["cefw_v4_ecsc_cal"]
-        m_ep = seed_pol["cefw_v4_ecsc"]
-        e_ep = seed_pol["entropy"]
-        r_ep = seed_pol["random"]
-        print(
-            f"  [{disease} {si+1:2d}/{len(seeds)} s={seed:4d}] valAUC={sm['val_auroc']:.3f} J50_0={j50_0:.3f} | "
-            f"E-CSC*={c_ep['aussc_jaccard50']:.3f} (ecsc={m_ep['aussc_jaccard50']:.3f}, ent={e_ep['aussc_jaccard50']:.3f}, rnd={r_ep['aussc_jaccard50']:.3f}, "
-            f"disc={seed_pol['cefw_v4_disc_amb']['aussc_jaccard50']:.3f}) | "
-            f"t50W={c_ep['final_top50_witness_precision']:.3f} P@50={c_ep['final_precision50_2612']:.3f} | "
-            f"dR10={ens_val['recall_at_10']:.3f}/{jepa_val['recall_at_10']:.3f} rSig={ens_val['err_sigma_pearson']:.3f} | cov={c_ep['mean_coverage']:.3f}",
-            flush=True,
-        )
-        all_seeds[str(seed)] = {
-            "scorer_metrics": sm,
-            "j50_0": round(float(j50_0), 4),
-            "oracle_summary": oracle.summary(),
-            "policies": seed_pol,
-        }
+    all_seeds = {str(seed): r["seed_result"] for seed, r in zip(seeds, pool_res.results)}
+    wm_audits = [r["wm_audit"] for r in pool_res.results]
 
     T = int(cfg["acquisition"]["rounds"])
     g_names_list = list(strata_names_for(disease).values())
