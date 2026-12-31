@@ -360,83 +360,91 @@ class TestThreeWayReplayAndWorldModelCalibrationIsolation:
         assert len(two_way) == 2
 
     def test_world_model_and_ensemble_report_strictly_on_cal_data(self):
-        oracle, scorer, ego_cache, allowed, tissue_range, device = self._build_replay_fixture()
-        tr_data, val_data, cal_data = build_masked_edge_replay_data(
-            oracle.obs_edges_0, ego_cache, scorer, allowed, tissue_range,
-            oracle.node_ancestry, device, seed=21, max_pos_edges=240,
-            neg_null_ratio=0.35, val_frac=0.20, cal_frac=0.20,
-        )
-        wm_cfg = {"lr": 0.0025, "weight_decay": 0.001, "epochs": 10, "batch_size": 64}
+        # Pin single-threaded CPU execution for strict bit-level (atol=1e-6) invariance checks:
+        # multi-threaded OpenMP backward reductions across >=4 threads can drift ~1e-4 over 10
+        # AdamW epochs even on identical cal_data inputs.
+        prev_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        try:
+            oracle, scorer, ego_cache, allowed, tissue_range, device = self._build_replay_fixture()
+            tr_data, val_data, cal_data = build_masked_edge_replay_data(
+                oracle.obs_edges_0, ego_cache, scorer, allowed, tissue_range,
+                oracle.node_ancestry, device, seed=21, max_pos_edges=240,
+                neg_null_ratio=0.35, val_frac=0.20, cal_frac=0.20,
+            )
+            wm_cfg = {"lr": 0.0025, "weight_decay": 0.001, "epochs": 10, "batch_size": 64}
 
-        # 1. Rejects reusing val_data as cal_data
-        wm_bad = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
-        with pytest.raises(ValueError, match="Replay split reuse detected"):
-            train_cefw_world_model(wm_bad, tr_data, val_data, wm_cfg, device, cal_data=val_data)
+            # 1. Rejects reusing val_data as cal_data
+            wm_bad = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
+            with pytest.raises(ValueError, match="Replay split reuse detected"):
+                train_cefw_world_model(wm_bad, tr_data, val_data, wm_cfg, device, cal_data=val_data)
 
-        # 2. Rejects overlapping edge between val_data and cal_data
-        cal_overlap = copy.deepcopy(cal_data)
-        cal_overlap["cls_src"][0] = val_data["cls_src"][0]
-        cal_overlap["cls_dst"][0] = val_data["cls_dst"][0]
-        cal_overlap["cls_rel"][0] = val_data["cls_rel"][0]
-        cal_overlap["cls_anc"][0] = val_data["cls_anc"][0]
-        with pytest.raises(ValueError, match="Replay edge overlap detected"):
-            train_cefw_world_model(wm_bad, tr_data, val_data, wm_cfg, device, cal_data=cal_overlap)
+            # 2. Rejects overlapping edge between val_data and cal_data
+            cal_overlap = copy.deepcopy(cal_data)
+            cal_overlap["cls_src"][0] = val_data["cls_src"][0]
+            cal_overlap["cls_dst"][0] = val_data["cls_dst"][0]
+            cal_overlap["cls_rel"][0] = val_data["cls_rel"][0]
+            cal_overlap["cls_anc"][0] = val_data["cls_anc"][0]
+            with pytest.raises(ValueError, match="Replay edge overlap detected"):
+                train_cefw_world_model(wm_bad, tr_data, val_data, wm_cfg, device, cal_data=cal_overlap)
 
-        # 3. Deterministic world model: returned logs match cal_data evaluation exactly
-        #    and trained weights do NOT depend on cal_data
-        torch.manual_seed(55)
-        wm1 = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
-        wm1, logs1 = train_cefw_world_model(wm1, tr_data, val_data, wm_cfg, device, cal_data=cal_data)
-        direct_cal = evaluate_cefw_world_model(wm1, cal_data, device)
-        assert logs1["eval_split"] == "cal_data"
-        for k in ("delta_res_std", "delta_rmse", "outcome_acc", "spearman_rho", "recall_at_10"):
-            assert logs1[k] == direct_cal[k]
+            # 3. Deterministic world model: returned logs match cal_data evaluation exactly
+            #    and trained weights do NOT depend on cal_data
+            torch.manual_seed(55)
+            wm1 = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
+            wm1, logs1 = train_cefw_world_model(wm1, tr_data, val_data, wm_cfg, device, cal_data=cal_data)
+            direct_cal = evaluate_cefw_world_model(wm1, cal_data, device)
+            assert logs1["eval_split"] == "cal_data"
+            for k in ("delta_res_std", "delta_rmse", "outcome_acc", "spearman_rho", "recall_at_10"):
+                assert logs1[k] == direct_cal[k]
 
-        cal_pert = copy.deepcopy(cal_data)
-        cal_pert["tr_delta_eta"] = cal_pert["tr_delta_eta"] * 3.0 + 1.5
-        torch.manual_seed(55)
-        wm2 = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
-        wm2, logs2 = train_cefw_world_model(wm2, tr_data, val_data, wm_cfg, device, cal_data=cal_pert)
-        for p1, p2 in zip(wm1.parameters(), wm2.parameters()):
-            assert torch.allclose(p1, p2, atol=1e-6), "cal_data leaked into world-model checkpoint selection!"
-        assert logs1["delta_res_std"] != logs2["delta_res_std"]
+            cal_pert = copy.deepcopy(cal_data)
+            cal_pert["tr_delta_eta"] = cal_pert["tr_delta_eta"] * 3.0 + 1.5
+            torch.manual_seed(55)
+            wm2 = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
+            wm2, logs2 = train_cefw_world_model(wm2, tr_data, val_data, wm_cfg, device, cal_data=cal_pert)
+            for p1, p2 in zip(wm1.parameters(), wm2.parameters()):
+                assert torch.allclose(p1, p2, atol=1e-6), "cal_data leaked into world-model checkpoint selection!"
+            assert logs1["delta_res_std"] != logs2["delta_res_std"]
 
-        # 4. Probabilistic ensemble: rejects overlap, selects on val_data, audits strictly on cal_data
-        ens_bad = CEFWProbabilisticEnsemble(
-            ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
-        )
-        with pytest.raises(ValueError, match="Replay split reuse detected"):
-            train_cefw_ensemble(ens_bad, tr_data, val_data, wm_cfg, device, base_seed=42, cal_data=val_data)
+            # 4. Probabilistic ensemble: rejects overlap, selects on val_data, audits strictly on cal_data
+            ens_bad = CEFWProbabilisticEnsemble(
+                ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
+            )
+            with pytest.raises(ValueError, match="Replay split reuse detected"):
+                train_cefw_ensemble(ens_bad, tr_data, val_data, wm_cfg, device, base_seed=42, cal_data=val_data)
 
-        torch.manual_seed(88)
-        ens1 = CEFWProbabilisticEnsemble(
-            ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
-        )
-        ens1, audit1 = train_cefw_ensemble(
-            ens1, tr_data, val_data, wm_cfg, device, base_seed=42, beta_nll=0.3, cal_data=cal_data,
-        )
-        direct_ens_cal = evaluate_cefw_ensemble(ens1, cal_data, device)
-        assert audit1["eval_split"] == "cal_data"
-        for k in ("delta_res_std", "err_sigma_pearson", "outcome_acc", "recall_at_10"):
-            assert audit1[k] == direct_ens_cal[k]
+            torch.manual_seed(88)
+            ens1 = CEFWProbabilisticEnsemble(
+                ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
+            )
+            ens1, audit1 = train_cefw_ensemble(
+                ens1, tr_data, val_data, wm_cfg, device, base_seed=42, beta_nll=0.3, cal_data=cal_data,
+            )
+            direct_ens_cal = evaluate_cefw_ensemble(ens1, cal_data, device)
+            assert audit1["eval_split"] == "cal_data"
+            for k in ("delta_res_std", "err_sigma_pearson", "outcome_acc", "recall_at_10"):
+                assert audit1[k] == direct_ens_cal[k]
 
-        torch.manual_seed(88)
-        ens2 = CEFWProbabilisticEnsemble(
-            ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
-        )
-        ens2, audit2 = train_cefw_ensemble(
-            ens2, tr_data, val_data, wm_cfg, device, base_seed=42, beta_nll=0.3, cal_data=cal_pert,
-        )
-        for m1, m2 in zip(ens1.members, ens2.members):
-            for p1, p2 in zip(m1.parameters(), m2.parameters()):
-                assert torch.allclose(p1, p2, atol=1e-6), "cal_data leaked into ensemble member selection!"
-        assert audit1["delta_res_std"] != audit2["delta_res_std"]
+            torch.manual_seed(88)
+            ens2 = CEFWProbabilisticEnsemble(
+                ego_dim=ego_cache.ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=3,
+            )
+            ens2, audit2 = train_cefw_ensemble(
+                ens2, tr_data, val_data, wm_cfg, device, base_seed=42, beta_nll=0.3, cal_data=cal_pert,
+            )
+            for m1, m2 in zip(ens1.members, ens2.members):
+                for p1, p2 in zip(m1.parameters(), m2.parameters()):
+                    assert torch.allclose(p1, p2, atol=1e-6), "cal_data leaked into ensemble member selection!"
+            assert audit1["delta_res_std"] != audit2["delta_res_std"]
 
-        # 5. Backward-compatible defaults (cal_data=None) continue to work for legacy scripts
-        wm_legacy = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
-        _, legacy_logs = train_cefw_world_model(wm_legacy, tr_data, val_data, wm_cfg, device)
-        assert legacy_logs["eval_split"] == "val_data"
-        assert "delta_res_std" in legacy_logs
+            # 5. Backward-compatible defaults (cal_data=None) continue to work for legacy scripts
+            wm_legacy = CEFWWorldModel(ego_dim=ego_cache.ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=3)
+            _, legacy_logs = train_cefw_world_model(wm_legacy, tr_data, val_data, wm_cfg, device)
+            assert legacy_logs["eval_split"] == "val_data"
+            assert "delta_res_std" in legacy_logs
+        finally:
+            torch.set_num_threads(prev_threads)
 
 
 class TestRunnerScriptsSplitWiring:
