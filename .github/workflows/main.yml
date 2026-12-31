@@ -8,15 +8,40 @@ on:
         required: false
         default: "scripts/run_stage1_sanity.py"
         type: string
+      script_args:
+        description: "Optional extra CLI arguments passed to the target script"
+        required: false
+        default: ""
+        type: string
+      git_ref:
+        description: "Optional git ref or commit SHA to run inside Kaggle (defaults to current commit SHA)"
+        required: false
+        default: ""
+        type: string
       kernel_title:
-        description: "Title of the Kaggle kernel"
+        description: "Display title of the Kaggle kernel"
         required: false
         default: "CEFW GPU Benchmark"
+        type: string
+      kernel_slug:
+        description: "Optional Kaggle kernel slug (lowercase letters, digits, hyphens; derived from title if blank)"
+        required: false
+        default: ""
+        type: string
+      machine_shape:
+        description: "Kaggle accelerator/machine shape (default: NvidiaTeslaT4X2 for Dual-T4; also supports NvidiaTeslaT4, NvidiaTeslaP100, NvidiaL4X1, cpu)"
+        required: false
+        default: "NvidiaTeslaT4X2"
         type: string
       sleep_time:
         description: "Seconds to wait between Kaggle kernel status checks"
         required: false
         default: "30"
+        type: string
+      timeout_minutes:
+        description: "Maximum minutes to wait for Kaggle kernel completion"
+        required: false
+        default: "45"
         type: string
 
 permissions:
@@ -25,70 +50,92 @@ permissions:
 jobs:
   kaggle-benchmark:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Pre-flight check for Kaggle secrets and inputs
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Pre-flight validate Kaggle secrets and inputs
+        id: validate
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
-          TARGET_SCRIPT: ${{ inputs.script || 'scripts/run_stage1_sanity.py' }}
-          SLEEP_TIME: ${{ inputs.sleep_time || '30' }}
+          INPUT_SCRIPT: ${{ inputs.script }}
+          INPUT_SCRIPT_ARGS: ${{ inputs.script_args }}
+          INPUT_GIT_REF: ${{ inputs.git_ref }}
+          INPUT_KERNEL_TITLE: ${{ inputs.kernel_title }}
+          INPUT_KERNEL_SLUG: ${{ inputs.kernel_slug }}
+          INPUT_MACHINE_SHAPE: ${{ inputs.machine_shape }}
+          INPUT_SLEEP_TIME: ${{ inputs.sleep_time }}
+          INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
         run: |
-          missing=0
-          if [ -z "$KAGGLE_USERNAME" ]; then
-            echo "::error::Missing required secret KAGGLE_USERNAME. Please add KAGGLE_USERNAME and KAGGLE_KEY in GitHub Repository Settings -> Secrets and variables -> Actions."
-            missing=1
-          fi
-          if [ -z "$KAGGLE_KEY" ]; then
-            echo "::error::Missing required secret KAGGLE_KEY. Please add KAGGLE_USERNAME and KAGGLE_KEY in GitHub Repository Settings -> Secrets and variables -> Actions."
-            missing=1
-          fi
-          if [ "$missing" -ne 0 ]; then
-            exit 1
-          fi
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py validate --repo-root .
 
-          if [[ ! "$TARGET_SCRIPT" =~ ^scripts/[A-Za-z0-9_/-]+\.py$ ]] || [[ "$TARGET_SCRIPT" == *".."* ]]; then
-            echo "::error::Invalid script input '$TARGET_SCRIPT'. Provide a relative path under cefw_act/scripts/ (e.g., scripts/run_stage1_sanity.py)."
-            exit 1
-          fi
-          if [ ! -f "cefw_act/$TARGET_SCRIPT" ]; then
-            echo "::error::Target script not found at cefw_act/$TARGET_SCRIPT."
-            exit 1
-          fi
-          if [[ ! "$SLEEP_TIME" =~ ^[1-9][0-9]*$ ]]; then
-            echo "::error::Invalid sleep_time '$SLEEP_TIME'. Must be a positive integer."
-            exit 1
-          fi
+      - name: Install Kaggle CLI
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install --upgrade kaggle
 
-          echo "Pre-flight checks passed. Target script: cefw_act/$TARGET_SCRIPT"
+      - name: Prepare Kaggle kernel bundle
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KERNEL_SLUG: ${{ steps.validate.outputs.kernel_slug }}
+          KERNEL_TITLE: ${{ steps.validate.outputs.kernel_title }}
+          TARGET_REPOSITORY: ${{ steps.validate.outputs.repository }}
+          TARGET_GIT_REF: ${{ steps.validate.outputs.git_ref }}
+          TARGET_SCRIPT: ${{ steps.validate.outputs.script }}
+          SCRIPT_ARGS_JSON: ${{ steps.validate.outputs.script_args_json }}
+          MACHINE_SHAPE: ${{ steps.validate.outputs.machine_shape }}
+        run: |
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py prepare --staging-dir /tmp/kaggle_kernel_bundle
 
-      - name: Run CEFW benchmark on Kaggle GPU
-        uses: KevKibe/kaggle-script-action@v1.0.5
+      - name: Push Kaggle kernel
+        id: push
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+        run: |
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py push --staging-dir /tmp/kaggle_kernel_bundle
+
+      - name: Poll Kaggle kernel until completion
+        id: poll
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KERNEL_ID: ${{ steps.push.outputs.kernel_id }}
+          SLEEP_TIME: ${{ steps.validate.outputs.sleep_time }}
+          TIMEOUT_MINUTES: ${{ steps.validate.outputs.timeout_minutes }}
+        run: |
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py poll
+
+      - name: Download Kaggle kernel outputs
+        id: download
+        if: always() && steps.push.outcome == 'success'
+        continue-on-error: true
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          KERNEL_ID: ${{ steps.push.outputs.kernel_id }}
+        run: |
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py download --out-dir /tmp/kaggle_kernel_output
+
+      - name: Upload Kaggle benchmark artifacts
+        if: always() && steps.push.outcome == 'success'
+        uses: actions/upload-artifact@v4
         with:
-          username: ${{ secrets.KAGGLE_USERNAME }}
-          key: ${{ secrets.KAGGLE_KEY }}
-          title: ${{ inputs.kernel_title || 'CEFW GPU Benchmark' }}
-          working_subdir: cefw_act
-          enable_gpu: true
-          enable_tpu: false
-          enable_internet: true
-          sleep_time: ${{ inputs.sleep_time || '30' }}
-          custom_script: |
-            import os
-            import subprocess
-            import sys
-            import torch
+          name: kaggle-benchmark-${{ steps.validate.outputs.kernel_slug }}-${{ github.run_id }}
+          path: /tmp/kaggle_kernel_output
+          if-no-files-found: warn
+          retention-days: 14
 
-            print(
-                "CUDA available:",
-                torch.cuda.is_available(),
-                torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
-            )
-            repo_root = os.path.abspath("..")
-            env = dict(os.environ, PYTHONPATH=repo_root)
-            script = "${{ inputs.script || 'scripts/run_stage1_sanity.py' }}"
-            print(f"Running {script} from {os.getcwd()} (PYTHONPATH={repo_root})")
-            subprocess.run([sys.executable, script], env=env, check=True)
+      - name: Verify benchmark metrics and publish summary
+        if: always() && steps.push.outcome == 'success'
+        env:
+          POLL_OUTCOME: ${{ steps.poll.outcome }}
+        run: |
+          python3 cefw_act/scripts/kaggle_benchmark_workflow.py verify --out-dir /tmp/kaggle_kernel_output

@@ -1,0 +1,452 @@
+"""Unit tests for GitHub Actions workflows and Kaggle benchmark workflow helpers."""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+from pathlib import Path
+from typing import Any, Dict, List
+
+import pytest
+import yaml
+
+from cefw_act.scripts import kaggle_benchmark_workflow as kbw
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+MAIN_WORKFLOW_PATH = WORKFLOWS_DIR / "main.yml"
+STITCH_WORKFLOW_PATH = WORKFLOWS_DIR / "auto-approve-stitch-pr.yml"
+
+
+def _load_yaml(path: Path) -> Dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), f"{path} did not parse to a YAML mapping"
+    return data
+
+
+def _get_on_block(workflow: Dict[str, Any]) -> Dict[str, Any]:
+    # PyYAML 1.1 parses unquoted `on:` as boolean True
+    if "on" in workflow:
+        return workflow["on"]
+    if True in workflow:
+        return workflow[True]
+    raise AssertionError("Workflow is missing top-level 'on' trigger block")
+
+
+def _iter_run_blocks(workflow: Dict[str, Any]) -> List[str]:
+    runs: List[str] = []
+    for job in (workflow.get("jobs") or {}).values():
+        for step in job.get("steps") or []:
+            if "run" in step:
+                runs.append(str(step["run"]))
+    return runs
+
+
+# ---------------------------------------------------------------------------
+# 1. .github/workflows/main.yml validation
+# ---------------------------------------------------------------------------
+
+
+def test_main_workflow_yaml_structure_permissions_and_inputs():
+    wf = _load_yaml(MAIN_WORKFLOW_PATH)
+    on_block = _get_on_block(wf)
+
+    assert "workflow_dispatch" in on_block
+    inputs = on_block["workflow_dispatch"]["inputs"]
+    for key in (
+        "script",
+        "script_args",
+        "git_ref",
+        "kernel_title",
+        "kernel_slug",
+        "machine_shape",
+        "sleep_time",
+        "timeout_minutes",
+    ):
+        assert key in inputs, f"Missing workflow_dispatch input {key!r}"
+
+    assert inputs["script"]["default"] == "scripts/run_stage1_sanity.py"
+    assert inputs["machine_shape"]["default"] == "NvidiaTeslaT4X2"
+    assert wf.get("permissions") == {"contents": "read"}
+
+
+def test_main_workflow_steps_and_no_unsafe_interpolation():
+    raw_text = MAIN_WORKFLOW_PATH.read_text(encoding="utf-8")
+    wf = _load_yaml(MAIN_WORKFLOW_PATH)
+
+    assert "KevKibe/kaggle-script-action" not in raw_text
+
+    # No direct ${{ inputs.* }} interpolation inside run: shell scripts
+    for run_script in _iter_run_blocks(wf):
+        assert "${{ inputs." not in run_script, (
+            f"Unsafe direct inputs interpolation in run block: {run_script}"
+        )
+        assert "${{ secrets." not in run_script, (
+            f"Unsafe direct secrets interpolation in run block: {run_script}"
+        )
+
+    steps = wf["jobs"]["kaggle-benchmark"]["steps"]
+    uses_list = [s.get("uses", "") for s in steps]
+    runs_joined = "\n".join(_iter_run_blocks(wf))
+
+    assert any(u.startswith("actions/upload-artifact@v4") for u in uses_list)
+    for subcmd in ("validate", "prepare", "push", "poll", "download", "verify"):
+        assert f"kaggle_benchmark_workflow.py {subcmd}" in runs_joined
+
+
+# ---------------------------------------------------------------------------
+# 2. .github/workflows/auto-approve-stitch-pr.yml validation
+# ---------------------------------------------------------------------------
+
+
+def test_auto_approve_stitch_pr_workflow_structure_and_guards():
+    wf = _load_yaml(STITCH_WORKFLOW_PATH)
+    on_block = _get_on_block(wf)
+
+    assert "pull_request" in on_block
+    pr_types = set(on_block["pull_request"]["types"])
+    assert {"opened", "reopened", "synchronize", "ready_for_review"} <= pr_types
+
+    # Permissions must include both contents: write and pull-requests: write
+    perms = wf.get("permissions")
+    assert perms == {"contents": "write", "pull-requests": "write"}
+
+    # Concurrency configured per PR to prevent noisy races on synchronize
+    conc = wf.get("concurrency")
+    assert isinstance(conc, dict)
+    assert "github.event.pull_request.number" in str(conc.get("group", ""))
+    assert conc.get("cancel-in-progress") is True
+
+    jobs = wf.get("jobs") or {}
+    assert len(jobs) == 1
+    job = next(iter(jobs.values()))
+    job_if = str(job.get("if", ""))
+    assert "google-labs-stitch[bot]" in job_if
+    assert "!github.event.pull_request.draft" in job_if
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in job_if
+
+    step = job["steps"][0]
+    env = step.get("env") or {}
+    assert env.get("GH_TOKEN") == "${{ secrets.GH_TOKEN || github.token }}"
+    assert env.get("PR_URL") == "${{ github.event.pull_request.html_url }}"
+
+    run_script = str(step.get("run", ""))
+    assert "${{" not in run_script, "Avoid direct expression interpolation in run script"
+    assert 'gh pr review "$PR_URL" --approve' in run_script
+    assert 'gh pr merge "$PR_URL" --auto --squash --delete-branch' in run_script
+    assert 'gh pr checks "$PR_URL" --watch' in run_script
+    assert 'gh pr merge "$PR_URL" --squash --delete-branch' in run_script
+    assert "autoMergeRequest" in run_script
+    assert "MERGED" in run_script
+
+
+# ---------------------------------------------------------------------------
+# 3. cefw_act/scripts/kaggle_benchmark_workflow.py unit tests
+# ---------------------------------------------------------------------------
+
+
+def test_validate_inputs_happy_path_and_aliases():
+    cfg = kbw.validate_inputs(
+        kaggle_username="testuser",
+        kaggle_key="secret-key",
+        script="scripts/run_stage1_sanity.py",
+        script_args="--num-gpus 2 --tag fast",
+        git_ref="",
+        default_git_ref="0123456789abcdef0123456789abcdef01234567",
+        kernel_title="CEFW Dual T4 Benchmark",
+        kernel_slug="",
+        machine_shape="dual-t4",
+        sleep_time="20",
+        timeout_minutes="60",
+        repo="kishoreafk/CEFW",
+        repo_root=REPO_ROOT,
+    )
+    assert cfg["script"] == "scripts/run_stage1_sanity.py"
+    assert cfg["script_args"] == ["--num-gpus", "2", "--tag", "fast"]
+    assert cfg["git_ref"] == "0123456789abcdef0123456789abcdef01234567"
+    assert cfg["kernel_slug"] == "cefw-dual-t4-benchmark"
+    assert cfg["kernel_id"] == "testuser/cefw-dual-t4-benchmark"
+    assert cfg["machine_shape"] == "NvidiaTeslaT4X2"
+    assert cfg["enable_gpu"] is True
+    assert cfg["sleep_time"] == 20
+    assert cfg["timeout_minutes"] == 60
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"kaggle_username": ""}, "KAGGLE_USERNAME"),
+        ({"kaggle_key": ""}, "KAGGLE_KEY"),
+        ({"script": "../evil.py"}, "Invalid script"),
+        ({"script": "scripts/does_not_exist_xyz.py"}, "not found"),
+        ({"script_args": "--flag $(whoami)"}, "Unsafe character"),
+        ({"script_args": "--flag; rm -rf /"}, "Unsafe character"),
+        ({"git_ref": "main..evil"}, "Invalid git_ref"),
+        ({"git_ref": "--upload-pack=evil"}, "Invalid git_ref"),
+        ({"kernel_slug": "UPPER_BAD"}, "Invalid kernel_slug"),
+        ({"sleep_time": "0"}, "Invalid sleep_time"),
+        ({"timeout_minutes": "-5"}, "Invalid timeout_minutes"),
+    ],
+)
+def test_validate_inputs_rejects_invalid_and_unsafe_values(overrides, match):
+    base = dict(
+        kaggle_username="testuser",
+        kaggle_key="secret-key",
+        script="scripts/run_stage1_sanity.py",
+        script_args="",
+        git_ref="abcdef123456",
+        default_git_ref="abcdef123456",
+        kernel_title="CEFW GPU Benchmark",
+        kernel_slug="",
+        machine_shape="NvidiaTeslaT4X2",
+        sleep_time="30",
+        timeout_minutes="45",
+        repo="kishoreafk/CEFW",
+        repo_root=REPO_ROOT,
+    )
+    base.update(overrides)
+    with pytest.raises(ValueError, match=match):
+        kbw.validate_inputs(**base)
+
+
+def test_prepare_kernel_bundle_metadata_and_valid_runner_ast(tmp_path: Path):
+    meta_path, runner_path = kbw.prepare_kernel_bundle(
+        tmp_path,
+        kaggle_username="alice",
+        kernel_slug="cefw-stage1",
+        kernel_title="CEFW Stage 1",
+        repository="kishoreafk/CEFW",
+        git_ref="deadbeef1234",
+        script="scripts/run_stage1_sanity.py",
+        script_args=["--seed", "42"],
+        machine_shape="NvidiaTeslaT4X2",
+    )
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["id"] == "alice/cefw-stage1"
+    assert meta["title"] == "CEFW Stage 1"
+    assert meta["code_file"] == kbw.RUNNER_FILENAME
+    assert meta["enable_gpu"] is True
+    assert meta["enable_internet"] is True
+    assert meta["machine_shape"] == "NvidiaTeslaT4X2"
+
+    runner_src = runner_path.read_text(encoding="utf-8")
+    # Must be syntactically valid Python
+    ast.parse(runner_src)
+    assert "torch.cuda.device_count()" in runner_src
+    assert "deadbeef1234" in runner_src
+    assert "scripts/run_stage1_sanity.py" in runner_src
+
+    # CPU mode disables GPU and omits machine_shape
+    cpu_meta = kbw.build_kernel_metadata(
+        kaggle_username="alice",
+        kernel_slug="cefw-cpu",
+        kernel_title="CEFW CPU",
+        machine_shape="cpu",
+    )
+    assert cpu_meta["enable_gpu"] is False
+    assert "machine_shape" not in cpu_meta
+
+
+def test_push_kernel_retries_without_machine_shape_on_cli_rejection(tmp_path: Path):
+    meta_path, _ = kbw.prepare_kernel_bundle(
+        tmp_path,
+        kaggle_username="alice",
+        kernel_slug="cefw-stage1",
+        kernel_title="CEFW Stage 1",
+        repository="kishoreafk/CEFW",
+        git_ref="deadbeef1234",
+        script="scripts/run_stage1_sanity.py",
+        machine_shape="NvidiaTeslaT4X2",
+    )
+
+    calls: List[Dict[str, Any]] = []
+
+    def fake_run(cmd, capture_output=True, text=True, check=False):
+        current_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        calls.append({"cmd": cmd, "has_machine_shape": "machine_shape" in current_meta})
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd, 1, stdout="", stderr="400 Bad Request: unknown field machine_shape"
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="Kernel version 1 successfully pushed. Please check progress at https://www.kaggle.com/code/alice/cefw-stage1",
+            stderr="",
+        )
+
+    kernel_id = kbw.push_kernel(tmp_path, run_cmd=fake_run)
+    assert kernel_id == "alice/cefw-stage1"
+    assert len(calls) == 2
+    assert calls[0]["has_machine_shape"] is True
+    assert calls[1]["has_machine_shape"] is False
+    final_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert final_meta["enable_gpu"] is True
+    assert "machine_shape" not in final_meta
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ('alice/cefw has status "queued"', "queued"),
+        ('alice/cefw has status "running"', "running"),
+        ('alice/cefw has status "complete"', "complete"),
+        ('alice/cefw has status "KernelWorkerStatus.COMPLETE"', "complete"),
+        ('alice/cefw has status "error"', "error"),
+        ('alice/cefw has status "cancelAcknowledged"', "cancelled"),
+        ('alice/cefw has status "KernelWorkerStatus.CANCEL_ACKNOWLEDGED"', "cancelled"),
+    ],
+)
+def test_parse_kernel_status(raw, expected):
+    assert kbw.parse_kernel_status(raw) == expected
+
+
+def test_poll_kernel_transitions_and_error_handling():
+    states = iter(
+        [
+            subprocess.CompletedProcess([], 0, stdout='alice/k has status "queued"', stderr=""),
+            subprocess.CompletedProcess([], 0, stdout='alice/k has status "running"', stderr=""),
+            subprocess.CompletedProcess([], 0, stdout='alice/k has status "complete"', stderr=""),
+        ]
+    )
+    slept: List[float] = []
+    clock = [0.0]
+
+    def fake_sleep(sec: float) -> None:
+        slept.append(sec)
+        clock[0] += sec
+
+    res = kbw.poll_kernel(
+        "alice/k",
+        sleep_time=10,
+        timeout_minutes=5,
+        run_cmd=lambda *a, **kw: next(states),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    assert res == "complete"
+    assert slept == [10, 10]
+
+    # Error state raises RuntimeError
+    with pytest.raises(RuntimeError, match="ERROR state"):
+        kbw.poll_kernel(
+            "alice/k",
+            sleep_time=5,
+            timeout_minutes=5,
+            run_cmd=lambda *a, **kw: subprocess.CompletedProcess(
+                [], 0, stdout='alice/k has status "error"', stderr=""
+            ),
+            sleep_fn=lambda _: None,
+            monotonic_fn=lambda: 0.0,
+        )
+
+    # Cancelled state raises RuntimeError
+    with pytest.raises(RuntimeError, match="cancelled"):
+        kbw.poll_kernel(
+            "alice/k",
+            sleep_time=5,
+            timeout_minutes=5,
+            run_cmd=lambda *a, **kw: subprocess.CompletedProcess(
+                [], 0, stdout='alice/k has status "cancelAcknowledged"', stderr=""
+            ),
+            sleep_fn=lambda _: None,
+            monotonic_fn=lambda: 0.0,
+        )
+
+    # Timeout raises TimeoutError
+    t_now = [0.0]
+
+    def advance_sleep(sec: float) -> None:
+        t_now[0] += sec
+
+    with pytest.raises(TimeoutError, match="Timed out"):
+        kbw.poll_kernel(
+            "alice/k",
+            sleep_time=60,
+            timeout_minutes=1,
+            run_cmd=lambda *a, **kw: subprocess.CompletedProcess(
+                [], 0, stdout='alice/k has status "running"', stderr=""
+            ),
+            sleep_fn=advance_sleep,
+            monotonic_fn=lambda: t_now[0],
+        )
+
+
+def test_verify_outputs_pass_and_summary(tmp_path: Path):
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    summary = tmp_path / "summary.md"
+
+    metrics = {
+        "status": "PASS",
+        "exit_code": 0,
+        "error": "",
+        "script": "scripts/run_stage1_sanity.py",
+        "git_ref": "abcdef123456",
+        "resolved_commit": "abcdef1234567890",
+        "duration_sec": 12.34,
+        "gpu_topology": {
+            "cuda_available": True,
+            "device_count": 2,
+            "expected_machine_shape": "NvidiaTeslaT4X2",
+            "devices": [
+                {"index": 0, "name": "Tesla T4", "total_memory_gb": 15.0},
+                {"index": 1, "name": "Tesla T4", "total_memory_gb": 15.0},
+            ],
+        },
+        "reports": {
+            "stage1_verdict.json": {
+                "status": "PASS",
+                "metrics": {"rollout_2000_cold_sec": 0.42, "val_effective_rank": 31.5},
+            }
+        },
+    }
+    (out_dir / kbw.METRICS_FILENAME).write_text(json.dumps(metrics), encoding="utf-8")
+
+    ok, errors, _ = kbw.verify_outputs(out_dir, summary_path=summary)
+    assert ok is True
+    assert errors == []
+    md = summary.read_text(encoding="utf-8")
+    assert "PASS" in md
+    assert "Tesla T4" in md
+    assert "stage1_verdict.json" in md
+
+
+def test_verify_outputs_rejects_nan_fail_and_missing(tmp_path: Path):
+    # 1. Missing files
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    ok, errors, _ = kbw.verify_outputs(empty_dir)
+    assert ok is False
+    assert any("Missing expected structured metrics file" in e for e in errors)
+
+    # 2. NaN metric value
+    nan_dir = tmp_path / "nan"
+    nan_dir.mkdir()
+    (nan_dir / kbw.METRICS_FILENAME).write_text(
+        '{"status": "PASS", "exit_code": 0, "duration_sec": 1.0, "reports": {"r.json": {"val": NaN}}}',
+        encoding="utf-8",
+    )
+    ok, errors, _ = kbw.verify_outputs(nan_dir)
+    assert ok is False
+    assert any("Non-finite values" in e for e in errors)
+
+    # 3. Report status FAIL
+    fail_dir = tmp_path / "fail"
+    fail_dir.mkdir()
+    (fail_dir / kbw.METRICS_FILENAME).write_text(
+        json.dumps(
+            {
+                "status": "PASS",
+                "exit_code": 0,
+                "duration_sec": 2.0,
+                "reports": {"stage1_verdict.json": {"status": "FAIL", "metrics": {"x": 1.0}}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok, errors, _ = kbw.verify_outputs(fail_dir)
+    assert ok is False
+    assert any("status=FAIL" in e for e in errors)
