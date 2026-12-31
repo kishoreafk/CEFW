@@ -108,9 +108,9 @@ def test_auto_approve_stitch_pr_workflow_structure_and_guards():
     pr_types = set(on_block["pull_request"]["types"])
     assert {"opened", "reopened", "synchronize", "ready_for_review"} <= pr_types
 
-    # Permissions must include both contents: write and pull-requests: write
+    # Permissions must include contents: write, pull-requests: write, and checks: read
     perms = wf.get("permissions")
-    assert perms == {"contents": "write", "pull-requests": "write"}
+    assert perms == {"contents": "write", "pull-requests": "write", "checks": "read"}
 
     # Concurrency configured per PR to prevent noisy races on synchronize
     conc = wf.get("concurrency")
@@ -130,15 +130,230 @@ def test_auto_approve_stitch_pr_workflow_structure_and_guards():
     env = step.get("env") or {}
     assert env.get("GH_TOKEN") == "${{ secrets.GH_TOKEN || github.token }}"
     assert env.get("PR_URL") == "${{ github.event.pull_request.html_url }}"
+    assert env.get("HEAD_SHA") == "${{ github.event.pull_request.head.sha }}"
+    assert env.get("CURRENT_JOB") == "${{ github.job }}"
 
     run_script = str(step.get("run", ""))
     assert "${{" not in run_script, "Avoid direct expression interpolation in run script"
     assert 'gh pr review "$PR_URL" --approve' in run_script
     assert 'gh pr merge "$PR_URL" --auto --squash --delete-branch' in run_script
-    assert 'gh pr checks "$PR_URL" --watch' in run_script
     assert 'gh pr merge "$PR_URL" --squash --delete-branch' in run_script
+
+    # Must NOT deadlock by calling `gh pr checks ... --watch` on itself
+    assert "gh pr checks" not in run_script
+    assert "--watch" not in run_script
+
+    # Must poll commit check-runs and exclude the current job (approve-and-merge / approve)
+    assert "check-runs" in run_script
+    assert "approve-and-merge" in run_script
+    assert '"approve"' in run_script
+    for failing_conclusion in (
+        "failure",
+        "timed_out",
+        "cancelled",
+        "action_required",
+        "startup_failure",
+    ):
+        assert failing_conclusion in run_script
+    for passing_conclusion in ("success", "neutral", "skipped"):
+        assert passing_conclusion in run_script
     assert "autoMergeRequest" in run_script
     assert "MERGED" in run_script
+    assert "CLOSED" in run_script
+
+
+def _run_stitch_workflow_script(
+    tmp_path: Path,
+    *,
+    check_run_responses: List[Dict[str, Any]],
+    pr_state: str = "OPEN",
+    auto_merge_enabled_on_poll: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], List[str]]:
+    """Execute the bash script from auto-approve-stitch-pr.yml with a mocked `gh` CLI."""
+    import os
+    import shutil
+    import stat
+
+    if not shutil.which("bash") or not shutil.which("jq"):
+        pytest.skip("bash and jq are required to execute the workflow shell script")
+
+    wf = _load_yaml(STITCH_WORKFLOW_PATH)
+    run_script = str(wf["jobs"]["approve-and-merge"]["steps"][0]["run"])
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log_file = tmp_path / "gh_calls.log"
+    state_file = tmp_path / "poll_idx.txt"
+    responses_file = tmp_path / "responses.json"
+    responses_file.write_text(json.dumps(check_run_responses), encoding="utf-8")
+    state_file.write_text("0", encoding="utf-8")
+
+    fake_gh = bin_dir / "gh"
+    fake_gh.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log_file = Path({str(log_file)!r})
+state_file = Path({str(state_file)!r})
+responses_file = Path({str(responses_file)!r})
+
+with log_file.open("a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+if args[:2] == ["pr", "view"]:
+    if "state" in args:
+        idx = int(state_file.read_text(encoding="utf-8").strip())
+        if idx > 0 and {pr_state!r} != "OPEN":
+            print({pr_state!r})
+        else:
+            print("OPEN")
+        sys.exit(0)
+    if "autoMergeRequest" in args:
+        idx = int(state_file.read_text(encoding="utf-8").strip())
+        if idx > 0 and {auto_merge_enabled_on_poll!r}:
+            print("true")
+        else:
+            print("false")
+        sys.exit(0)
+
+if args[:2] == ["pr", "review"]:
+    print("Approved")
+    sys.exit(0)
+
+if args[:2] == ["pr", "merge"]:
+    if "--auto" in args:
+        print("Auto-merge is not allowed for this repository", file=sys.stderr)
+        sys.exit(1)
+    print("Merged")
+    sys.exit(0)
+
+if args[:1] == ["api"]:
+    responses = json.loads(responses_file.read_text(encoding="utf-8"))
+    idx = int(state_file.read_text(encoding="utf-8").strip())
+    resp = responses[min(idx, len(responses) - 1)]
+    state_file.write_text(str(idx + 1), encoding="utf-8")
+    print(json.dumps(resp))
+    sys.exit(0)
+
+print(f"Unexpected gh invocation: {{args}}", file=sys.stderr)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IEXEC)
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}:{env.get('PATH', '')}",
+            "GH_TOKEN": "test-token",
+            "PR_URL": "https://github.com/kishoreafk/CEFW/pull/42",
+            "HEAD_SHA": "deadbeef1234567890",
+            "GITHUB_REPOSITORY": "kishoreafk/CEFW",
+            "CURRENT_JOB": "approve-and-merge",
+            "POLL_INTERVAL_SECONDS": "1",
+            "INITIAL_GRACE_SECONDS": "1",
+            "MAX_WAIT_SECONDS": "5",
+        }
+    )
+
+    proc = subprocess.run(
+        ["bash", "-c", run_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    calls = (
+        log_file.read_text(encoding="utf-8").splitlines()
+        if log_file.exists()
+        else []
+    )
+    return proc, calls
+
+
+def test_auto_approve_fallback_excludes_self_and_merges_when_other_checks_pass(
+    tmp_path: Path,
+):
+    proc, calls = _run_stitch_workflow_script(
+        tmp_path,
+        check_run_responses=[
+            {
+                "check_runs": [
+                    {"name": "approve-and-merge", "status": "in_progress", "conclusion": None},
+                    {"name": "pytest", "status": "in_progress", "conclusion": None},
+                ]
+            },
+            {
+                "check_runs": [
+                    {"name": "approve-and-merge", "status": "in_progress", "conclusion": None},
+                    {"name": "pytest", "status": "completed", "conclusion": "success"},
+                ]
+            },
+        ],
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert any("pr review" in c and "--approve" in c for c in calls)
+    assert any("pr merge" in c and "--auto" in c for c in calls)
+    assert any("pr merge" in c and "--auto" not in c and "--squash" in c for c in calls)
+
+
+def test_auto_approve_fallback_exits_nonzero_on_failed_other_check(tmp_path: Path):
+    proc, calls = _run_stitch_workflow_script(
+        tmp_path,
+        check_run_responses=[
+            {
+                "check_runs": [
+                    {"name": "approve-and-merge", "status": "in_progress", "conclusion": None},
+                    {"name": "pytest", "status": "completed", "conclusion": "failure"},
+                ]
+            }
+        ],
+    )
+    assert proc.returncode != 0
+    assert "pytest=failure" in proc.stdout
+    assert not any("pr merge" in c and "--auto" not in c for c in calls)
+
+
+def test_auto_approve_fallback_merges_after_grace_period_when_only_self_check_exists(
+    tmp_path: Path,
+):
+    proc, calls = _run_stitch_workflow_script(
+        tmp_path,
+        check_run_responses=[
+            {
+                "check_runs": [
+                    {"name": "approve-and-merge", "status": "in_progress", "conclusion": None},
+                    {"name": "approve", "status": "in_progress", "conclusion": None},
+                ]
+            }
+        ],
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert "grace period" in proc.stdout
+    assert any("pr merge" in c and "--auto" not in c and "--squash" in c for c in calls)
+
+
+def test_auto_approve_fallback_exits_cleanly_if_pr_merged_during_polling(
+    tmp_path: Path,
+):
+    proc, calls = _run_stitch_workflow_script(
+        tmp_path,
+        check_run_responses=[
+            {
+                "check_runs": [
+                    {"name": "approve-and-merge", "status": "in_progress", "conclusion": None},
+                    {"name": "pytest", "status": "in_progress", "conclusion": None},
+                ]
+            }
+        ],
+        pr_state="MERGED",
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}\nstdout={proc.stdout}"
+    assert not any("pr merge" in c and "--auto" not in c for c in calls)
 
 
 # ---------------------------------------------------------------------------

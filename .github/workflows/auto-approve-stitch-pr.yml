@@ -11,6 +11,7 @@ concurrency:
 permissions:
   contents: write
   pull-requests: write
+  checks: read
 
 jobs:
   approve-and-merge:
@@ -25,6 +26,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GH_TOKEN || github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CURRENT_JOB: ${{ github.job }}
         run: |
           set -euo pipefail
 
@@ -34,6 +37,19 @@ jobs:
 
           has_auto_merge() {
             gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null'
+          }
+
+          exit_if_pr_handled() {
+            local current_state
+            current_state="$(get_pr_state)"
+            if [ "$current_state" = "MERGED" ] || [ "$current_state" = "CLOSED" ]; then
+              echo "PR is already in state '$current_state'; nothing to do."
+              exit 0
+            fi
+            if [ "$(has_auto_merge)" = "true" ]; then
+              echo "Auto-merge is already enabled on $PR_URL."
+              exit 0
+            fi
           }
 
           state="$(get_pr_state)"
@@ -63,40 +79,102 @@ jobs:
 
           echo "Auto-merge request returned exit $auto_merge_rc: $auto_merge_out"
 
-          # Handle benign races (PR already merged or auto-merge enabled concurrently)
-          state="$(get_pr_state)"
-          if [ "$state" = "MERGED" ]; then
-            echo "PR is already merged."
-            exit 0
-          fi
-          if [ "$(has_auto_merge)" = "true" ]; then
-            echo "Auto-merge is already enabled on $PR_URL."
-            exit 0
-          fi
+          # Handle benign races (PR already merged/closed or auto-merge enabled concurrently)
+          exit_if_pr_handled
 
-          # Fallback when repository auto-merge is disabled or PR is already clean/mergeable:
-          # wait for checks to finish, then squash-merge directly.
-          echo "Falling back to waiting for PR checks and merging directly..."
-          set +e
-          checks_out="$(gh pr checks "$PR_URL" --watch 2>&1)"
-          checks_rc=$?
-          set -e
-          echo "$checks_out"
+          # Fallback when repository auto-merge is disabled or no required checks block immediate merge:
+          # poll commit check runs in a bounded loop, excluding this job (approve-and-merge / approve)
+          # so the workflow never deadlocks waiting on itself.
+          echo "Falling back to polling commit check runs (excluding current job) before direct merge..."
+          POLL_INTERVAL="${POLL_INTERVAL_SECONDS:-10}"
+          GRACE_PERIOD="${INITIAL_GRACE_SECONDS:-15}"
+          MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-600}"
+          start_ts="$(date +%s)"
 
-          if [ "$checks_rc" -ne 0 ]; then
-            if echo "$checks_out" | grep -qi "no checks reported"; then
-              echo "No status checks reported on PR; proceeding to merge."
-            else
-              echo "::error::PR checks did not pass (exit $checks_rc); skipping merge."
-              exit "$checks_rc"
+          while true; do
+            exit_if_pr_handled
+
+            check_runs_json="$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs?filter=latest&per_page=100" \
+                | jq -s '[.[].check_runs[]?]'
+            )"
+
+            eval_json="$(
+              printf '%s' "$check_runs_json" | jq -c --arg current_job "${CURRENT_JOB:-approve-and-merge}" '
+                [ .[] | select(.name != "approve-and-merge" and .name != "approve" and .name != $current_job) ] as $other
+                | ($other | map(select(.status == "completed" and (.conclusion | IN("failure", "timed_out", "cancelled", "action_required", "startup_failure"))))) as $failed
+                | ($other | map(select(.status == "completed" and (.conclusion | IN("success", "neutral", "skipped"))))) as $passed
+                | ($other | map(select(.status != "completed"))) as $pending
+                | ($other | map(select(.status == "completed" and ((.conclusion | IN("success", "neutral", "skipped", "failure", "timed_out", "cancelled", "action_required", "startup_failure")) | not)))) as $unknown
+                | {
+                    total: ($other | length),
+                    failed_count: ($failed | length),
+                    passed_count: ($passed | length),
+                    pending_count: ($pending | length),
+                    unknown_count: ($unknown | length),
+                    failed_summary: ($failed | map("\(.name)=\(.conclusion)") | join(", ")),
+                    pending_summary: ($pending | map("\(.name)=\(.status)") | join(", ")),
+                    unknown_summary: ($unknown | map("\(.name)=\(.conclusion // "null")") | join(", "))
+                  }
+              '
+            )"
+
+            total="$(printf '%s' "$eval_json" | jq -r '.total')"
+            failed_count="$(printf '%s' "$eval_json" | jq -r '.failed_count')"
+            passed_count="$(printf '%s' "$eval_json" | jq -r '.passed_count')"
+            pending_count="$(printf '%s' "$eval_json" | jq -r '.pending_count')"
+            unknown_count="$(printf '%s' "$eval_json" | jq -r '.unknown_count')"
+
+            if [ "$failed_count" -gt 0 ]; then
+              failed_summary="$(printf '%s' "$eval_json" | jq -r '.failed_summary')"
+              echo "::error::PR check run(s) failed: ${failed_summary}; skipping merge."
+              exit 1
             fi
-          fi
 
-          state="$(get_pr_state)"
-          if [ "$state" = "MERGED" ]; then
-            echo "PR was merged while waiting for checks."
-            exit 0
-          fi
+            if [ "$unknown_count" -gt 0 ]; then
+              unknown_summary="$(printf '%s' "$eval_json" | jq -r '.unknown_summary')"
+              echo "::error::PR check run(s) completed with non-passing conclusion: ${unknown_summary}; skipping merge."
+              exit 1
+            fi
+
+            now_ts="$(date +%s)"
+            elapsed="$((now_ts - start_ts))"
+
+            if [ "$total" -eq 0 ]; then
+              if [ "$elapsed" -ge "$GRACE_PERIOD" ]; then
+                echo "No other check runs registered after ${GRACE_PERIOD}s grace period; proceeding to merge."
+                break
+              fi
+              remaining_grace="$((GRACE_PERIOD - elapsed))"
+              sleep_for="$POLL_INTERVAL"
+              if [ "$remaining_grace" -lt "$sleep_for" ]; then
+                sleep_for="$remaining_grace"
+              fi
+              if [ "$sleep_for" -lt 1 ]; then
+                sleep_for=1
+              fi
+              echo "No other check runs registered yet (elapsed ${elapsed}s/${GRACE_PERIOD}s grace period); sleeping ${sleep_for}s..."
+              sleep "$sleep_for"
+              continue
+            fi
+
+            if [ "$pending_count" -eq 0 ] && [ "$passed_count" -eq "$total" ]; then
+              echo "All ${total} other check run(s) completed with passing conclusions; proceeding to merge."
+              break
+            fi
+
+            if [ "$elapsed" -ge "$MAX_WAIT_SECONDS" ]; then
+              pending_summary="$(printf '%s' "$eval_json" | jq -r '.pending_summary')"
+              echo "::error::Timed out after ${MAX_WAIT_SECONDS}s waiting for PR checks (${pending_summary}); skipping merge."
+              exit 1
+            fi
+
+            pending_summary="$(printf '%s' "$eval_json" | jq -r '.pending_summary')"
+            echo "Waiting for ${pending_count} pending check run(s): ${pending_summary} (${passed_count}/${total} passed, elapsed ${elapsed}s/${MAX_WAIT_SECONDS}s)..."
+            sleep "$POLL_INTERVAL"
+          done
+
+          exit_if_pr_handled
 
           set +e
           merge_out="$(gh pr merge "$PR_URL" --squash --delete-branch 2>&1)"
@@ -105,10 +183,6 @@ jobs:
           echo "$merge_out"
 
           if [ "$merge_rc" -ne 0 ]; then
-            state="$(get_pr_state)"
-            if [ "$state" = "MERGED" ]; then
-              echo "PR is already merged."
-              exit 0
-            fi
+            exit_if_pr_handled
             exit "$merge_rc"
           fi
