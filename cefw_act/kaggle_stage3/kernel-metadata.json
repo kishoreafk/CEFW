@@ -8,7 +8,7 @@
   "enable_gpu": true,
   "enable_tpu": false,
   "enable_internet": true,
-  "machine_shape": "NvidiaTeslaT4",
+  "machine_shape": "NvidiaTeslaT4X2",
   "dataset_sources": [
     "kishore00afk/faim-t2d-open-overlays"
   ],
