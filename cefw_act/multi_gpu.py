@@ -26,6 +26,7 @@ import os
 import pickle
 import queue
 import random
+import shutil
 import tempfile
 import traceback
 from dataclasses import dataclass, field
@@ -113,11 +114,39 @@ def seed_worker_rng(seed: int, device: torch.device) -> None:
         torch.cuda.manual_seed(seed)
 
 
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+DEFAULT_SHM_SAFETY_MARGIN_BYTES = 512 * 1024 * 1024  # 512 MiB
+
+
+def _clear_scorer_full_graph_cache() -> None:
+    """Release cached full-graph GPU tensors between work items if loaded."""
+    try:
+        from cefw_act.models.base_scorer import clear_full_graph_cache
+
+        clear_full_graph_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def configure_worker_threads(num_workers: int) -> int:
-    """Cap per-worker CPU threads to avoid oversubscribing host vCPUs."""
+    """Cap per-worker CPU, BLAS/OpenMP, and Torch interop threads to avoid oversubscribing host vCPUs."""
     cpu_cnt = os.cpu_count() or 1
     threads = max(1, cpu_cnt // max(1, int(num_workers)))
+    threads_str = str(threads)
+    for var in _THREAD_ENV_VARS:
+        os.environ[var] = threads_str
     torch.set_num_threads(threads)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # PyTorch raises RuntimeError if interop threads are already initialized
+        pass
     return threads
 
 
@@ -206,12 +235,40 @@ def merge_gpu_telemetry(pool_results: Sequence[PoolResult]) -> Dict[str, Any]:
     return gpu_telemetry_dict(merged)
 
 
-def _select_cache_base_dir() -> Optional[str]:
-    """Prefer ``/dev/shm`` for fast in-memory shared cache when writable."""
-    shm = Path("/dev/shm")
-    if shm.is_dir() and os.access(str(shm), os.W_OK):
-        return str(shm)
-    return None
+def _select_cache_base_dir(
+    *,
+    use_shm: Optional[bool] = None,
+    required_bytes: int = 0,
+    safety_margin_bytes: int = DEFAULT_SHM_SAFETY_MARGIN_BYTES,
+) -> str:
+    """Select base directory for shared IPC cache.
+
+    Defaults to disk-backed ``/tmp`` (or ``tempfile.gettempdir()``) to avoid
+    duplicating ``shared_data`` in RAM-backed ``/dev/shm`` on 30 GB Kaggle
+    Dual-T4 instances. Uses ``/dev/shm`` only when explicitly requested
+    (``use_shm=True`` or ``CEFW_MULTI_GPU_USE_SHM=1``) and free bytes exceed
+    ``required_bytes + safety_margin_bytes``.
+    """
+    if use_shm is None:
+        use_shm = os.environ.get("CEFW_MULTI_GPU_USE_SHM", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    if use_shm:
+        shm = Path("/dev/shm")
+        if shm.is_dir() and os.access(str(shm), os.W_OK):
+            try:
+                free_bytes = shutil.disk_usage(str(shm)).free
+                needed = max(0, int(required_bytes)) + max(0, int(safety_margin_bytes))
+                if free_bytes >= needed:
+                    return str(shm)
+            except OSError:
+                pass
+    tmp = Path("/tmp")
+    if tmp.is_dir() and os.access(str(tmp), os.W_OK):
+        return str(tmp)
+    return tempfile.gettempdir()
 
 
 def _worker_main(
@@ -252,6 +309,7 @@ def _worker_main(
                 break
             cur_idx, item = task
             res = worker_fn(item, device, shared_data, worker_cfg)
+            _clear_scorer_full_graph_cache()
             result_queue.put(("ok", cur_idx, device_str, res))
             cur_idx = None
 
@@ -276,6 +334,7 @@ def run_multi_gpu_pool(
     worker_cfg: Any = None,
     num_gpus: Optional[int] = None,
     on_result: Optional[Callable[[int, Any, Any, str], None]] = None,
+    use_shm: Optional[bool] = None,
     _devices_override: Optional[Sequence[str]] = None,
 ) -> PoolResult:
     """Execute ``worker_fn(item, device, shared_data, worker_cfg)`` across GPUs.
@@ -316,6 +375,7 @@ def run_multi_gpu_pool(
         results: List[Any] = []
         for idx, item in enumerate(items_list):
             res = worker_fn(item, device, shared_data, worker_cfg)
+            _clear_scorer_full_graph_cache()
             results.append(res)
             if on_result is not None:
                 on_result(idx, item, res, dev_str)
@@ -351,7 +411,7 @@ def run_multi_gpu_pool(
 
     tmp_dir_ctx = tempfile.TemporaryDirectory(
         prefix="cefw_shared_",
-        dir=_select_cache_base_dir(),
+        dir=_select_cache_base_dir(use_shm=use_shm),
     )
     procs: List[Any] = []
     try:
@@ -361,23 +421,34 @@ def run_multi_gpu_pool(
             with open(shared_cache_path, "wb") as f:
                 pickle.dump(shared_data, f, protocol=pickle.HIGHEST_PROTOCOL)
 
-        for wid, dev_str in enumerate(devices):
-            p = ctx.Process(
-                target=_worker_main,
-                args=(
-                    dev_str,
-                    wid,
-                    num_workers,
-                    worker_fn,
-                    shared_cache_path,
-                    worker_cfg,
-                    task_queue,
-                    result_queue,
-                    ready_barrier,
-                ),
-            )
-            p.start()
-            procs.append(p)
+        worker_threads = max(1, (os.cpu_count() or 1) // max(1, num_workers))
+        saved_thread_env = {var: os.environ.get(var) for var in _THREAD_ENV_VARS}
+        try:
+            for var in _THREAD_ENV_VARS:
+                os.environ[var] = str(worker_threads)
+            for wid, dev_str in enumerate(devices):
+                p = ctx.Process(
+                    target=_worker_main,
+                    args=(
+                        dev_str,
+                        wid,
+                        num_workers,
+                        worker_fn,
+                        shared_cache_path,
+                        worker_cfg,
+                        task_queue,
+                        result_queue,
+                        ready_barrier,
+                    ),
+                )
+                p.start()
+                procs.append(p)
+        finally:
+            for var, prev_val in saved_thread_env.items():
+                if prev_val is None:
+                    os.environ.pop(var, None)
+                else:
+                    os.environ[var] = prev_val
 
         ordered_results: List[Any] = [None] * len(items_list)
         received_items = 0
