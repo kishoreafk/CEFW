@@ -171,9 +171,12 @@ def run_locked_episode(
     eff_gamma = float(cfg["conformal"]["tv_gamma"] if primary_gamma is None else primary_gamma)
     eff_use_mvcp = bool(cfg["conformal"].get("use_mvcp", False) if use_mvcp is None else use_mvcp)
     eff_use_mondrian_tv = bool(cfg["conformal"].get("use_mondrian_tv", True) if use_mondrian_tv is None else use_mondrian_tv)
+    eff_adaptive_dr = bool(cfg["conformal"].get("adaptive_density_ratio", False))
+    eff_pac_delta = cfg["conformal"].get("pac_delta", None)
     cp = ConformalShortlistTracker(
         alpha=alpha, eps_min=cfg["conformal"]["eps_min"], tv_gamma=eff_gamma,
         use_mvcp=eff_use_mvcp, mvcp_eta=cfg["conformal"]["mvcp_eta"], use_mondrian_tv=eff_use_mondrian_tv,
+        adaptive_density_ratio=eff_adaptive_dr, pac_delta=eff_pac_delta,
     )
     cp.reset(len(oracle.cal_genes))
     strata_names = strata_names_for(disease)
@@ -696,7 +699,7 @@ def main() -> int:
     ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
     ap.add_argument("--seeds", required=True)
     ap.add_argument("--out-name", required=True)
-    ap.add_argument("--beta-nll", type=float, default=0.3)
+    ap.add_argument("--beta-nll", type=float, default=None)
     ap.add_argument("--diversity-rho", type=float, default=0.5)
     ap.add_argument("--primary-gamma", type=float, default=None)
     ap.add_argument("--loto-num-members", type=int, default=5)
@@ -751,6 +754,7 @@ def main() -> int:
         "base_seed": seeds[0],
     }
 
+    eff_beta_nll = float(cfg["world_model"].get("beta_nll", 0.3)) if args.beta_nll is None else float(args.beta_nll)
     pool_res = run_multi_gpu_pool(
         items=seeds,
         worker_fn=_worker_canonical_seed,
@@ -762,7 +766,7 @@ def main() -> int:
             "policies": policies,
             "trace_pols": sorted(trace_pols),
             "zero_cols": zero_cols,
-            "beta_nll": args.beta_nll,
+            "beta_nll": eff_beta_nll,
             "diversity_rho": args.diversity_rho,
             "loto_num_members": args.loto_num_members,
             "loto_nll_weighting": args.loto_nll_weighting,

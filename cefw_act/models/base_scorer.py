@@ -1087,6 +1087,11 @@ def train_base_scorer(
     batch_size = _resolve_batch_size(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
     lr_schedule = str(cfg.get("lr_schedule", "cosine")).lower()
     lr_min = float(cfg.get("lr_min", lr * 0.05))
+    warmup_epochs = max(0, int(cfg.get("warmup_epochs", 0)))
+    drop_edge_rate = float(cfg.get("drop_edge_rate", 0.0))
+    label_smoothing = float(cfg.get("label_smoothing", 0.0))
+    ema_decay = float(cfg.get("ema_decay", 0.0))
+    selection_metric = str(cfg.get("selection_metric", "val_bce")).lower()
     patience = int(cfg.get("early_stopping_patience", 10))
     min_delta = float(cfg.get("early_stopping_min_delta", 1e-4))
     max_full_graph_edges = int(cfg.get("max_full_graph_edges", DEFAULT_MAX_FULL_GRAPH_EDGES))
@@ -1098,6 +1103,10 @@ def train_base_scorer(
     val_graph_index = IncomingGraphIndex(node_features, node_type, val_edges) if use_val_subgraph_mb else None
     tr_genes_arr = np.asarray(train_genes, dtype=np.int64)
     va_genes_arr = np.asarray(val_genes, dtype=np.int64)
+    val_y_np = labels[val_genes]
+    val_has_two_classes = len(np.unique(val_y_np)) == 2
+    if selection_metric not in ("val_bce", "val_auroc_bce", "val_auroc"):
+        raise ValueError(f"Unsupported selection_metric: {selection_metric!r}")
 
     opt = torch.optim.AdamW(
         model.parameters(),
@@ -1106,9 +1115,22 @@ def train_base_scorer(
     )
     scheduler = None
     if lr_schedule == "cosine":
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            opt, T_max=max(epochs, 1), eta_min=lr_min
-        )
+        if warmup_epochs > 0:
+            lr_min_ratio = max(lr_min / max(lr, 1e-12), 0.0)
+            decay_epochs = max(epochs - warmup_epochs, 1)
+
+            def _warmup_cosine_lambda(ep_idx: int) -> float:
+                if ep_idx < warmup_epochs:
+                    return float(ep_idx + 1) / float(warmup_epochs)
+                progress = min(float(ep_idx - warmup_epochs) / float(decay_epochs), 1.0)
+                cos_val = 0.5 * (1.0 + float(np.cos(np.pi * progress)))
+                return lr_min_ratio + (1.0 - lr_min_ratio) * cos_val
+
+            scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_warmup_cosine_lambda)
+        else:
+            scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                opt, T_max=max(epochs, 1), eta_min=lr_min
+            )
     elif lr_schedule not in ("none", "constant"):
         raise ValueError(f"Unsupported lr_schedule: {lr_schedule!r}")
 
@@ -1145,9 +1167,47 @@ def train_base_scorer(
             )
         return full_logits[idx].float()
 
+    def _smooth_targets(y_t: torch.Tensor) -> torch.Tensor:
+        if label_smoothing > 0.0:
+            eps = float(np.clip(label_smoothing, 0.0, 0.5))
+            return y_t * (1.0 - eps) + 0.5 * eps
+        return y_t
+
+    def _drop_train_edges() -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]]]:
+        if drop_edge_rate > 0.0 and g_tr["edge_src"].numel() > 0:
+            keep = torch.rand(g_tr["edge_src"].shape[0], device=device) >= drop_edge_rate
+            return (
+                g_tr["edge_src"][keep], g_tr["edge_dst"][keep], g_tr["edge_rel"][keep],
+                g_tr["edge_anc"][keep], g_tr["edge_sign"][keep], g_tr["edge_beta"][keep],
+                None,
+            )
+        return (
+            g_tr["edge_src"], g_tr["edge_dst"], g_tr["edge_rel"],
+            g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+            split_edges_tr,
+        )
+
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    def _compute_val_score(v_loss_val: float, v_probs_arr: np.ndarray) -> Tuple[float, float]:
+        v_auc_val = float(roc_auc_score(val_y_np, v_probs_arr)) if val_has_two_classes else 0.5
+        if selection_metric == "val_bce":
+            return -v_loss_val, v_auc_val
+        if selection_metric == "val_auroc":
+            return v_auc_val, v_auc_val
+        return v_auc_val - 0.15 * v_loss_val, v_auc_val
+
+    ema_state: Optional[Dict[str, torch.Tensor]] = (
+        {k: v.detach().clone() for k, v in model.state_dict().items()}
+        if ema_decay > 0.0
+        else None
+    )
+
+    best_score = -float("inf")
     best_loss = float("inf")
     best_epoch = 0
     best_state = None
+    best_used_ema = False
     no_improve = 0
     optimizer_steps = 0
     n_train = int(len(tr_idx))
@@ -1166,7 +1226,7 @@ def train_base_scorer(
                     with amp_autocast(device, use_amp=use_amp):
                         c_logits, _ = model.forward_subgraph(**batch)
                         c_loss = F.binary_cross_entropy_with_logits(
-                            c_logits, y_all[chunk_t], reduction="sum"
+                            c_logits, _smooth_targets(y_all[chunk_t]), reduction="sum"
                         ) / float(n_train)
                     if scaler is not None:
                         scaler.scale(c_loss).backward()
@@ -1182,13 +1242,14 @@ def train_base_scorer(
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
                     opt.step()
             else:
+                e_src, e_dst, e_rel, e_anc, e_sign, e_beta, sp_tr = _drop_train_edges()
                 with amp_autocast(device, use_amp=use_amp):
                     logits, _ = model.forward_subgraph(
-                        g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
-                        g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
-                        split_edges=split_edges_tr,
+                        g_tr["x"], g_tr["node_type"], e_src, e_dst,
+                        e_rel, e_anc, e_sign, e_beta,
+                        split_edges=sp_tr,
                     )
-                    loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
+                    loss = F.binary_cross_entropy_with_logits(logits[tr_idx], _smooth_targets(y_all[tr_idx]))
                 if scaler is not None:
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
@@ -1211,13 +1272,14 @@ def train_base_scorer(
             for start in range(0, n_train, batch_size):
                 batch_idx = tr_idx[perm[start : start + batch_size]]
                 opt.zero_grad()
+                e_src, e_dst, e_rel, e_anc, e_sign, e_beta, sp_tr = _drop_train_edges()
                 with amp_autocast(device, use_amp=use_amp):
                     logits, _ = model.forward_subgraph(
-                        g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
-                        g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
-                        split_edges=split_edges_tr,
+                        g_tr["x"], g_tr["node_type"], e_src, e_dst,
+                        e_rel, e_anc, e_sign, e_beta,
+                        split_edges=sp_tr,
                     )
-                    loss = F.binary_cross_entropy_with_logits(logits[batch_idx], y_all[batch_idx])
+                    loss = F.binary_cross_entropy_with_logits(logits[batch_idx], _smooth_targets(y_all[batch_idx]))
                 if scaler is not None:
                     scaler.scale(loss).backward()
                     scaler.unscale_(opt)
@@ -1236,6 +1298,14 @@ def train_base_scorer(
                 epoch_samples += bsz
             train_bce = epoch_loss_sum / max(epoch_samples, 1)
 
+        if ema_state is not None:
+            with torch.no_grad():
+                for k, v in model.state_dict().items():
+                    if v.is_floating_point():
+                        ema_state[k].mul_(ema_decay).add_(v.detach(), alpha=1.0 - ema_decay)
+                    else:
+                        ema_state[k].copy_(v.detach())
+
         lr_epoch = float(opt.param_groups[0]["lr"])
         if scheduler is not None:
             scheduler.step()
@@ -1245,41 +1315,63 @@ def train_base_scorer(
             val_sel_logits = _eval_split_logits(is_val=True)
             v_loss = float(F.binary_cross_entropy_with_logits(val_sel_logits, y_all[va_idx]).item())
             v_probs = torch.sigmoid(val_sel_logits).cpu().numpy()
-            v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
+            v_acc = float(((v_probs >= 0.5) == val_y_np).mean())
+            cand_score, v_auc = _compute_val_score(v_loss, v_probs)
+            cand_loss = v_loss
+            cand_is_ema = False
+
+            if ema_state is not None and ep >= warmup_epochs:
+                live_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                model.load_state_dict(ema_state)
+                ema_logits = _eval_split_logits(is_val=True)
+                ema_loss = float(F.binary_cross_entropy_with_logits(ema_logits, y_all[va_idx]).item())
+                ema_probs = torch.sigmoid(ema_logits).cpu().numpy()
+                ema_score, ema_auc = _compute_val_score(ema_loss, ema_probs)
+                model.load_state_dict(live_state)
+                if ema_score > cand_score:
+                    cand_score = ema_score
+                    cand_loss = ema_loss
+                    v_auc = ema_auc
+                    cand_is_ema = True
+
         history.append({
             "epoch": ep + 1,
             "lr": lr_epoch,
             "train_bce": train_bce,
-            "val_bce": v_loss,
+            "val_bce": cand_loss,
+            "val_auroc": v_auc,
             "val_acc": v_acc,
         })
-        if best_state is None or v_loss < (best_loss - min_delta):
-            best_loss = v_loss
+        if best_state is None or cand_score > (best_score + min_delta):
+            best_score = cand_score
+            best_loss = cand_loss
             best_epoch = ep + 1
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_used_ema = cand_is_ema
+            src_state = ema_state if (cand_is_ema and ema_state is not None) else model.state_dict()
+            best_state = {k: v.detach().cpu().clone() for k, v in src_state.items()}
             no_improve = 0
         else:
             no_improve += 1
-            if patience > 0 and no_improve >= patience:
+            if patience > 0 and ep >= warmup_epochs and no_improve >= patience:
                 break
 
     if best_state is not None:
         model.load_state_dict(best_state)
     model.freeze()
 
-    from sklearn.metrics import average_precision_score, roc_auc_score
     with torch.no_grad():
         val_probs_sel = torch.sigmoid(_eval_split_logits(is_val=True)).cpu().numpy()
         tr_probs_sel = torch.sigmoid(_eval_split_logits(is_val=False)).cpu().numpy()
-    val_y = labels[val_genes]
+    val_y = val_y_np
     tr_y = labels[train_genes]
     metrics = {
         "val_bce": round(best_loss, 4),
-        "val_auprc": round(float(average_precision_score(val_y, val_probs_sel)), 4) if len(np.unique(val_y)) == 2 else 0.0,
-        "val_auroc": round(float(roc_auc_score(val_y, val_probs_sel)), 4) if len(np.unique(val_y)) == 2 else 0.5,
+        "val_auprc": round(float(average_precision_score(val_y, val_probs_sel)), 4) if val_has_two_classes else 0.0,
+        "val_auroc": round(float(roc_auc_score(val_y, val_probs_sel)), 4) if val_has_two_classes else 0.5,
         "val_acc": round(float(((val_probs_sel >= 0.5) == val_y).mean()), 4),
         "train_auroc": round(float(roc_auc_score(tr_y, tr_probs_sel)), 4) if len(np.unique(tr_y)) == 2 else 0.5,
         "best_epoch": int(best_epoch),
+        "best_used_ema": bool(best_used_ema),
         "epochs_run": int(len(history)),
         "optimizer_steps": int(optimizer_steps),
         "batch_size": int(batch_size),
