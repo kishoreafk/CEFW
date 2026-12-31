@@ -470,3 +470,55 @@ def test_ancestry_disjoint_counterfactual_flip_splits():
     tr_dsts = {d for _, d, _, _ in tr_keys}
     va_dsts = {d for _, d, _, _ in va_keys}
     assert tr_dsts.isdisjoint(va_dsts)
+
+
+def test_go_cbed_posterior_kl_supervision_and_fp32_guard(monkeypatch: pytest.MonkeyPatch):
+    """train_go_cbed_proxy must use _gaussian_kl_div in FP32 to train post_delta and out_emb."""
+    from cefw_act.models import baselines_wm
+
+    # 1. Verify _gaussian_kl_div FP32 guard with extreme FP16 inputs
+    mu_t = torch.full((16, 8), 10.0, dtype=torch.float16)
+    lv_t = torch.full((16, 8), 2.5, dtype=torch.float16)
+    mu_p = torch.full((16, 8), -10.0, dtype=torch.float16)
+    lv_p = torch.full((16, 8), -5.0, dtype=torch.float16)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
+        kl_val = baselines_wm._gaussian_kl_div(mu_t, lv_t, mu_p, lv_p)
+    assert kl_val.dtype == torch.float32
+    assert torch.isfinite(kl_val) and float(kl_val.item()) > 0.0
+
+    # 2. Verify train_go_cbed_proxy invokes _gaussian_kl_div and updates post_delta & out_emb
+    torch.manual_seed(7)
+    ego_dim = 20
+    train_data = _make_synthetic_replay_data(n_cls=48, n_tr=48, ego_dim=ego_dim, num_rel_types=3, seed=7)
+    rng = np.random.default_rng(7)
+    gene_ego = rng.standard_normal((24, ego_dim)).astype(np.float32)
+    gene_y = rng.integers(0, 2, size=24).astype(np.float32)
+
+    kl_calls = []
+    orig_kl = baselines_wm._gaussian_kl_div
+
+    def spy_kl(mu_tgt, lv_tgt, mu_pred, lv_pred):
+        out = orig_kl(mu_tgt, lv_tgt, mu_pred, lv_pred)
+        kl_calls.append(float(out.detach().item()))
+        return out
+
+    monkeypatch.setattr(baselines_wm, "_gaussian_kl_div", spy_kl)
+
+    model = baselines_wm.VariationalEIGProxy(ego_dim=ego_dim, latent_dim=16, hidden_dim=32, num_rel_types=3)
+    out_before = {k: v.detach().clone() for k, v in model.out_emb.named_parameters()}
+    post_before = {k: v.detach().clone() for k, v in model.post_delta.named_parameters()}
+
+    model = baselines_wm.train_go_cbed_proxy(
+        model,
+        train_data,
+        gene_ego,
+        gene_y,
+        cfg={"lr": 0.005, "epochs": 3, "lambda_post": 0.5, "use_amp": True},
+        device=torch.device("cpu"),
+    )
+
+    assert len(kl_calls) == 3
+    assert all(np.isfinite(v) for v in kl_calls)
+    assert any(not torch.allclose(out_before[k], p.detach()) for k, p in model.out_emb.named_parameters())
+    assert any(not torch.allclose(post_before[k], p.detach()) for k, p in model.post_delta.named_parameters())
+

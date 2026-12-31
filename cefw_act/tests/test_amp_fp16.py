@@ -620,3 +620,146 @@ def test_fp32_vs_fp16_convergence_parity():
             assert fp32_res[model_key]["delta_rmse"] == amp_res[model_key]["delta_rmse"]
         assert fp32_res["jepa"]["outcome_acc"] == amp_res["jepa"]["outcome_acc"]
         assert np.isclose(fp32_res["go_eig_mean"], amp_res["go_eig_mean"], atol=1e-6)
+
+
+def test_outcome_head_layernorm_before_padding_and_zero_pad_invariance():
+    """outcome_head must apply LayerNorm over true cls_in features before zero-padding to cls_in_pad."""
+    torch.manual_seed(0)
+    embed_dim = 64
+    wm = CEFWWorldModel(ego_dim=140, embed_dim=embed_dim, hidden_dim=128, num_rel_types=4, dropout=0.0)
+    wm.eval()
+    cls_in = 16 * 2 + 3 + 16 + 8 + embed_dim  # 123 (unaligned)
+    cls_in_pad = align_dim_8(cls_in)  # 128
+
+    assert isinstance(wm.outcome_head[0], nn.LayerNorm)
+    assert wm.outcome_head[0].normalized_shape == (cls_in,)
+    assert isinstance(wm.outcome_head[2], nn.Linear)
+    assert wm.outcome_head[2].in_features == cls_in_pad
+
+    x = torch.randn(12, cls_in)
+    with torch.no_grad():
+        got = wm.outcome_head(x)
+        # Manual reference: LayerNorm(cls_in) -> zero-pad -> Linear -> GELU -> Linear
+        h = wm.outcome_head[0](x)
+        h_pad = pad_to_multiple_of_8(h, cls_in_pad)
+        ref = wm.outcome_head[5](wm.outcome_head[3](wm.outcome_head[2](h_pad)))
+        torch.testing.assert_close(got, ref, atol=1e-6, rtol=0.0)
+
+        # Mutating weights in padded columns [cls_in:cls_in_pad] must have zero effect on outputs
+        wm.outcome_head[2].weight[:, cls_in:].add_(100.0)
+        got_after = wm.outcome_head(x)
+        torch.testing.assert_close(got_after, got, atol=1e-6, rtol=0.0)
+
+
+def test_masked_infonce_loss_vmap_fp32_guard():
+    from cefw_act.models.edit_world_model import _masked_infonce_loss
+
+    device = _hazard_device()
+    dz_zero = torch.zeros((16, 64), device=device, dtype=torch.float16)
+    mask = torch.ones(16, device=device, dtype=torch.bool)
+    with torch.amp.autocast("cuda", dtype=torch.float16, enabled=True):
+        loss = _masked_infonce_loss(dz_zero, dz_zero, mask, min_count=8, temp=0.12)
+    assert loss.dtype == torch.float32
+    assert torch.isfinite(loss)
+
+
+def test_amp_autocast_and_grad_scaler_wired_across_world_model_and_loto():
+    """Verify amp_autocast and GradScaler hooks are actively entered in all trainers and logit inference."""
+    from cefw_act.models import edit_world_model as ewm
+
+    class _DummyScaler:
+        def __init__(self):
+            self.scale_calls = 0
+            self.unscale_calls = 0
+            self.step_calls = 0
+            self.update_calls = 0
+
+        def scale(self, loss):
+            self.scale_calls += 1
+            return loss
+
+        def unscale_(self, opt):
+            self.unscale_calls += 1
+
+        def step(self, opt):
+            self.step_calls += 1
+            opt.step()
+
+        def update(self):
+            self.update_calls += 1
+
+    autocast_calls = []
+
+    def _spy_autocast(dev, use_amp=True):
+        autocast_calls.append(bool(use_amp))
+        return contextlib.nullcontext()
+
+    scalers: list[_DummyScaler] = []
+
+    def _spy_scaler(dev, use_amp=True):
+        if not use_amp:
+            return None
+        s = _DummyScaler()
+        scalers.append(s)
+        return s
+
+    rng = np.random.default_rng(9)
+    ego_dim = 24
+    n = 32
+    data = {
+        "cls_xv": rng.standard_normal((n, ego_dim)).astype(np.float32),
+        "cls_xu": rng.standard_normal((n, ego_dim)).astype(np.float32),
+        "cls_rel": rng.integers(0, 4, size=n, dtype=np.int64),
+        "cls_anc": rng.integers(0, 2, size=n, dtype=np.int64),
+        "cls_outcome": rng.choice(np.array([-1, 0, 1], dtype=np.int64), size=n),
+        "tr_xv": rng.standard_normal((n, ego_dim)).astype(np.float32),
+        "tr_xv_full": rng.standard_normal((n, ego_dim)).astype(np.float32),
+        "tr_xu": rng.standard_normal((n, ego_dim)).astype(np.float32),
+        "tr_rel": rng.integers(0, 4, size=n, dtype=np.int64),
+        "tr_anc": rng.integers(0, 2, size=n, dtype=np.int64),
+        "tr_outcome": np.array([-1, 1, 0, 1] * (n // 4), dtype=np.int64),
+        "tr_delta_eta": rng.standard_normal(n).astype(np.float32),
+    }
+    device = torch.device("cpu")
+
+    with (
+        mock.patch.object(ewm, "amp_autocast", side_effect=_spy_autocast),
+        mock.patch.object(ewm, "create_grad_scaler", side_effect=_spy_scaler),
+    ):
+        wm = CEFWWorldModel(ego_dim=ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=4)
+        ewm.train_cefw_world_model(
+            wm, data, data, {"epochs": 1, "polish_epochs": 1, "batch_size": 16, "use_amp": True}, device
+        )
+        member = CEFWProbabilisticMember(ego_dim=ego_dim, embed_dim=16, hidden_dim=32, num_rel_types=4)
+        ewm._train_prob_member(
+            member, data, data, {"ens_epochs": 1, "ens_batch_size": 16, "ens_eval_every": 1, "use_amp": True},
+            device, member_seed=1,
+        )
+        ens = CEFWProbabilisticEnsemble(ego_dim=ego_dim, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=4)
+        ewm.train_cefw_ensemble(
+            ens, data, data, {"ens_epochs": 1, "ens_batch_size": 16, "ens_eval_every": 1, "use_amp": True},
+            device, base_seed=1,
+        )
+        logits = ens.predict_outcome_logits_members(
+            torch.from_numpy(data["cls_xv"][:8]),
+            torch.from_numpy(data["cls_xu"][:8]),
+            torch.from_numpy(data["cls_rel"][:8]),
+            torch.from_numpy(data["cls_anc"][:8]),
+            use_amp=True,
+        )
+        assert logits.dtype == torch.float32
+        assert logits.shape == (2, 8, 3)
+
+        fold_specs = [(0, np.arange(0, 24), np.arange(24, 32)), (1, np.arange(8, 32), np.arange(0, 8))]
+        oof_p, _ = ewm.train_loto_outcome_folds(
+            data["cls_xv"], data["cls_xu"], data["cls_rel"], data["cls_anc"],
+            ewm.outcome_val_to_idx(data["cls_outcome"]),
+            fold_specs, ego_dim, {"ens_batch_size": 16, "use_amp": True}, device, seed=1, loto_epochs=1,
+        )
+        assert len(oof_p) == 2 and all(arr.dtype == np.float32 for arr in oof_p)
+
+    # Every trainer created and stepped a scaler, and amp_autocast was entered with use_amp=True
+    assert len(scalers) >= 5
+    assert all(s.scale_calls > 0 and s.unscale_calls > 0 and s.step_calls > 0 and s.update_calls > 0 for s in scalers)
+    assert len(autocast_calls) > 0 and all(autocast_calls)
+

@@ -402,3 +402,81 @@ def test_fit_loto_ensemble_uses_train_prob_member_and_logs_audit_metrics(
             assert metric in audit[section]
     assert "T_out_loto" in audit and "T_out_loto_masked16" in audit
     assert audit["zero_cols"] == sorted(AD_LEAK_COLS)
+
+
+def test_loto_per_fold_observed_support_isolation_and_vmap_vs_sequential() -> None:
+    """fit_loto_ensemble_outcome_temp must apply per-fold observed-support masking and support vmap training."""
+    oracle, ego_raw, scorer, allowed_genes = _make_synthetic_oracle_and_scorer(
+        seed=53, obs_tissue_edge_counts=(28, 28, 28)
+    )
+    wm_cfg = {
+        "embed_dim": 16,
+        "hidden_dim": 32,
+        "lr": 0.0025,
+        "weight_decay": 0.001,
+        "ens_batch_size": 32,
+        "ens_eval_every": 2,
+    }
+
+    # Spy on set_observed_support and zero_unobserved_residuals on CEFWProbabilisticEnsemble
+    support_calls = []
+    zero_calls = 0
+    orig_set_support = CEFWProbabilisticEnsemble.set_observed_support
+    orig_zero = CEFWProbabilisticEnsemble.zero_unobserved_residuals
+
+    def spy_set_support(self, observed_rels=None, observed_ancestries=None):
+        support_calls.append((np.asarray(observed_rels, dtype=bool).copy(), np.asarray(observed_ancestries, dtype=bool).copy()))
+        return orig_set_support(self, observed_rels, observed_ancestries)
+
+    def spy_zero(self):
+        nonlocal zero_calls
+        zero_calls += 1
+        return orig_zero(self)
+
+    with (
+        pytest.MonkeyPatch.context() as mp,
+    ):
+        mp.setattr(CEFWProbabilisticEnsemble, "set_observed_support", spy_set_support)
+        mp.setattr(CEFWProbabilisticEnsemble, "zero_unobserved_residuals", spy_zero)
+
+        t_vmap, audit_vmap = fit_loto_ensemble_outcome_temp(
+            oracle=oracle,
+            ego_cache=ego_raw,
+            scorer=scorer,
+            allowed_genes=allowed_genes,
+            wm_cfg=wm_cfg,
+            device=torch.device("cpu"),
+            seed=53,
+            loto_num_members=2,
+            loto_epochs=3,
+            beta_nll=0.3,
+            use_vmap=True,
+        )
+        t_seq, audit_seq = fit_loto_ensemble_outcome_temp(
+            oracle=oracle,
+            ego_cache=ego_raw,
+            scorer=scorer,
+            allowed_genes=allowed_genes,
+            wm_cfg=wm_cfg,
+            device=torch.device("cpu"),
+            seed=53,
+            loto_num_members=2,
+            loto_epochs=3,
+            beta_nll=0.3,
+            use_vmap=False,
+        )
+
+    assert len(support_calls) >= 6  # >= 3 folds for vmap + 3 folds for sequential
+    assert zero_calls >= 6
+    # All observed tissues have anc=0 only; anc=1 must never be marked observed in any fold
+    for obs_r, obs_a in support_calls:
+        assert bool(obs_r[REL_GENE_TISSUE]) is True
+        assert bool(obs_a[0]) is True
+        assert bool(obs_a[1]) is False
+
+    assert np.isfinite(t_vmap) and 0.5 <= t_vmap <= 15.0
+    assert np.isfinite(t_seq) and 0.5 <= t_seq <= 15.0
+    assert audit_vmap["num_active_folds"] == audit_seq["num_active_folds"] == 3
+    assert audit_vmap["after"]["nll_3c"] <= audit_vmap["before"]["nll_3c"] + 1e-4
+    assert audit_seq["after"]["nll_3c"] <= audit_seq["before"]["nll_3c"] + 1e-4
+
