@@ -381,6 +381,14 @@ class ConformalShortlistTracker:
         q_out = np.full(len(cand_groups), q_global, dtype=np.float64)
         ess_threshold = float(self.min_mondrian_group_n)
         unique_g = np.unique(np.concatenate([cal_groups, cand_groups]))
+        num_active_strata = sum(
+            1 for g in unique_g if int((cal_groups == g).sum()) >= self.min_mondrian_group_n
+        )
+        stratum_pac_delta = (
+            self.pac_delta / float(max(num_active_strata, 1))
+            if self.pac_delta is not None
+            else None
+        )
         group_q: Dict[int, float] = {}
         for g in unique_g:
             m_cal = cal_groups == g
@@ -396,8 +404,8 @@ class ConformalShortlistTracker:
                 w_g_sum = float(len(w_g))
             ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
             alpha_g = (
-                vovk_pac_alpha(self.alpha, ess, self.pac_delta)
-                if self.pac_delta is not None
+                vovk_pac_alpha(self.alpha, ess, stratum_pac_delta)
+                if stratum_pac_delta is not None
                 else self.alpha
             )
             tw_eff = self._ess_aware_test_weight(n_g, ess, alpha_g)

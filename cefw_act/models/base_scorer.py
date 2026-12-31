@@ -302,6 +302,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
         num_ancestries: int = 2,
         causal_rel_types: Sequence[int] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         dropout: float = 0.15,
+        use_feature_skip: bool = False,
     ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -310,6 +311,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
         self.num_ancestries = num_ancestries
         self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
         self.causal_stat_dim = 8  # [pos, neg, disagree, net, log1p(deg), max_pos, max_neg, sas_net]
+        self.use_feature_skip = bool(use_feature_skip)
 
         self.in_proj = PaddedSequential(
             in_dim,
@@ -362,6 +364,30 @@ class ChannelDecoupledSignedHGT(nn.Module):
         )
         # Guard causal_stats[:, 7] (sas_sum): zero-initialize all projection & readout weights consuming it
         self._zero_sas_channel_weights()
+
+        # Opt-in regularized residual node-feature skip connection (fused into structural state)
+        if self.use_feature_skip:
+            self.feat_skip_mlp = PaddedSequential(
+                in_dim,
+                nn.LayerNorm(in_dim),
+                nn.Dropout(dropout),
+                nn.Linear(align_dim_8(in_dim), hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, hidden_dim),
+                pad_at_index=2,
+            )
+            self.feat_skip_gate = nn.Sequential(
+                nn.Linear(hidden_dim * 2, hidden_dim // 2),
+                nn.GELU(),
+                nn.Linear(hidden_dim // 2, 1),
+            )
+            nn.init.zeros_(self.feat_skip_gate[-1].weight)
+            nn.init.zeros_(self.feat_skip_gate[-1].bias)
+        else:
+            self.feat_skip_mlp = None
+            self.feat_skip_gate = None
 
     def _sas_channel_active(self) -> bool:
         return (
@@ -519,6 +545,10 @@ class ChannelDecoupledSignedHGT(nn.Module):
         # Pathway 1: Structural representation (PrimeKG PPI + non-disease ctx only)
         hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
         h_struct = self.struct_layer2(hs1, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+        if self.use_feature_skip and self.feat_skip_mlp is not None and self.feat_skip_gate is not None:
+            h_skip = self.feat_skip_mlp(x)
+            skip_gate = torch.sigmoid(self.feat_skip_gate(torch.cat([h_struct, h_skip], dim=-1)))
+            h_struct = h_struct + skip_gate * h_skip
 
         # Pathway 2: Causal signed representation (normalized strictly by signed causal degree)
         causal_stats = self._compute_causal_stats(N, c_dst, c_anc, c_sign, c_beta, x.dtype, x.device)
@@ -585,6 +615,10 @@ class ChannelDecoupledSignedHGT(nn.Module):
             s_sign = s_beta = edge_sign
         hs1 = self.struct_layer1(h0, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
         h_struct = self.struct_layer2(hs1, node_type, s_src, s_dst, s_rel, s_anc, s_sign, s_beta)
+        if self.use_feature_skip and self.feat_skip_mlp is not None and self.feat_skip_gate is not None:
+            h_skip = self.feat_skip_mlp(x)
+            skip_gate = torch.sigmoid(self.feat_skip_gate(torch.cat([h_struct, h_skip], dim=-1)))
+            h_struct = h_struct + skip_gate * h_skip
         return h0, h_struct
 
     @torch.no_grad()
@@ -688,7 +722,11 @@ class EnsembleBaseScorer(nn.Module):
     split_graph_edges, observed-support masking, and fast structural-cache counterfactual parity.
     """
 
-    def __init__(self, members: Sequence[nn.Module]):
+    def __init__(
+        self,
+        members: Sequence[nn.Module],
+        member_weights: Optional[Sequence[float]] = None,
+    ):
         super().__init__()
         if not members:
             raise ValueError("EnsembleBaseScorer requires at least one member")
@@ -698,6 +736,21 @@ class EnsembleBaseScorer(nn.Module):
         self.num_rel_types = int(getattr(m0, "num_rel_types", 4))
         self.num_ancestries = int(getattr(m0, "num_ancestries", 2))
         self.causal_rel_types = tuple(getattr(m0, "causal_rel_types", (REL_GENE_TISSUE, REL_GENE_DISEASE)))
+        if member_weights is not None:
+            w_arr = np.asarray(member_weights, dtype=np.float64).ravel()
+            if len(w_arr) != len(self.members):
+                raise ValueError(
+                    f"member_weights length ({len(w_arr)}) must match number of members ({len(self.members)})"
+                )
+            w_arr = np.maximum(w_arr, 0.0)
+            w_sum = float(w_arr.sum())
+            if w_sum <= 1e-12:
+                w_arr = np.full(len(self.members), 1.0 / float(len(self.members)), dtype=np.float64)
+            else:
+                w_arr = w_arr / w_sum
+            self.register_buffer("member_weights", torch.tensor(w_arr, dtype=torch.float32))
+        else:
+            self.member_weights = None
 
     @property
     def node_type_emb(self) -> nn.Embedding:
@@ -746,6 +799,17 @@ class EnsembleBaseScorer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         logits_acc: Optional[torch.Tensor] = None
         h_acc: Optional[torch.Tensor] = None
+        if self.member_weights is not None:
+            weights_list = [float(w) for w in self.member_weights.detach().cpu().tolist()]
+            for m, w_m in zip(self.members, weights_list):
+                ml, mh = m.forward_subgraph(
+                    x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
+                    center_idx=center_idx, split_edges=split_edges,
+                )
+                logits_acc = (ml * w_m) if logits_acc is None else (logits_acc + ml * w_m)
+                h_acc = (mh * w_m) if h_acc is None else (h_acc + mh * w_m)
+            assert logits_acc is not None and h_acc is not None
+            return logits_acc, h_acc
         for m in self.members:
             ml, mh = m.forward_subgraph(
                 x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
@@ -803,6 +867,7 @@ def _instantiate_fresh_scorer_member(template: nn.Module, member_seed: int) -> n
             num_ancestries=num_ancestries,
             causal_rel_types=template.causal_rel_types,
             dropout=float(template.struct_layer1.dropout.p),
+            use_feature_skip=bool(getattr(template, "use_feature_skip", False)),
         )
     if isinstance(template, SignedHGTScorer):
         return SignedHGTScorer(
@@ -1186,20 +1251,51 @@ def train_base_scorer(
     if num_ensemble_members > 1 and not isinstance(model, EnsembleBaseScorer):
         member_cfg = dict(cfg)
         member_cfg["num_ensemble_members"] = 1
+        bootstrap_frac = float(cfg.get("ensemble_bootstrap_frac", 1.0))
+        use_val_auroc_weights = bool(cfg.get("val_auroc_weighted_ensemble", False))
+        weight_tau = float(cfg.get("ensemble_weight_tau", 0.05))
         members: List[nn.Module] = []
         member_val_aurocs: List[float] = []
         base_ens_seed = int(torch.initial_seed() % (2 ** 31 - 1))
+        tr_genes_base = np.asarray(train_genes, dtype=np.int64)
+        tr_y_base = np.asarray(labels)[tr_genes_base]
         for mi in range(num_ensemble_members):
+            m_seed = base_ens_seed + 1009 * (mi + 1)
             if mi == 0:
                 m_i = model
             else:
-                m_i = _instantiate_fresh_scorer_member(model, base_ens_seed + 1009 * mi)
+                m_i = _instantiate_fresh_scorer_member(model, m_seed)
+            if 0.0 < bootstrap_frac < 1.0 and len(tr_genes_base) >= 16:
+                rng_m = np.random.default_rng(m_seed)
+                pos_g = tr_genes_base[tr_y_base > 0.5]
+                neg_g = tr_genes_base[tr_y_base <= 0.5]
+                if len(pos_g) >= 2 and len(neg_g) >= 2:
+                    n_pos_s = max(1, min(len(pos_g), int(round(len(pos_g) * bootstrap_frac))))
+                    n_neg_s = max(1, min(len(neg_g), int(round(len(neg_g) * bootstrap_frac))))
+                    m_tr_genes = np.concatenate([
+                        rng_m.choice(pos_g, size=n_pos_s, replace=False),
+                        rng_m.choice(neg_g, size=n_neg_s, replace=False),
+                    ]).astype(np.int64)
+                else:
+                    n_sub = max(2, int(round(len(tr_genes_base) * bootstrap_frac)))
+                    m_tr_genes = rng_m.choice(tr_genes_base, size=n_sub, replace=False).astype(np.int64)
+            else:
+                m_tr_genes = tr_genes_base
+            torch.manual_seed(m_seed)
             trained_m, m_metrics = train_base_scorer(
-                m_i, node_features, node_type, edges, train_genes, val_genes, labels, member_cfg, device
+                m_i, node_features, node_type, edges, m_tr_genes, val_genes, labels, member_cfg, device
             )
             members.append(trained_m)
             member_val_aurocs.append(float(m_metrics["val_auroc"]))
-        ens_model = EnsembleBaseScorer(members).to(device)
+
+        member_weights_np: Optional[np.ndarray] = None
+        if use_val_auroc_weights and len(member_val_aurocs) > 1:
+            aucs = np.asarray(member_val_aurocs, dtype=np.float64)
+            z = (aucs - float(aucs.max())) / max(weight_tau, 1e-4)
+            w = np.exp(np.clip(z, -40.0, 0.0))
+            member_weights_np = w / max(float(w.sum()), 1e-12)
+
+        ens_model = EnsembleBaseScorer(members, member_weights=member_weights_np).to(device)
         ens_model.freeze()
 
         from sklearn.metrics import average_precision_score, roc_auc_score
@@ -1232,6 +1328,11 @@ def train_base_scorer(
             "train_auroc": round(float(roc_auc_score(tr_y_e, tr_probs_e)), 4) if len(np.unique(tr_y_e)) == 2 else 0.5,
             "num_ensemble_members": num_ensemble_members,
             "member_val_aurocs": [round(x, 4) for x in member_val_aurocs],
+            "member_weights": (
+                [round(float(x), 4) for x in member_weights_np]
+                if member_weights_np is not None
+                else [round(1.0 / float(num_ensemble_members), 4)] * num_ensemble_members
+            ),
         }
         return ens_model, ens_metrics
 
@@ -1743,7 +1844,11 @@ def exact_counterfactual_logit_shifts(
             )
             for m in model.members
         ]
-        return np.mean(np.stack(member_deltas, axis=0), axis=0).astype(np.float32)
+        stacked = np.stack(member_deltas, axis=0)
+        if model.member_weights is not None:
+            w_np = model.member_weights.detach().cpu().numpy().reshape(-1, 1)
+            return np.sum(stacked * w_np, axis=0).astype(np.float32)
+        return np.mean(stacked, axis=0).astype(np.float32)
 
     if isinstance(model, ChannelDecoupledSignedHGT) and max_h1 is None and max_h2 is None:
         causal_set = set(model.causal_rel_types)
