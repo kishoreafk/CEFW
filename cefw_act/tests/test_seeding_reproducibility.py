@@ -195,7 +195,7 @@ def test_canonical_config_resolution_respects_yaml_and_cli_overrides() -> None:
     assert eff_canon["tv_gamma"] == 0.80
     assert eff_canon["use_mvcp"] is False
     assert eff_canon["use_mondrian_tv"] is True
-    assert eff_canon["loto_epochs"] == 35
+    assert eff_canon["loto_epochs"] == canon_cfg["world_model"]["loto_epochs"] == 25
     assert eff_canon["go_epochs"] == 30
 
     with_cli = argparse.Namespace(
