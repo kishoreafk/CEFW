@@ -608,9 +608,10 @@ def make_group_ids(
 ) -> Tuple[np.ndarray, Dict[int, str]]:
     """Create interpretable multivalid strata from observable metadata using a frozen degree threshold."""
     if deg_threshold is None:
-        deg_med = compute_degree_cutoff(obs_degree)
-    else:
-        deg_med = float(deg_threshold)
+        raise ValueError(
+            "deg_threshold must be explicitly supplied (fit on calibration/train data via fit_degree_threshold)"
+        )
+    deg_med = float(deg_threshold)
     low_deg = (obs_degree <= deg_med).astype(np.int64)
     # 4 groups: (ancestry in {EUR=0, SAS=1}) x (degree in {high=0, low=1})
     groups = np.asarray(node_ancestry, dtype=np.int64) * 2 + low_deg

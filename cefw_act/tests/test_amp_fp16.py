@@ -189,12 +189,12 @@ def test_multiple_of_8_alignment_and_feature_contract_preserved():
     assert wm.encoder[0].in_features == 144
     assert wm.outcome_head[2].in_features == 128
     assert wm.transition[0].in_features == 176
-    assert wm.delta_head[0].in_features == 96
+    assert wm.delta_head[0].in_features == 176
     _assert_all_linear_aligned_8(wm, "CEFWWorldModel")
 
     member = CEFWProbabilisticMember(ego_dim=140, embed_dim=64, hidden_dim=128, num_rel_types=4)
     assert member.encoder[0].in_features == 144
-    assert member.delta_head[0].in_features == 96
+    assert member.delta_head[0].in_features == 176
     _assert_all_linear_aligned_8(member, "CEFWProbabilisticMember")
 
     ens = CEFWProbabilisticEnsemble(ego_dim=140, num_members=2, embed_dim=64, hidden_dim=128, num_rel_types=4)

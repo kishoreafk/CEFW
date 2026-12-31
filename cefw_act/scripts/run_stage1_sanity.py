@@ -10,6 +10,7 @@ Tests:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import sys
@@ -25,6 +26,14 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from cefw_act.multi_gpu import (
+    PoolResult,
+    add_num_gpus_arg,
+    format_device_banner,
+    get_device_name,
+    gpu_telemetry_dict,
+    resolve_worker_devices,
+)
 from cefw_act.data.ego_cache import EgoSubgraphCache
 from cefw_act.data.split_verifier import verify_oracle_integrity
 from cefw_act.data.synthetic_oracle import SyntheticConflictOracle
@@ -42,12 +51,14 @@ from cefw_act.reproducibility import split_train_val_genes
 from cefw_act.seeding import seed_all
 
 
-def get_mem_stats() -> dict:
+def get_mem_stats(device: torch.device | None = None) -> dict:
     proc = psutil.Process(os.getpid())
     rss_gb = proc.memory_info().rss / (1024 ** 3)
-    if torch.cuda.is_available():
-        vram_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
-        device_str = torch.cuda.get_device_name(0)
+    use_cuda = torch.cuda.is_available() and (device is None or device.type == "cuda")
+    if use_cuda:
+        dev_idx = 0 if (device is None or device.index is None) else device.index
+        vram_gb = torch.cuda.max_memory_allocated(dev_idx) / (1024 ** 3)
+        device_str = torch.cuda.get_device_name(dev_idx)
     else:
         vram_gb = 0.0
         device_str = "CPU-only (no CUDA GPU present)"
@@ -60,15 +71,25 @@ def get_mem_stats() -> dict:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Stage 1 Sanity Gate")
+    add_num_gpus_arg(ap)
+    args = ap.parse_args()
+
     cfg_path = ROOT / "cefw_act" / "configs" / "synthetic.yaml"
     with open(cfg_path) as f:
         cfg = yaml.safe_load(f)
 
     seed = int(cfg.get("seed", 42))
     seed_all(seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    visible_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    devices = resolve_worker_devices(1, num_gpus=args.num_gpus)
+    device_str = devices[0]
+    device = torch.device(device_str)
+    if device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.set_device(device)
+        torch.cuda.reset_peak_memory_stats(device)
 
-    print(f"[Stage 1] Running sanity gate on device={device} seed={seed}")
+    print(f"[Stage 1] Running sanity gate on device={device} seed={seed} | {format_device_banner(devices)}")
     t0 = time.perf_counter()
 
     # 1. Build synthetic oracle and verify zero leakage
@@ -212,7 +233,18 @@ def main() -> int:
     rollout_sec_warm = time.perf_counter() - t_warm
     assert np.allclose(scores_b, scores_b2, atol=1e-5)
 
-    mem = get_mem_stats()
+    mem = get_mem_stats(device)
+    pool_res = PoolResult(
+        results=[],
+        visible_gpu_count=visible_gpus,
+        num_devices_used=len(devices),
+        devices=list(devices),
+        device_names={device_str: get_device_name(device_str)},
+        per_gpu_peak_vram_gb={device_str: mem["peak_vram_gb"]},
+        peak_vram_gb=mem["peak_vram_gb"],
+        used_multiprocessing=False,
+    )
+    telemetry = gpu_telemetry_dict(pool_res)
     total_sec = time.perf_counter() - t0
 
     # Gate checks
@@ -249,6 +281,7 @@ def main() -> int:
             "wm_val_outcome_acc": wm_logs["outcome_acc"],
             "scorer_metrics": scorer_metrics,
             **mem,
+            **telemetry,
         },
         "oracle_summary": oracle.summary(),
     }

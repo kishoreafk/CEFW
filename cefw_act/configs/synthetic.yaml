@@ -51,6 +51,7 @@ world_model:
   weight_decay: 0.001
   epochs: 120
   batch_size: 512
+  lambda_delta: 3.0
   lambda_ce: 1.5
   lambda_var: 1.0
   vicreg_sim_coeff: 0.0
@@ -91,6 +92,8 @@ acquisition:
   batch_size: 20
   eps_greedy: 0.05
   temperature: 0.5
+  cefw_temperature: 0.12
+  diversity_rho: 0.4
   stability_top_k: 50
   stability_threshold: 0.90
   stage1_rollout_count: 2000
