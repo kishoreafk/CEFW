@@ -164,9 +164,9 @@ def _score_prob_member(vm: dict) -> float:
         + 0.6 * vm["spearman_rho_expected"]
         + 1.2 * vm["recall_at_10"]
         + 0.6 * vm["outcome_acc"]
-        - 0.4 * vm["delta_rmse"]
+        - 1.8 * vm["delta_rmse"]
         - 0.25 * vm.get("val_nll", 0.0)
-        - 0.5 * vm.get("val_ece", 0.0)
+        - 0.25 * vm.get("val_ece", 0.0)
     )
 
 
@@ -292,6 +292,28 @@ def _non_null_corr_loss(
         t_var = (t_c * t_c).sum()
         r = (cov / torch.sqrt((p_var + eps) * (t_var + eps))).clamp(-1.0, 1.0)
         return torch.where(nn_count >= float(min_count), 1.0 - r, p_f.new_tensor(0.0))
+
+
+def _vmap_cross_entropy(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    weight: Optional[torch.Tensor] = None,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    """vmap-compatible weighted cross-entropy with optional label smoothing (Muller et al. 2019)."""
+    eps = float(label_smoothing)
+    if eps <= 0.0:
+        return F.cross_entropy(logits, target, weight=weight)
+    num_classes = logits.shape[-1]
+    log_probs = F.log_softmax(logits, dim=-1)
+    one_hot = F.one_hot(target, num_classes=num_classes).to(dtype=log_probs.dtype)
+    smooth_target = (1.0 - eps) * one_hot + (eps / float(num_classes))
+    if weight is not None:
+        w = weight.to(dtype=log_probs.dtype)
+        per_sample = -(smooth_target * log_probs * w).sum(dim=-1)
+        denom = (smooth_target * w).sum().clamp(min=1e-12)
+        return per_sample.sum() / denom
+    return -(smooth_target * log_probs).sum(dim=-1).mean()
 
 
 def _non_null_delta_loss(
@@ -1132,9 +1154,11 @@ class CEFWProbabilisticMember(CEFWWorldModel):
                 ce_weights,
             ) = args
             beta_nll = kwargs["beta_nll"]
+            lambda_delta = float(kwargs.get("lambda_delta", 1.0))
             lambda_nll = kwargs["lambda_nll"]
             lambda_ce = kwargs["lambda_ce"]
             lambda_var = kwargs["lambda_var"]
+            outcome_label_smoothing = float(kwargs.get("outcome_label_smoothing", 0.0))
             var_c = kwargs["var_c"]
             cov_c = kwargs["cov_c"]
 
@@ -1143,7 +1167,9 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             z_all = self.encode(torch.cat([cls_xv_b, cls_xu_b, tr_xv_b, tr_xu_b, tr_xv_full_b], dim=0))
             zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
             o_logits = self.predict_outcome_logits(zc_v, zc_u, cls_rel_b, cls_anc_b)
-            loss_ce = F.cross_entropy(o_logits, cls_y_b, weight=ce_weights)
+            loss_ce = _vmap_cross_entropy(
+                o_logits, cls_y_b, weight=ce_weights, label_smoothing=outcome_label_smoothing
+            )
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(zt_v, zt_u, tr_rel_b, tr_anc_b, tr_oidx_b)
             nn_b = (tr_oidx_b != 1)
@@ -1159,7 +1185,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
             loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
             return (
-                1.0 * loss_delta
+                lambda_delta * loss_delta
                 + lambda_nll * loss_nll
                 + 0.35 * loss_lat
                 + 1.05 * loss_nce
@@ -1535,8 +1561,10 @@ def _train_prob_member(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
     bs = int(cfg.get("ens_batch_size", 512))
     eval_every = max(1, int(cfg.get("ens_eval_every", 10)))
+    lambda_delta = float(cfg.get("lambda_delta", 1.0))
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 1.0))
+    outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
@@ -1588,7 +1616,9 @@ def _train_prob_member(
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu[ic], tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 o_logits = model.predict_outcome_logits(zc_v, zc_u, cls_rel[ic], cls_anc[ic])
-                loss_ce = F.cross_entropy(o_logits, cls_y[ic], weight=ce_weights)
+                loss_ce = F.cross_entropy(
+                    o_logits, cls_y[ic], weight=ce_weights, label_smoothing=outcome_label_smoothing
+                )
 
                 z_prime, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it])
                 nn_b = (tr_oidx[it] != 1)
@@ -1604,7 +1634,7 @@ def _train_prob_member(
                 z_pool = torch.cat([zc_v, zc_u, zt_v], dim=0)
                 loss_vic, _, _ = compute_vicreg_reg(z_pool, var_coeff=var_c, cov_coeff=cov_c)
                 loss = (
-                    1.0 * loss_delta
+                    lambda_delta * loss_delta
                     + lambda_nll * loss_nll
                     + 0.35 * loss_lat
                     + 1.05 * loss_nce
@@ -1636,7 +1666,7 @@ def _train_prob_member(
                 + 0.6 * vm["spearman_rho_expected"]
                 + 1.2 * vm["recall_at_10"]
                 + 0.6 * vm["outcome_acc"]
-                - 0.4 * vm["delta_rmse"]
+                - 1.8 * vm["delta_rmse"]
                 - val_nll_weight * raw_val_nll
             )
             if score > best_score:
@@ -1693,8 +1723,10 @@ def train_cefw_ensemble(
     eval_every = max(1, int(cfg.get("ens_eval_every", 10)))
     lr = float(cfg.get("lr", 0.0025))
     wd = float(cfg.get("weight_decay", 0.001))
+    lambda_delta = float(cfg.get("lambda_delta", 1.0))
     lambda_ce = float(cfg.get("lambda_ce", 1.5))
     lambda_var = float(cfg.get("lambda_var", 1.0))
+    outcome_label_smoothing = float(cfg.get("outcome_label_smoothing", 0.0))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(cfg.get("lambda_nll", 0.75))
@@ -1749,8 +1781,6 @@ def train_cefw_ensemble(
     boot_cls = torch.from_numpy(np.stack(boot_cls_list, axis=0)).to(device)
     boot_tr = torch.from_numpy(np.stack(boot_tr_list, axis=0)).to(device)
 
-    bs_c = min(bs, n_boot_cls)
-    bs_t = min(bs, n_boot_tr)
     steps_per_ep = max(1, max(n_boot_cls, n_boot_tr) // bs)
 
     torch.manual_seed(base_seed + 1009)
@@ -1767,9 +1797,11 @@ def train_cefw_ensemble(
     step_kwargs = {
         "_mode": "ens_train_step",
         "beta_nll": beta_nll,
+        "lambda_delta": lambda_delta,
         "lambda_nll": lambda_nll,
         "lambda_ce": lambda_ce,
         "lambda_var": lambda_var,
+        "outcome_label_smoothing": outcome_label_smoothing,
         "var_c": var_c,
         "cov_c": cov_c,
     }
@@ -1804,12 +1836,12 @@ def train_cefw_ensemble(
 
     for ep in range(epochs):
         template.train()
-        for _ in range(steps_per_ep):
+        cls_member_batches = [_iter_epoch_batches(n_boot_cls, bs, steps_per_ep, device) for _ in range(M)]
+        tr_member_batches = [_iter_epoch_batches(n_boot_tr, bs, steps_per_ep, device) for _ in range(M)]
+        for step_idx in range(steps_per_ep):
             opt.zero_grad()
-            rc = torch.randint(0, n_boot_cls, (M, bs_c), device=device)
-            rt = torch.randint(0, n_boot_tr, (M, bs_t), device=device)
-            ic = torch.gather(boot_cls, 1, rc)
-            it = torch.gather(boot_tr, 1, rt)
+            ic = torch.stack([boot_cls[mi, cls_member_batches[mi][step_idx]] for mi in range(M)], dim=0)
+            it = torch.stack([boot_tr[mi, tr_member_batches[mi][step_idx]] for mi in range(M)], dim=0)
             with amp_autocast(device, use_amp=use_amp):
                 losses = vmapped_train_step(params, buffers, ic, it)
                 total_loss = losses.sum()

@@ -27,11 +27,17 @@ ego_cache:
 base_scorer:
   hidden_dim: 64
   num_heads: 4
-  dropout: 0.15
-  lr: 0.003
-  weight_decay: 0.0005
-  epochs: 40
+  dropout: 0.30
+  lr: 0.0015
+  weight_decay: 0.02
+  epochs: 60
   batch_size: 256
+  warmup_epochs: 5
+  drop_edge_rate: 0.15
+  label_smoothing: 0.05
+  ema_decay: 0.95
+  early_stopping_patience: 15
+  selection_metric: "val_auroc_bce"
 
 world_model:
   embed_dim: 64
@@ -39,11 +45,21 @@ world_model:
   lr: 0.0025
   weight_decay: 0.001
   epochs: 90
+  ens_epochs: 90
+  ens_batch_size: 256
+  ens_eval_every: 5
   loto_epochs: 35
   loto_class_prior_bias: true
+  loto_tissue_balanced: true
+  loto_bias_l2: 0.05
+  loto_tissue_variance_shrinkage: true
   batch_size: 256
+  beta_nll: 0.5
+  lambda_delta: 4.0
+  lambda_nll: 0.75
   lambda_ce: 1.5
   lambda_var: 1.0
+  outcome_label_smoothing: 0.08
   vicreg_var_coeff: 2.0
   vicreg_cov_coeff: 0.08
 
@@ -67,6 +83,8 @@ conformal:
   use_mvcp: false
   use_mondrian_tv: true
   mvcp_eta: 0.08
+  adaptive_density_ratio: true
+  pac_delta: 0.05
   top_k_pool: 400
 
 acquisition:

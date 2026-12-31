@@ -564,6 +564,9 @@ def fit_ensemble_outcome_temperature(
     nll_weighting: str = "unweighted",
     class_prior_bias: bool = False,
     t_bounds: Tuple[float, float] = (0.5, 15.0),
+    fold_ids: Optional[np.ndarray] = None,
+    bias_l2: float = 1e-4,
+    tissue_variance_shrinkage: bool = False,
 ) -> Tuple[float, Optional[np.ndarray], dict]:
     """Fit scalar T_out on per-member OOF logits [M, N, 3] using exact ensemble aggregation.
 
@@ -572,8 +575,13 @@ def fit_ensemble_outcome_temperature(
         on ensemble-averaged probabilities (guarantees monotonic OOF NLL improvement).
       - `nll_weighting="matched"`: minimizes class-balanced NLL weighted by
         `w_c = N / (3 * N_c)` matching `_train_prob_member`'s `ce_weights`.
-      - `class_prior_bias=True`: adds centered log-prior bias `-log(w_c)` to remove
-        the inverse-frequency logit shift before fitting `T_out` on unweighted NLL.
+      - `class_prior_bias=True`: jointly optimizes `(T_out, logit_bias)` with zero-mean class
+        bias regularized by `bias_l2` (Guo et al., ICML 2017; Menon et al., ICLR 2021).
+      - `fold_ids`: optional per-sample observed-tissue fold IDs [N]. When supplied with >= 2
+        distinct folds, macro-averages the NLL objective equally across observed tissue folds
+        so a single large non-target tissue cannot dominate held-out tissue calibration.
+      - `tissue_variance_shrinkage=True`: applies Empirical Bayes James-Stein shrinkage to
+        `logit_bias` based on across-fold agreement strictly inside observed G_0 folds.
     """
     if nll_weighting not in ("matched", "unweighted"):
         raise ValueError(f"Unsupported nll_weighting={nll_weighting!r}; expected 'matched' or 'unweighted'")
@@ -595,10 +603,28 @@ def fit_ensemble_outcome_temperature(
     else:
         sample_w = np.ones(len(y_arr), dtype=np.float64)
 
+    tissue_balanced = False
+    uniq_folds: Optional[np.ndarray] = None
+    fold_arr: Optional[np.ndarray] = None
+    if fold_ids is not None and len(fold_ids) == len(y_arr):
+        fold_arr = np.asarray(fold_ids, dtype=np.int64)
+        uniq_folds = np.unique(fold_arr)
+        if len(uniq_folds) >= 2:
+            tissue_balanced = True
+            k_folds = float(len(uniq_folds))
+            fold_w = np.ones(len(y_arr), dtype=np.float64)
+            for fid in uniq_folds:
+                mf = fold_arr == fid
+                nf = float(mf.sum())
+                if nf > 0.0:
+                    fold_w[mf] = 1.0 / (k_folds * nf)
+            sample_w = sample_w * fold_w
+
     w_sum = float(np.maximum(sample_w.sum(), 1e-12))
     row_idx = np.arange(len(y_arr))
     log_t_lo = float(np.log(max(t_bounds[0], 1e-4)))
     log_t_hi = float(np.log(max(t_bounds[1], t_bounds[0] + 1e-3)))
+    eff_bias_l2 = max(float(bias_l2), 0.0)
 
     def _eval_nll(t: float, bias_vec: Optional[np.ndarray]) -> float:
         p = np.clip(
@@ -619,8 +645,9 @@ def fit_ensemble_outcome_temperature(
         def _joint_obj(params_3: np.ndarray) -> float:
             lt, b0, b1 = float(params_3[0]), float(params_3[1]), float(params_3[2])
             b_vec = np.array([b0, b1, -(b0 + b1)], dtype=np.float64)
-            return _eval_nll(float(np.exp(lt)), b_vec) + 1e-4 * float(np.sum(b_vec ** 2))
+            return _eval_nll(float(np.exp(lt)), b_vec) + eff_bias_l2 * float(np.sum(b_vec ** 2))
 
+        best_obj = obj_before
         best_nll = obj_before
         best_t = 1.0
         best_b = np.zeros(3, dtype=np.float64)
@@ -632,15 +659,58 @@ def fit_ensemble_outcome_temperature(
             res_j = minimize(_joint_obj, x0=x0, method="L-BFGS-B", bounds=bounds_3)
             cand_t = float(np.exp(res_j.x[0]))
             cand_b = np.array([res_j.x[1], res_j.x[2], -(res_j.x[1] + res_j.x[2])], dtype=np.float64)
+            cand_obj = float(res_j.fun)
             cand_nll = _eval_nll(cand_t, cand_b)
-            if cand_nll < best_nll:
+            if cand_obj < best_obj:
+                best_obj = cand_obj
                 best_nll = cand_nll
                 best_t = cand_t
                 best_b = cand_b
+
+        bias_shrinkage: Optional[List[float]] = None
+        if tissue_variance_shrinkage and tissue_balanced and fold_arr is not None and uniq_folds is not None:
+            fold_biases = []
+            k_f = len(uniq_folds)
+            for fid in uniq_folds:
+                mf = fold_arr == fid
+                if int(mf.sum()) < 4:
+                    continue
+                lm_f = logits_members[:, mf, :]
+                y_f = y_arr[mf]
+                r_f = np.arange(len(y_f))
+
+                def _fold_b_obj(b_2: np.ndarray) -> float:
+                    bv = np.array([float(b_2[0]), float(b_2[1]), -float(b_2[0] + b_2[1])], dtype=np.float64)
+                    pf = np.clip(ensemble_probs_from_member_logits_np(lm_f, temp=best_t, logit_bias=bv), 1e-7, 1.0)
+                    return float(-np.mean(np.log(pf[r_f, y_f]))) + eff_bias_l2 * float(np.sum(bv ** 2))
+
+                res_fb = minimize(_fold_b_obj, x0=np.zeros(2, dtype=np.float64), method="L-BFGS-B", bounds=[(-4.0, 4.0), (-4.0, 4.0)])
+                fold_biases.append(np.array([res_fb.x[0], res_fb.x[1], -(res_fb.x[0] + res_fb.x[1])], dtype=np.float64))
+
+            if len(fold_biases) >= 2:
+                fb_mat = np.stack(fold_biases, axis=0)
+                mu_b = fb_mat.mean(axis=0)
+                se2_b = fb_mat.var(axis=0, ddof=1) / float(len(fold_biases))
+                shrink = np.clip((mu_b ** 2 - se2_b) / np.maximum(mu_b ** 2, 1e-8), 0.0, 1.0)
+                shrunk_b = best_b * shrink
+                shrunk_b = shrunk_b - shrunk_b.mean()
+                res_t = minimize_scalar(
+                    lambda lt: _eval_nll(float(np.exp(lt)), shrunk_b),
+                    bounds=(log_t_lo, log_t_hi),
+                    method="bounded",
+                )
+                best_t = float(np.exp(res_t.x))
+                best_b = shrunk_b
+                best_nll = _eval_nll(best_t, best_b)
+                bias_shrinkage = [round(float(s), 4) for s in shrink]
+
         return best_t, best_b, {
             "obj_before": round(obj_before, 4),
             "obj_after": round(best_nll, 4),
             "class_weights": [round(float(w), 4) for w in inv_freq_w],
+            "tissue_balanced": tissue_balanced,
+            "bias_l2": eff_bias_l2,
+            "bias_shrinkage": bias_shrinkage,
         }
 
     def objective(log_t: float) -> float:
@@ -656,6 +726,9 @@ def fit_ensemble_outcome_temperature(
         "obj_before": round(objective(0.0), 4),
         "obj_after": round(float(res.fun), 4),
         "class_weights": [round(float(w), 4) for w in inv_freq_w],
+        "tissue_balanced": tissue_balanced,
+        "bias_l2": eff_bias_l2,
+        "bias_shrinkage": None,
     }
 
 
@@ -677,8 +750,10 @@ def _train_loto_fold_ensemble_vmap(
     eval_every = max(1, int(fold_cfg.get("ens_eval_every", 10)))
     lr = float(fold_cfg.get("lr", 0.0025))
     wd = float(fold_cfg.get("weight_decay", 0.001))
+    lambda_delta = float(fold_cfg.get("lambda_delta", 1.0))
     lambda_ce = float(fold_cfg.get("lambda_ce", 1.5))
     lambda_var = float(fold_cfg.get("lambda_var", 1.0))
+    outcome_label_smoothing = float(fold_cfg.get("outcome_label_smoothing", 0.0))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
     lambda_nll = float(fold_cfg.get("lambda_nll", 0.75))
@@ -749,9 +824,11 @@ def _train_loto_fold_ensemble_vmap(
     step_kwargs = {
         "_mode": "ens_train_step",
         "beta_nll": beta_nll,
+        "lambda_delta": lambda_delta,
         "lambda_nll": lambda_nll,
         "lambda_ce": lambda_ce,
         "lambda_var": lambda_var,
+        "outcome_label_smoothing": outcome_label_smoothing,
         "var_c": var_c,
         "cov_c": cov_c,
     }
@@ -906,6 +983,9 @@ def fit_loto_ensemble_outcome_temp(
     include_masked16_diag: bool = False,
     val_frac: float = 0.20,
     use_vmap: bool = True,
+    tissue_balanced: Optional[bool] = None,
+    bias_l2: Optional[float] = None,
+    tissue_variance_shrinkage: Optional[bool] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -951,8 +1031,16 @@ def fit_loto_ensemble_outcome_temp(
     oof_logits_members: List[np.ndarray] = []
     oof_logits_m16_members: List[np.ndarray] = []
     oof_y: List[np.ndarray] = []
+    oof_fold_ids: List[np.ndarray] = []
     per_tissue: Dict[str, dict] = {}
     skipped_folds: List[dict] = []
+    eff_tissue_balanced = bool(wm_cfg.get("loto_tissue_balanced", True)) if tissue_balanced is None else bool(tissue_balanced)
+    eff_bias_l2 = float(wm_cfg.get("loto_bias_l2", 1e-4)) if bias_l2 is None else float(bias_l2)
+    eff_tvs = (
+        bool(wm_cfg.get("loto_tissue_variance_shrinkage", False))
+        if tissue_variance_shrinkage is None
+        else bool(tissue_variance_shrinkage)
+    )
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1060,6 +1148,7 @@ def fit_loto_ensemble_outcome_temp(
         y_va = outcome_val_to_idx(fold_eval["cls_outcome"])
         oof_logits_members.append(l_va_m)
         oof_y.append(y_va)
+        oof_fold_ids.append(np.full(len(y_va), fi, dtype=np.int64))
         raw_metrics = compute_3class_cal_metrics(
             ensemble_probs_from_member_logits_np(l_va_m, temp=1.0), y_va
         )
@@ -1099,12 +1188,16 @@ def fit_loto_ensemble_outcome_temp(
 
     L_members = np.concatenate(oof_logits_members, axis=1)  # [M, N_oof, 3]
     Y_oof = np.concatenate(oof_y, axis=0)
+    F_oof = np.concatenate(oof_fold_ids, axis=0) if eff_tissue_balanced else None
 
     t_opt, logit_bias, fit_info = fit_ensemble_outcome_temperature(
         L_members,
         Y_oof,
         nll_weighting=nll_weighting,
         class_prior_bias=class_prior_bias,
+        fold_ids=F_oof,
+        bias_l2=eff_bias_l2,
+        tissue_variance_shrinkage=eff_tvs,
     )
     before_metrics = compute_3class_cal_metrics(
         ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
@@ -1142,6 +1235,9 @@ def fit_loto_ensemble_outcome_temp(
             Y_oof,
             nll_weighting=nll_weighting,
             class_prior_bias=class_prior_bias,
+            fold_ids=F_oof,
+            bias_l2=eff_bias_l2,
+            tissue_variance_shrinkage=eff_tvs,
         )
         audit["T_out_loto_masked16"] = round(t_m16, 4)
         audit["plain_before"] = before_metrics

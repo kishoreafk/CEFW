@@ -17,8 +17,33 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from scipy.stats import beta as _beta_dist
 
 from cefw_act.data.split_verifier import verify_disjoint_splits
+
+
+def vovk_pac_alpha(alpha: float, ess: float, delta: float) -> float:
+    """Exact finite-sample Beta training-conditional PAC miscoverage level (Vovk 2012; Bates et al. 2021).
+
+    For a calibration set of Kish effective sample size `ess` and nominal target miscoverage `alpha`,
+    returns the largest `alpha_eff <= alpha` such that the Beta((1 - alpha_eff) * ess, alpha_eff * ess + 1)
+    coverage distribution satisfies P(Cov >= 1 - alpha) >= 1 - delta.
+    """
+    a = float(np.clip(alpha, 1e-4, 0.5))
+    d = float(np.clip(delta, 1e-4, 0.999))
+    ess_f = float(max(ess, 1.0))
+    if float(_beta_dist.cdf(1.0 - a, (1.0 - a) * ess_f, a * ess_f + 1.0)) <= d:
+        return a
+    lo, hi = 1e-4, a
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        a_p = max((1.0 - mid) * ess_f, 1e-6)
+        b_p = max(mid * ess_f + 1.0, 1e-6)
+        if float(_beta_dist.cdf(1.0 - a, a_p, b_p)) <= d:
+            lo = mid
+        else:
+            hi = mid
+    return float(lo)
 
 
 def sigmoid(x: np.ndarray) -> np.ndarray:
@@ -103,6 +128,7 @@ class ConformalShortlistTracker:
         min_mondrian_group_n: int = 10,
         max_weight: Optional[float] = None,
         adaptive_density_ratio: bool = False,
+        pac_delta: Optional[float] = None,
     ):
         self.alpha = float(alpha)
         # Kept for API backward compatibility; no longer used as a 0.05 clamp on O(1/|U_t|) propensities.
@@ -114,6 +140,7 @@ class ConformalShortlistTracker:
         self.min_mondrian_group_n = int(min_mondrian_group_n)
         self.max_weight = float(max_weight) if max_weight is not None else None
         self.adaptive_density_ratio = bool(adaptive_density_ratio)
+        self.pac_delta = float(pac_delta) if pac_delta is not None else None
 
         # History of per-calibration-node round tags & inverse-propensity / density-ratio weights
         self._cal_round_weights: Optional[np.ndarray] = None
@@ -311,16 +338,21 @@ class ConformalShortlistTracker:
                 w_g = np.ones_like(w_g)
                 w_g_sum = float(len(w_g))
             ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
-            tw_eff = self._ess_aware_test_weight(n_g, ess, self.alpha)
+            alpha_g = (
+                vovk_pac_alpha(self.alpha, ess, self.pac_delta)
+                if self.pac_delta is not None
+                else self.alpha
+            )
+            tw_eff = self._ess_aware_test_weight(n_g, ess, alpha_g)
             tw_g = float(np.mean(w_g)) * tw_eff
-            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_eff)
+            q_g = weighted_conformal_quantile(sc_g, w_g, alpha_g, test_weight=tw_eff)
 
             if ess < ess_threshold:
                 lam = ess / ess_threshold
                 q_blend = (1.0 - lam) * q_base + lam * q_g
                 # Finite-sample weighted empirical coverage check including ESS-aware test_weight
                 cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(w_g_sum + tw_g, 1e-12))
-                if cov_g < (1.0 - self.alpha):
+                if cov_g < (1.0 - alpha_g):
                     q_blend = max(q_blend, q_g)
             else:
                 q_blend = q_g
@@ -363,15 +395,20 @@ class ConformalShortlistTracker:
                 w_g = np.ones_like(w_g)
                 w_g_sum = float(len(w_g))
             ess = (w_g_sum ** 2) / max(float((w_g ** 2).sum()), 1e-12)
-            tw_eff = self._ess_aware_test_weight(n_g, ess, self.alpha)
+            alpha_g = (
+                vovk_pac_alpha(self.alpha, ess, self.pac_delta)
+                if self.pac_delta is not None
+                else self.alpha
+            )
+            tw_eff = self._ess_aware_test_weight(n_g, ess, alpha_g)
             tw_g = float(np.mean(w_g)) * tw_eff
-            q_g = weighted_conformal_quantile(sc_g, w_g, self.alpha, test_weight=tw_eff)
+            q_g = weighted_conformal_quantile(sc_g, w_g, alpha_g, test_weight=tw_eff)
 
             if ess < ess_threshold:
                 lam = ess / ess_threshold
                 q_blend = (1.0 - lam) * q_global + lam * q_g
                 cov_g = float(np.sum(w_g * (sc_g <= q_blend)) / max(w_g_sum + tw_g, 1e-12))
-                if cov_g < (1.0 - self.alpha):
+                if cov_g < (1.0 - alpha_g):
                     q_blend = max(q_blend, q_g)
                 group_q[int(g)] = float(np.clip(q_blend, 0.0, 1.0))
             else:
@@ -495,16 +532,23 @@ class ConformalShortlistTracker:
         if len(w_comb) > 0:
             w_comb = w_comb / max(float(w_comb.mean()), 1e-12)
 
+        if self.pac_delta is not None and len(w_comb) > 0:
+            w_comb_sum = float(w_comb.sum())
+            ess_global = (w_comb_sum ** 2) / max(float((w_comb ** 2).sum()), 1e-12)
+            alpha_global = vovk_pac_alpha(self.alpha, ess_global, self.pac_delta)
+        else:
+            alpha_global = self.alpha
+
         if self.use_mondrian_tv:
             # 4a) Exact finite-sample Mondrian + density-ratio/IW * TV-decay quantiles
-            q_base = weighted_conformal_quantile(cal_scores, w_comb, self.alpha, test_weight=1.0)
+            q_base = weighted_conformal_quantile(cal_scores, w_comb, alpha_global, test_weight=1.0)
             q_per_node = self._compute_mondrian_tv_quantiles(
                 cal_scores, w_comb, cal_groups, cand_groups, q_base
             )
         else:
             # 4b) MVCP + density-ratio/IW * TV-decay
-            q_global = weighted_conformal_quantile(cal_scores, w_comb, self.alpha, test_weight=1.0)
-            q_curr_unw = weighted_conformal_quantile(cal_scores, np.ones(len(cal_scores)), self.alpha, test_weight=1.0)
+            q_global = weighted_conformal_quantile(cal_scores, w_comb, alpha_global, test_weight=1.0)
+            q_curr_unw = weighted_conformal_quantile(cal_scores, np.ones(len(cal_scores)), alpha_global, test_weight=1.0)
             q_base = max(q_global, 0.5 * (q_global + q_curr_unw))
             q_per_node = self._compute_mvcp_quantiles(cal_scores, w_comb, cal_groups, cand_groups, q_base)
 
