@@ -552,6 +552,7 @@ def _worker_canonical_seed(
         in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
         num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
         causal_rel_types=CAUSAL_REL_TYPES, dropout=cfg["base_scorer"]["dropout"],
+        use_feature_skip=bool(cfg["base_scorer"].get("use_feature_skip", False)),
     )
     tr_fit, tr_val_select, tr_temp_cal = split_train_genes_three_way(
         oracle.train_genes, seed=seed, tr_fit=oracle.tr_fit, tr_val=oracle.tr_val
@@ -605,12 +606,21 @@ def _worker_canonical_seed(
         class_prior_bias=loto_class_prior_bias,
     )
 
-    det_wm = CEFWWorldModel(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
+    wide_delta = bool(cfg["world_model"].get("wide_delta_head", False))
+
+    det_wm = CEFWWorldModel(
+        ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
+        use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
+    )
     det_wm, det_val = train_cefw_world_model(
         det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
     )
 
-    ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    ens_wm = CEFWProbabilisticEnsemble(
+        ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4,
+        use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
+    )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,
         base_seed=seed, beta_nll=beta_nll, cal_data=va_cal_wm,
