@@ -50,8 +50,17 @@ def _iter_run_blocks(workflow: Dict[str, Any]) -> List[str]:
 
 def test_main_workflow_yaml_structure_permissions_and_inputs():
     wf = _load_yaml(MAIN_WORKFLOW_PATH)
+    ci_wf = _load_yaml(WORKFLOWS_DIR / "ci.yml")
     on_block = _get_on_block(wf)
 
+    # workflow_run trigger chained to CEFW Split Integrity & Pytest CI completion
+    assert "workflow_run" in on_block
+    wf_run = on_block["workflow_run"]
+    assert wf_run["workflows"] == [ci_wf["name"]]
+    assert wf_run["workflows"] == ["CEFW Split Integrity & Pytest CI"]
+    assert wf_run["types"] == ["completed"]
+
+    # workflow_dispatch trigger preserved with expected inputs and defaults
     assert "workflow_dispatch" in on_block
     inputs = on_block["workflow_dispatch"]["inputs"]
     for key in (
@@ -67,8 +76,66 @@ def test_main_workflow_yaml_structure_permissions_and_inputs():
         assert key in inputs, f"Missing workflow_dispatch input {key!r}"
 
     assert inputs["script"]["default"] == "scripts/run_stage1_sanity.py"
+    assert inputs["script_args"]["default"] == ""
+    assert inputs["git_ref"]["default"] == ""
+    assert inputs["kernel_title"]["default"] == "CEFW GPU Benchmark"
+    assert inputs["kernel_slug"]["default"] == ""
     assert inputs["machine_shape"]["default"] == "NvidiaTeslaT4X2"
+    assert inputs["sleep_time"]["default"] == "30"
+    assert inputs["timeout_minutes"]["default"] == "45"
     assert wf.get("permissions") == {"contents": "read"}
+
+    # Concurrency configured so back-to-back main merges queue cleanly
+    conc = wf.get("concurrency")
+    assert isinstance(conc, dict)
+    assert conc.get("group") == "kaggle-gpu-benchmark"
+    assert conc.get("cancel-in-progress") is False
+
+    # Job-level if: guard allows workflow_dispatch or successful main push workflow_run
+    job = wf["jobs"]["kaggle-benchmark"]
+    job_if = str(job.get("if", ""))
+    assert "github.event_name == 'workflow_dispatch'" in job_if
+    assert "github.event.workflow_run.conclusion == 'success'" in job_if
+    assert "github.event.workflow_run.head_branch == 'main'" in job_if
+    assert "github.event.workflow_run.event == 'push'" in job_if
+
+    # Checkout and validate steps propagate workflow_run.head_sha
+    steps = job["steps"]
+    checkout_step = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@v4"))
+    assert checkout_step.get("with", {}).get("ref") == "${{ github.event.workflow_run.head_sha || github.sha }}"
+
+    validate_step = next(s for s in steps if s.get("id") == "validate")
+    assert (
+        validate_step["env"]["INPUT_GIT_REF"]
+        == "${{ inputs.git_ref || github.event.workflow_run.head_sha || '' }}"
+    )
+
+
+def test_validate_inputs_workflow_run_defaults_with_empty_dispatch_inputs():
+    head_sha = "abcdef0123456789abcdef0123456789abcdef01"
+    cfg = kbw.validate_inputs(
+        kaggle_username="testuser",
+        kaggle_key="secret-key",
+        script="",
+        script_args="",
+        git_ref=head_sha,
+        default_git_ref="0000000000000000000000000000000000000000",
+        kernel_title="",
+        kernel_slug="",
+        machine_shape="",
+        sleep_time="",
+        timeout_minutes="",
+        repo="kishoreafk/CEFW",
+        repo_root=REPO_ROOT,
+    )
+    assert cfg["script"] == "scripts/run_stage1_sanity.py"
+    assert cfg["script_args"] == []
+    assert cfg["git_ref"] == head_sha
+    assert cfg["kernel_title"] == "CEFW GPU Benchmark"
+    assert cfg["kernel_slug"] == "cefw-gpu-benchmark"
+    assert cfg["machine_shape"] == "NvidiaTeslaT4X2"
+    assert cfg["sleep_time"] == 30
+    assert cfg["timeout_minutes"] == 45
 
 
 def test_main_workflow_steps_and_no_unsafe_interpolation():

@@ -1,6 +1,9 @@
 name: Kaggle GPU Benchmark
 
 on:
+  workflow_run:
+    workflows: ["CEFW Split Integrity & Pytest CI"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       script:
@@ -47,13 +50,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: kaggle-gpu-benchmark
+  cancel-in-progress: false
+
 jobs:
   kaggle-benchmark:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -67,7 +77,7 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           INPUT_SCRIPT: ${{ inputs.script }}
           INPUT_SCRIPT_ARGS: ${{ inputs.script_args }}
-          INPUT_GIT_REF: ${{ inputs.git_ref }}
+          INPUT_GIT_REF: ${{ inputs.git_ref || github.event.workflow_run.head_sha || '' }}
           INPUT_KERNEL_TITLE: ${{ inputs.kernel_title }}
           INPUT_KERNEL_SLUG: ${{ inputs.kernel_slug }}
           INPUT_MACHINE_SHAPE: ${{ inputs.machine_shape }}
