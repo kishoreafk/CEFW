@@ -376,17 +376,6 @@ def run_locked_episode(
         else:
             raise ValueError(f"Unknown policy: {policy_name}")
 
-        sel_scores = sc[local_sel]
-        extra_sel = [
-            (int(queries.src[i]), int(queries.rel_type[i]), int(queries.ancestry[i]),
-             float(oracle._oracle_outcome[queries.query_id[i]]), float(oracle._oracle_beta[queries.query_id[i]]))
-            if oracle._oracle_outcome[queries.query_id[i]] != 0 else None
-            for i in local_sel
-        ]
-        # True shift evaluated on UNMASKED frozen scorer (extract_local_2hop_tensors is unmasked)
-        true_shifts = exact_counterfactual_logit_shifts(
-            scorer, ego_wm, queries.dst[local_sel].tolist(), extra_edges=extra_sel, device=device, batch_size=64
-        )
         surr_corr = None
         if log_surr_corr:
             sel_scores = sc[local_sel]
@@ -608,10 +597,12 @@ def _worker_canonical_seed(
 
     use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
     wide_delta = bool(cfg["world_model"].get("wide_delta_head", False))
+    delta_raw_skip = bool(cfg["world_model"].get("delta_raw_feature_skip", False))
 
     det_wm = CEFWWorldModel(
         ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
         use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
+        delta_raw_feature_skip=delta_raw_skip,
     )
     det_wm, det_val = train_cefw_world_model(
         det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
@@ -620,6 +611,7 @@ def _worker_canonical_seed(
     ens_wm = CEFWProbabilisticEnsemble(
         ego_dim=ego_raw_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4,
         use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
+        delta_raw_feature_skip=delta_raw_skip,
     )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,

@@ -715,6 +715,377 @@ class ChannelDecoupledSignedHGT(nn.Module):
             p.requires_grad = False
 
 
+def _compute_sign_structural_features(
+    x: torch.Tensor,
+    s_src: torch.Tensor,
+    s_dst: torch.Tensor,
+) -> torch.Tensor:
+    """Compute SIGN-style multi-hop structural aggregations [1-hop mean, 1-hop max, 2-hop mean].
+
+    Strictly uses only the provided structural edge subset (s_src -> s_dst), guaranteeing
+    zero leakage when called on stripped tr_fit / tr_val subgraphs.
+    """
+    n_nodes, in_dim = x.shape
+    device, dtype = x.device, x.dtype
+    if s_src.numel() == 0:
+        zeros = torch.zeros(n_nodes, in_dim, device=device, dtype=dtype)
+        return torch.cat([zeros, zeros, zeros], dim=-1)
+
+    deg = torch.zeros(n_nodes, 1, device=device, dtype=dtype)
+    deg.index_add_(0, s_dst, torch.ones(s_dst.shape[0], 1, device=device, dtype=dtype))
+    inv_deg = torch.where(deg > 0.0, 1.0 / deg.clamp(min=1.0), torch.zeros_like(deg))
+
+    # 1-hop mean
+    h1_sum = torch.zeros(n_nodes, in_dim, device=device, dtype=dtype)
+    h1_sum.index_add_(0, s_dst, x[s_src])
+    h1_mean = h1_sum * inv_deg
+
+    # 1-hop max (zero-filled for isolated nodes)
+    h1_max = torch.full((n_nodes, in_dim), -1e9, device=device, dtype=dtype)
+    h1_max.index_reduce_(0, s_dst, x[s_src], reduce="amax", include_self=True)
+    h1_max = torch.where(deg > 0.0, h1_max, torch.zeros_like(h1_max))
+
+    # 2-hop mean (structural propagation of 1-hop mean)
+    h2_sum = torch.zeros(n_nodes, in_dim, device=device, dtype=dtype)
+    h2_sum.index_add_(0, s_dst, h1_mean[s_src])
+    h2_mean = h2_sum * inv_deg
+
+    return torch.cat([h1_mean, h1_max, h2_mean], dim=-1)
+
+
+class SIGNMultiHopScorer(nn.Module):
+    """SIGN-style Multi-Hop Tabular Residual MLP Scorer (Frasca et al., ICML 2020 GRL+).
+
+    Precomputes 0-hop (x_v), 1-hop structural mean/max, and 2-hop structural mean aggregations
+    strictly on structural edges, plus 1-hop causal signed aggregations on causal edges
+    (REL_GENE_TISSUE, REL_GENE_DISEASE). Preserves exact O(1)-hop structural-cache
+    counterfactual parity for witness scoring and world-model replay.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 64,
+        num_node_types: int = 4,
+        num_rel_types: int = 4,
+        num_ancestries: int = 2,
+        causal_rel_types: Tuple[int, ...] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
+        dropout: float = 0.35,
+    ):
+        super().__init__()
+        self.in_dim = int(in_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.num_rel_types = int(num_rel_types)
+        self.num_ancestries = int(num_ancestries)
+        self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
+        self.dropout = float(dropout)
+
+        self.node_type_emb = nn.Embedding(int(num_node_types), self.hidden_dim)
+        self.register_buffer("observed_rels", torch.ones(self.num_rel_types, dtype=torch.bool))
+        self.register_buffer("observed_ancestries", torch.ones(self.num_ancestries, dtype=torch.bool))
+
+        # 0-hop residual stem + 3x structural hop encoder + 1-hop signed causal encoder
+        self.x0_proj = nn.Sequential(
+            nn.Linear(self.in_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+        )
+        self.struct_proj = nn.Sequential(
+            nn.Linear(3 * self.in_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+        )
+        self.causal_proj = nn.Sequential(
+            nn.Linear(self.in_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+        )
+        fused_dim = 3 * self.hidden_dim + 6
+        self.res_in = nn.Sequential(
+            nn.Linear(fused_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+        )
+        self.res_block = nn.Sequential(
+            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+            nn.GELU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(self.hidden_dim, self.hidden_dim),
+            nn.LayerNorm(self.hidden_dim),
+        )
+        self.head = nn.Linear(self.hidden_dim, 1)
+        self.signed_readout_rel = nn.Linear(self.num_rel_types, 1, bias=False)
+        self.signed_readout_anc_res = nn.Linear(self.num_rel_types * self.num_ancestries, 1, bias=False)
+        self.conflict_readout = nn.Linear(6, 1, bias=False)
+
+    def set_observed_support(
+        self,
+        observed_rels: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+        observed_ancestries: Optional[Sequence[bool] | np.ndarray | torch.Tensor] = None,
+    ) -> None:
+        if observed_rels is not None:
+            r_t = torch.as_tensor(observed_rels, dtype=torch.bool, device=self.observed_rels.device)
+            if r_t.numel() == self.num_rel_types:
+                self.observed_rels.copy_(r_t.view(self.num_rel_types))
+        if observed_ancestries is not None:
+            a_t = torch.as_tensor(observed_ancestries, dtype=torch.bool, device=self.observed_ancestries.device)
+            if a_t.numel() == self.num_ancestries:
+                self.observed_ancestries.copy_(a_t.view(self.num_ancestries))
+        self.zero_unobserved_residuals()
+
+    @torch.no_grad()
+    def zero_unobserved_residuals(self) -> None:
+        anc_m = _effective_residual_mask(self.observed_ancestries, self.signed_readout_anc_res.weight.dtype)
+        anc_flat = anc_m.repeat(self.num_rel_types).unsqueeze(0)
+        self.signed_readout_anc_res.weight.mul_(anc_flat)
+
+    def split_graph_edges(
+        self,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]:
+        if edge_rel.numel() == 0:
+            empty = (edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta)
+            return empty, empty
+        causal_mask = torch.zeros_like(edge_rel, dtype=torch.bool)
+        for r in self.causal_rel_types:
+            causal_mask = causal_mask | (edge_rel == r)
+        struct_mask = ~causal_mask
+        struct_edges = (
+            edge_src[struct_mask], edge_dst[struct_mask], edge_rel[struct_mask],
+            edge_anc[struct_mask], edge_sign[struct_mask], edge_beta[struct_mask],
+        )
+        causal_edges = (
+            edge_src[causal_mask], edge_dst[causal_mask], edge_rel[causal_mask],
+            edge_anc[causal_mask], edge_sign[causal_mask], edge_beta[causal_mask],
+        )
+        return struct_edges, causal_edges
+
+    def _aggregate_causal_1hop(
+        self,
+        x_global: torch.Tensor,
+        n_centers: int,
+        c_src_global: torch.Tensor,
+        c_dst_local: torch.Tensor,
+        c_rel: torch.Tensor,
+        c_anc: torch.Tensor,
+        c_sign: torch.Tensor,
+        c_beta: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Aggregate 1-hop signed causal features, conflict stats, and signed readouts."""
+        device, dtype = x_global.device, x_global.dtype
+        in_dim = x_global.shape[1]
+        ek_dim = self.num_rel_types * self.num_ancestries
+        c1_signed = torch.zeros(n_centers, in_dim, device=device, dtype=dtype)
+        db_ek = torch.zeros(n_centers, ek_dim, device=device, dtype=dtype)
+        pos_w = torch.zeros(n_centers, device=device, dtype=dtype)
+        neg_w = torch.zeros(n_centers, device=device, dtype=dtype)
+        pos_cnt = torch.zeros(n_centers, device=device, dtype=dtype)
+        neg_cnt = torch.zeros(n_centers, device=device, dtype=dtype)
+
+        if c_src_global.numel() > 0:
+            c_beta_t = c_beta.to(dtype)
+            c_sign_t = c_sign.to(dtype)
+            c_w = (c_sign_t * c_beta_t).unsqueeze(-1)
+            abs_b = c_beta_t.abs()
+
+            c_sum = torch.zeros(n_centers, in_dim, device=device, dtype=dtype)
+            c_sum.index_add_(0, c_dst_local, x_global[c_src_global] * c_w)
+            c_wsum = torch.zeros(n_centers, 1, device=device, dtype=dtype)
+            c_wsum.index_add_(0, c_dst_local, abs_b.unsqueeze(-1))
+            c1_signed = c_sum / c_wsum.clamp(min=1.0)
+
+            pos_m = (c_sign_t > 0).to(dtype)
+            neg_m = (c_sign_t < 0).to(dtype)
+            pos_w.index_add_(0, c_dst_local, abs_b * pos_m)
+            neg_w.index_add_(0, c_dst_local, abs_b * neg_m)
+            pos_cnt.index_add_(0, c_dst_local, pos_m)
+            neg_cnt.index_add_(0, c_dst_local, neg_m)
+
+            ek = (c_rel.clamp(0, self.num_rel_types - 1) * self.num_ancestries
+                  + c_anc.clamp(0, self.num_ancestries - 1))
+            contrib = torch.zeros(c_src_global.shape[0], ek_dim, device=device, dtype=dtype)
+            contrib.scatter_(1, ek.unsqueeze(-1), (c_sign_t * c_beta_t).unsqueeze(-1))
+            db_ek.index_add_(0, c_dst_local, contrib)
+
+        tot_w = pos_w + neg_w
+        conflict_mass = torch.minimum(pos_w, neg_w)
+        conflict_ratio = conflict_mass / (tot_w + 1e-6)
+        causal_stats = torch.stack(
+            [
+                pos_w,
+                neg_w,
+                pos_w - neg_w,
+                conflict_mass,
+                conflict_ratio,
+                torch.log1p(pos_cnt + neg_cnt),
+            ],
+            dim=-1,
+        )
+        db_rel = db_ek.view(n_centers, self.num_rel_types, self.num_ancestries).sum(dim=-1)
+        return c1_signed, causal_stats, db_rel, db_ek
+
+    def precompute_graph_features(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
+    ) -> Dict[str, torch.Tensor]:
+        """Precompute all SIGN multi-hop structural and 1-hop causal tensors for fast MLP training."""
+        if split_edges is None:
+            struct_edges, causal_edges = self.split_graph_edges(
+                edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
+            )
+        else:
+            struct_edges, causal_edges = split_edges
+        s_src, s_dst, _, _, _, _ = struct_edges
+        c_src, c_dst, c_rel, c_anc, c_sign, c_beta = causal_edges
+
+        h_struct_raw = _compute_sign_structural_features(x, s_src, s_dst)
+        c1_signed, causal_stats, db_rel, db_ek = self._aggregate_causal_1hop(
+            x, x.shape[0], c_src, c_dst, c_rel, c_anc, c_sign, c_beta
+        )
+        return {
+            "x0": x,
+            "h_struct_raw": h_struct_raw,
+            "c1_signed": c1_signed,
+            "causal_stats": causal_stats,
+            "db_rel": db_rel,
+            "db_ek": db_ek,
+            "node_type": node_type,
+        }
+
+    def forward_precomputed(
+        self,
+        x0: torch.Tensor,
+        h_struct_raw: torch.Tensor,
+        c1_signed: torch.Tensor,
+        causal_stats: torch.Tensor,
+        db_rel: torch.Tensor,
+        db_ek: torch.Tensor,
+        node_type: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        h0 = self.x0_proj(x0) + self.node_type_emb(node_type.clamp(0, self.node_type_emb.num_embeddings - 1))
+        hs = self.struct_proj(h_struct_raw)
+        hc = self.causal_proj(c1_signed)
+        fused = torch.cat([h0, hs, hc, causal_stats], dim=-1)
+        h_mid = self.res_in(fused)
+        h_final = F.gelu(h_mid + self.res_block(h_mid) + h0)
+
+        anc_m_ro = _effective_residual_mask(self.observed_ancestries, db_ek.dtype)
+        anc_flat_ro = anc_m_ro.repeat(self.num_rel_types).unsqueeze(0)
+        readout = self.signed_readout_rel(db_rel).squeeze(-1) + F.linear(
+            db_ek, self.signed_readout_anc_res.weight * anc_flat_ro
+        ).squeeze(-1)
+        logits = self.head(h_final).squeeze(-1) + readout + self.conflict_readout(causal_stats).squeeze(-1)
+        return logits, h_final
+
+    def forward_subgraph(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+        center_idx: Optional[torch.Tensor] = None,
+        split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        feats = self.precompute_graph_features(
+            x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
+            split_edges=split_edges,
+        )
+        if center_idx is not None:
+            return self.forward_precomputed(
+                feats["x0"][center_idx],
+                feats["h_struct_raw"][center_idx],
+                feats["c1_signed"][center_idx],
+                feats["causal_stats"][center_idx],
+                feats["db_rel"][center_idx],
+                feats["db_ek"][center_idx],
+                feats["node_type"][center_idx],
+            )
+        return self.forward_precomputed(
+            feats["x0"],
+            feats["h_struct_raw"],
+            feats["c1_signed"],
+            feats["causal_stats"],
+            feats["db_rel"],
+            feats["db_ek"],
+            feats["node_type"],
+        )
+
+    @torch.no_grad()
+    def compute_full_structural_cache(
+        self,
+        x: torch.Tensor,
+        node_type: torch.Tensor,
+        edge_src: torch.Tensor,
+        edge_dst: torch.Tensor,
+        edge_rel: torch.Tensor,
+        edge_anc: torch.Tensor,
+        edge_sign: torch.Tensor,
+        edge_beta: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute (x, h_struct_raw) once on the full structural subgraph for O(1)-hop counterfactuals."""
+        struct_edges, _ = self.split_graph_edges(
+            edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
+        )
+        s_src, s_dst, _, _, _, _ = struct_edges
+        h_struct_raw = _compute_sign_structural_features(x, s_src, s_dst)
+        return x, h_struct_raw
+
+    @torch.no_grad()
+    def forward_causal_from_struct_cache(
+        self,
+        h0: torch.Tensor,
+        h_struct: torch.Tensor,
+        node_type: torch.Tensor,
+        center_idx: torch.Tensor,
+        c_src_global: torch.Tensor,
+        c_dst_local: torch.Tensor,
+        c_rel: torch.Tensor,
+        c_anc: torch.Tensor,
+        c_sign: torch.Tensor,
+        c_beta: torch.Tensor,
+        graph_has_causal: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Exact O(1)-hop causal counterfactual evaluation from cached (x, h_struct_raw)."""
+        n_centers = int(center_idx.shape[0])
+        c1_signed, causal_stats, db_rel, db_ek = self._aggregate_causal_1hop(
+            h0, n_centers, c_src_global, c_dst_local, c_rel, c_anc, c_sign, c_beta
+        )
+        logits, _ = self.forward_precomputed(
+            h0[center_idx],
+            h_struct[center_idx],
+            c1_signed,
+            causal_stats,
+            db_rel,
+            db_ek,
+            node_type[center_idx],
+        )
+        return logits
+
+    def freeze(self) -> None:
+        self.eval()
+        for p in self.parameters():
+            p.requires_grad = False
+
+
 class EnsembleBaseScorer(nn.Module):
     """Lightweight Deep Ensemble wrapper over M signed-HGT base scorers (Lakshminarayanan et al., 2017).
 
@@ -1229,6 +1600,165 @@ def partition_train_genes(
     return tr_fit, tr_es, tr_cal, tr_eval
 
 
+def _train_sign_mlp_member(
+    model: SIGNMultiHopScorer,
+    tr_feats: Dict[str, torch.Tensor],
+    val_feats: Dict[str, torch.Tensor],
+    tr_genes: np.ndarray,
+    val_genes: np.ndarray,
+    labels: np.ndarray,
+    cfg: dict,
+    device: torch.device,
+    member_seed: int,
+) -> Tuple[SIGNMultiHopScorer, dict, np.ndarray]:
+    """Train a single SIGNMultiHopScorer on precomputed stripped-graph features (strictly zero leakage)."""
+    from sklearn.metrics import roc_auc_score
+
+    torch.manual_seed(int(member_seed))
+    model = model.to(device)
+    lr = float(cfg.get("sign_mlp_lr", cfg.get("lr", 0.002)))
+    wd = float(cfg.get("sign_mlp_weight_decay", 0.05))
+    epochs = int(cfg.get("sign_mlp_epochs", 40))
+    batch_size = _resolve_batch_size(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
+    feature_dropout = float(cfg.get("feature_dropout", 0.15))
+    label_smoothing = float(cfg.get("label_smoothing", 0.05))
+    auc_loss_weight = float(cfg.get("auc_loss_weight", 0.35))
+    patience = int(cfg.get("early_stopping_patience", 10))
+    selection_metric = str(cfg.get("selection_metric", "val_auroc_bce")).lower()
+    use_amp = bool(cfg.get("use_amp", True))
+    scaler = create_grad_scaler(device, use_amp=use_amp)
+
+    tr_idx = torch.from_numpy(np.asarray(tr_genes, dtype=np.int64)).to(device)
+    va_idx = torch.from_numpy(np.asarray(val_genes, dtype=np.int64)).to(device)
+    y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
+    val_y_np = labels[val_genes]
+    val_has_two = len(np.unique(val_y_np)) == 2
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
+
+    def _eval_val() -> Tuple[float, float, float, np.ndarray]:
+        model.eval()
+        with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
+            vl, _ = model.forward_precomputed(
+                val_feats["x0"][va_idx],
+                val_feats["h_struct_raw"][va_idx],
+                val_feats["c1_signed"][va_idx],
+                val_feats["causal_stats"][va_idx],
+                val_feats["db_rel"][va_idx],
+                val_feats["db_ek"][va_idx],
+                val_feats["node_type"][va_idx],
+            )
+        vl_f = vl.float()
+        v_loss = float(F.binary_cross_entropy_with_logits(vl_f, y_all[va_idx]).item())
+        v_probs = torch.sigmoid(vl_f).cpu().numpy()
+        v_auc = float(roc_auc_score(val_y_np, v_probs)) if val_has_two else 0.5
+        if selection_metric == "val_bce":
+            sc = -v_loss
+        elif selection_metric == "val_auroc":
+            sc = v_auc
+        else:
+            sc = v_auc - 0.15 * v_loss
+        return sc, v_loss, v_auc, vl_f.cpu().numpy()
+
+    best_score = -float("inf")
+    best_loss = float("inf")
+    best_auc = 0.5
+    best_state = None
+    best_val_logits = None
+    no_improve = 0
+    n_train = int(len(tr_idx))
+    eps_ls = float(np.clip(label_smoothing, 0.0, 0.5))
+    f_drop = float(np.clip(feature_dropout, 0.0, 0.8))
+
+    for ep in range(epochs):
+        model.train()
+        perm = torch.randperm(n_train, device=device)
+        for start in range(0, n_train, batch_size):
+            b_idx = tr_idx[perm[start : start + batch_size]]
+            opt.zero_grad()
+            x0_b = tr_feats["x0"][b_idx]
+            hs_b = tr_feats["h_struct_raw"][b_idx]
+            c1_b = tr_feats["c1_signed"][b_idx]
+            if f_drop > 0.0:
+                x0_b = F.dropout(x0_b, p=f_drop, training=True)
+                hs_b = F.dropout(hs_b, p=f_drop, training=True)
+            with amp_autocast(device, use_amp=use_amp):
+                logits_b, _ = model.forward_precomputed(
+                    x0_b,
+                    hs_b,
+                    c1_b,
+                    tr_feats["causal_stats"][b_idx],
+                    tr_feats["db_rel"][b_idx],
+                    tr_feats["db_ek"][b_idx],
+                    tr_feats["node_type"][b_idx],
+                )
+                y_raw = y_all[b_idx]
+                y_sm = y_raw * (1.0 - eps_ls) + 0.5 * eps_ls if eps_ls > 0.0 else y_raw
+                loss = F.binary_cross_entropy_with_logits(logits_b, y_sm)
+                if auc_loss_weight > 0.0:
+                    loss = loss + auc_loss_weight * pairwise_auc_ranking_loss(logits_b, y_raw)
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                opt.step()
+            model.zero_unobserved_residuals()
+        scheduler.step()
+
+        sc, v_loss, v_auc, v_logits = _eval_val()
+        if best_state is None or sc > best_score + 1e-4:
+            best_score = sc
+            best_loss = v_loss
+            best_auc = v_auc
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_val_logits = v_logits
+            no_improve = 0
+        else:
+            no_improve += 1
+            if patience > 0 and ep >= 4 and no_improve >= patience:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    model.freeze()
+    assert best_val_logits is not None
+    return model, {"val_bce": round(best_loss, 4), "val_auroc": round(best_auc, 4)}, best_val_logits
+
+
+def _fit_auroc_blend_alpha(
+    logits_a: np.ndarray,
+    logits_b: np.ndarray,
+    y_val: np.ndarray,
+    grid_points: int = 41,
+) -> float:
+    """Find out-of-sample tr_val AUROC-optimal convex blend weight alpha in [0, 1] for (1-a)*A + a*B."""
+    from sklearn.metrics import roc_auc_score
+
+    y_f = np.asarray(y_val, dtype=np.float64)
+    has_two = len(np.unique(y_f)) == 2
+    a_arr = np.asarray(logits_a, dtype=np.float64)
+    b_arr = np.asarray(logits_b, dtype=np.float64)
+    best_alpha = 0.0
+    best_score = -float("inf")
+    for alpha in np.linspace(0.0, 1.0, max(int(grid_points), 3)):
+        comb = (1.0 - alpha) * a_arr + alpha * b_arr
+        probs = 1.0 / (1.0 + np.exp(-np.clip(comb, -30.0, 30.0)))
+        p_clip = np.clip(probs, 1e-7, 1.0 - 1e-7)
+        bce = float(-np.mean(y_f * np.log(p_clip) + (1.0 - y_f) * np.log(1.0 - p_clip)))
+        auc = float(roc_auc_score(y_f, probs)) if has_two else 0.5
+        score = auc - 0.05 * bce
+        if score > best_score + 1e-9:
+            best_score = score
+            best_alpha = float(alpha)
+    return best_alpha
+
+
 def train_base_scorer(
     model: SignedHGTScorer,
     node_features: np.ndarray,
@@ -1248,9 +1778,11 @@ def train_base_scorer(
         context="train_base_scorer",
     )
     num_ensemble_members = max(1, int(cfg.get("num_ensemble_members", 1)))
-    if num_ensemble_members > 1 and not isinstance(model, EnsembleBaseScorer):
+    use_sign_mlp = bool(cfg.get("use_sign_mlp_ensemble", False))
+    if (num_ensemble_members > 1 or use_sign_mlp) and not isinstance(model, EnsembleBaseScorer):
         member_cfg = dict(cfg)
         member_cfg["num_ensemble_members"] = 1
+        member_cfg["use_sign_mlp_ensemble"] = False
         bootstrap_frac = float(cfg.get("ensemble_bootstrap_frac", 1.0))
         use_val_auroc_weights = bool(cfg.get("val_auroc_weighted_ensemble", False))
         weight_tau = float(cfg.get("ensemble_weight_tau", 0.05))
@@ -1259,28 +1791,28 @@ def train_base_scorer(
         base_ens_seed = int(torch.initial_seed() % (2 ** 31 - 1))
         tr_genes_base = np.asarray(train_genes, dtype=np.int64)
         tr_y_base = np.asarray(labels)[tr_genes_base]
-        for mi in range(num_ensemble_members):
-            m_seed = base_ens_seed + 1009 * (mi + 1)
-            if mi == 0:
-                m_i = model
-            else:
-                m_i = _instantiate_fresh_scorer_member(model, m_seed)
+
+        def _sample_bootstrap_genes(seed_m: int) -> np.ndarray:
             if 0.0 < bootstrap_frac < 1.0 and len(tr_genes_base) >= 16:
-                rng_m = np.random.default_rng(m_seed)
+                rng_m = np.random.default_rng(seed_m)
                 pos_g = tr_genes_base[tr_y_base > 0.5]
                 neg_g = tr_genes_base[tr_y_base <= 0.5]
                 if len(pos_g) >= 2 and len(neg_g) >= 2:
                     n_pos_s = max(1, min(len(pos_g), int(round(len(pos_g) * bootstrap_frac))))
                     n_neg_s = max(1, min(len(neg_g), int(round(len(neg_g) * bootstrap_frac))))
-                    m_tr_genes = np.concatenate([
+                    return np.concatenate([
                         rng_m.choice(pos_g, size=n_pos_s, replace=False),
                         rng_m.choice(neg_g, size=n_neg_s, replace=False),
                     ]).astype(np.int64)
-                else:
-                    n_sub = max(2, int(round(len(tr_genes_base) * bootstrap_frac)))
-                    m_tr_genes = rng_m.choice(tr_genes_base, size=n_sub, replace=False).astype(np.int64)
-            else:
-                m_tr_genes = tr_genes_base
+                n_sub = max(2, int(round(len(tr_genes_base) * bootstrap_frac)))
+                return rng_m.choice(tr_genes_base, size=n_sub, replace=False).astype(np.int64)
+            return tr_genes_base
+
+        m_metrics: dict = {}
+        for mi in range(num_ensemble_members):
+            m_seed = base_ens_seed + 1009 * (mi + 1)
+            m_i = model if mi == 0 else _instantiate_fresh_scorer_member(model, m_seed)
+            m_tr_genes = _sample_bootstrap_genes(m_seed)
             torch.manual_seed(m_seed)
             trained_m, m_metrics = train_base_scorer(
                 m_i, node_features, node_type, edges, m_tr_genes, val_genes, labels, member_cfg, device
@@ -1288,29 +1820,112 @@ def train_base_scorer(
             members.append(trained_m)
             member_val_aurocs.append(float(m_metrics["val_auroc"]))
 
-        member_weights_np: Optional[np.ndarray] = None
-        if use_val_auroc_weights and len(member_val_aurocs) > 1:
-            aucs = np.asarray(member_val_aurocs, dtype=np.float64)
-            z = (aucs - float(aucs.max())) / max(weight_tau, 1e-4)
-            w = np.exp(np.clip(z, -40.0, 0.0))
-            member_weights_np = w / max(float(w.sum()), 1e-12)
+        def _auroc_weights(aucs_list: Sequence[float]) -> np.ndarray:
+            if use_val_auroc_weights and len(aucs_list) > 1:
+                aucs = np.asarray(aucs_list, dtype=np.float64)
+                z = (aucs - float(aucs.max())) / max(weight_tau, 1e-4)
+                w = np.exp(np.clip(z, -40.0, 0.0))
+                return w / max(float(w.sum()), 1e-12)
+            return np.full(len(aucs_list), 1.0 / float(max(len(aucs_list), 1)), dtype=np.float64)
+
+        hgt_weights = _auroc_weights(member_val_aurocs)
+        val_edges_e = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))
+        train_edges_e = filter_inductive_edges(edges, node_type, train_genes)
+        use_amp_e = bool(cfg.get("use_amp", True))
+        val_y_e = labels[val_genes].astype(np.float32)
+        tr_y_e = labels[train_genes].astype(np.float32)
+        val_has_two = len(np.unique(val_y_e)) == 2
+
+        from sklearn.metrics import average_precision_score, roc_auc_score
+
+        sign_blend_alpha: Optional[float] = None
+        hgt_val_auroc: Optional[float] = None
+        sign_val_auroc: Optional[float] = None
+        num_sign_members = 0
+
+        if use_sign_mlp:
+            num_sign_members = max(1, int(cfg.get("sign_mlp_num_members", 3)))
+            in_dim_s = int(node_features.shape[1])
+            hidden_dim_s = int(getattr(model, "hidden_dim", model.node_type_emb.embedding_dim))
+            num_nt_s = int(model.node_type_emb.num_embeddings)
+            num_rel_s = int(getattr(model, "num_rel_types", 4))
+            num_anc_s = int(getattr(model, "num_ancestries", 2))
+            causal_rels_s = tuple(getattr(model, "causal_rel_types", (REL_GENE_TISSUE, REL_GENE_DISEASE)))
+            sign_dropout = float(cfg.get("sign_mlp_dropout", 0.35))
+
+            obs_r_s, obs_a_s = compute_observed_support(
+                train_edges_e.rel_type, train_edges_e.ancestry, num_rel_s, num_anc_s
+            )
+            g_tr_s = build_full_graph_tensors(node_features, node_type, train_edges_e, device)
+            g_va_s = build_full_graph_tensors(node_features, node_type, val_edges_e, device)
+            sign_proto = SIGNMultiHopScorer(
+                in_dim=in_dim_s, hidden_dim=hidden_dim_s, num_node_types=num_nt_s,
+                num_rel_types=num_rel_s, num_ancestries=num_anc_s,
+                causal_rel_types=causal_rels_s, dropout=sign_dropout,
+            ).to(device)
+            sign_tr_feats = sign_proto.precompute_graph_features(
+                g_tr_s["x"], g_tr_s["node_type"], g_tr_s["edge_src"], g_tr_s["edge_dst"],
+                g_tr_s["edge_rel"], g_tr_s["edge_anc"], g_tr_s["edge_sign"], g_tr_s["edge_beta"],
+            )
+            sign_va_feats = sign_proto.precompute_graph_features(
+                g_va_s["x"], g_va_s["node_type"], g_va_s["edge_src"], g_va_s["edge_dst"],
+                g_va_s["edge_rel"], g_va_s["edge_anc"], g_va_s["edge_sign"], g_va_s["edge_beta"],
+            )
+
+            sign_members: List[nn.Module] = []
+            sign_val_aurocs: List[float] = []
+            sign_val_logits_list: List[np.ndarray] = []
+            for si in range(num_sign_members):
+                s_seed = base_ens_seed + 7919 * (si + 1)
+                torch.manual_seed(s_seed)
+                sm_i = SIGNMultiHopScorer(
+                    in_dim=in_dim_s, hidden_dim=hidden_dim_s, num_node_types=num_nt_s,
+                    num_rel_types=num_rel_s, num_ancestries=num_anc_s,
+                    causal_rel_types=causal_rels_s, dropout=sign_dropout,
+                )
+                sm_i.set_observed_support(obs_r_s, obs_a_s)
+                s_tr_genes = _sample_bootstrap_genes(s_seed)
+                trained_sm, sm_metrics, sm_val_logits = _train_sign_mlp_member(
+                    sm_i, sign_tr_feats, sign_va_feats, s_tr_genes, val_genes, labels, cfg, device, s_seed
+                )
+                sign_members.append(trained_sm)
+                sign_val_aurocs.append(float(sm_metrics["val_auroc"]))
+                sign_val_logits_list.append(sm_val_logits)
+
+            sign_weights = _auroc_weights(sign_val_aurocs)
+            hgt_sub_ens = EnsembleBaseScorer(members, member_weights=hgt_weights).to(device)
+            hgt_sub_ens.freeze()
+            l_hgt_val, _ = predict_logits(
+                hgt_sub_ens, node_features, node_type, val_edges_e, val_genes, device, use_amp=use_amp_e
+            )
+            l_sign_val = np.sum(
+                np.stack(sign_val_logits_list, axis=0) * sign_weights.reshape(-1, 1), axis=0
+            ).astype(np.float32)
+
+            p_hgt_v = 1.0 / (1.0 + np.exp(-np.clip(l_hgt_val, -30.0, 30.0)))
+            p_sign_v = 1.0 / (1.0 + np.exp(-np.clip(l_sign_val, -30.0, 30.0)))
+            hgt_val_auroc = round(float(roc_auc_score(val_y_e, p_hgt_v)), 4) if val_has_two else 0.5
+            sign_val_auroc = round(float(roc_auc_score(val_y_e, p_sign_v)), 4) if val_has_two else 0.5
+            sign_blend_alpha = _fit_auroc_blend_alpha(l_hgt_val, l_sign_val, val_y_e)
+
+            members = members + sign_members
+            member_val_aurocs = member_val_aurocs + sign_val_aurocs
+            member_weights_np: Optional[np.ndarray] = np.concatenate([
+                (1.0 - sign_blend_alpha) * hgt_weights,
+                sign_blend_alpha * sign_weights,
+            ])
+        else:
+            member_weights_np = hgt_weights if (use_val_auroc_weights and len(member_val_aurocs) > 1) else None
 
         ens_model = EnsembleBaseScorer(members, member_weights=member_weights_np).to(device)
         ens_model.freeze()
 
-        from sklearn.metrics import average_precision_score, roc_auc_score
-
-        val_edges_e = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))
-        train_edges_e = filter_inductive_edges(edges, node_type, train_genes)
-        use_amp_e = bool(cfg.get("use_amp", True))
         val_logits_e, _ = predict_logits(
             ens_model, node_features, node_type, val_edges_e, val_genes, device, use_amp=use_amp_e
         )
         tr_logits_e, _ = predict_logits(
             ens_model, node_features, node_type, train_edges_e, train_genes, device, use_amp=use_amp_e
         )
-        val_y_e = labels[val_genes].astype(np.float32)
-        tr_y_e = labels[train_genes].astype(np.float32)
         val_probs_e = 1.0 / (1.0 + np.exp(-np.clip(val_logits_e, -30.0, 30.0)))
         tr_probs_e = 1.0 / (1.0 + np.exp(-np.clip(tr_logits_e, -30.0, 30.0)))
         val_bce_e = float(
@@ -1318,7 +1933,6 @@ def train_base_scorer(
                 torch.from_numpy(val_logits_e), torch.from_numpy(val_y_e)
             ).item()
         )
-        val_has_two = len(np.unique(val_y_e)) == 2
         ens_metrics = {
             **m_metrics,
             "val_bce": round(val_bce_e, 4),
@@ -1326,14 +1940,20 @@ def train_base_scorer(
             "val_auroc": round(float(roc_auc_score(val_y_e, val_probs_e)), 4) if val_has_two else 0.5,
             "val_acc": round(float(((val_probs_e >= 0.5) == val_y_e).mean()), 4),
             "train_auroc": round(float(roc_auc_score(tr_y_e, tr_probs_e)), 4) if len(np.unique(tr_y_e)) == 2 else 0.5,
-            "num_ensemble_members": num_ensemble_members,
+            "num_ensemble_members": len(members),
+            "num_hgt_members": num_ensemble_members,
+            "num_sign_members": num_sign_members,
             "member_val_aurocs": [round(x, 4) for x in member_val_aurocs],
             "member_weights": (
                 [round(float(x), 4) for x in member_weights_np]
                 if member_weights_np is not None
-                else [round(1.0 / float(num_ensemble_members), 4)] * num_ensemble_members
+                else [round(1.0 / float(len(members)), 4)] * len(members)
             ),
         }
+        if sign_blend_alpha is not None:
+            ens_metrics["sign_blend_alpha"] = round(float(sign_blend_alpha), 4)
+            ens_metrics["hgt_val_auroc"] = hgt_val_auroc
+            ens_metrics["sign_val_auroc"] = sign_val_auroc
         return ens_model, ens_metrics
 
     model = model.to(device)
@@ -1835,6 +2455,20 @@ def exact_counterfactual_logit_shifts(
         return np.zeros(n, dtype=np.float32)
 
     if isinstance(model, EnsembleBaseScorer):
+        if model.member_weights is not None:
+            w_np = model.member_weights.detach().cpu().numpy().ravel()
+            out_acc = np.zeros(n, dtype=np.float64)
+            for m, w_i in zip(model.members, w_np):
+                if float(w_i) <= 0.0:
+                    continue
+                d_i = exact_counterfactual_logit_shifts(
+                    m, ego_cache, dst_nodes,
+                    extra_edges=extra_edges, skip_edges=skip_edges,
+                    device=device, batch_size=batch_size,
+                    max_h1=max_h1, max_h2=max_h2, use_amp=use_amp,
+                )
+                out_acc += float(w_i) * d_i.astype(np.float64)
+            return out_acc.astype(np.float32)
         member_deltas = [
             exact_counterfactual_logit_shifts(
                 m, ego_cache, dst_nodes,
@@ -1844,13 +2478,9 @@ def exact_counterfactual_logit_shifts(
             )
             for m in model.members
         ]
-        stacked = np.stack(member_deltas, axis=0)
-        if model.member_weights is not None:
-            w_np = model.member_weights.detach().cpu().numpy().reshape(-1, 1)
-            return np.sum(stacked * w_np, axis=0).astype(np.float32)
-        return np.mean(stacked, axis=0).astype(np.float32)
+        return np.mean(np.stack(member_deltas, axis=0), axis=0).astype(np.float32)
 
-    if isinstance(model, ChannelDecoupledSignedHGT) and max_h1 is None and max_h2 is None:
+    if isinstance(model, (ChannelDecoupledSignedHGT, SIGNMultiHopScorer)) and max_h1 is None and max_h2 is None:
         causal_set = set(model.causal_rel_types)
         causal_indices: List[int] = []
         struct_indices: List[int] = []
