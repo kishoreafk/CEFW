@@ -95,6 +95,72 @@ def test_main_workflow_steps_and_no_unsafe_interpolation():
         assert f"kaggle_benchmark_workflow.py {subcmd}" in runs_joined
 
 
+def test_main_workflow_run_trigger_concurrency_guard_and_commit_pinning():
+    wf = _load_yaml(MAIN_WORKFLOW_PATH)
+    ci_wf = _load_yaml(WORKFLOWS_DIR / "ci.yml")
+    on_block = _get_on_block(wf)
+
+    # workflow_run trigger runs after CI completes and matches ci.yml's workflow name
+    assert "workflow_run" in on_block
+    wf_run = on_block["workflow_run"]
+    assert wf_run["workflows"] == ["CEFW Split Integrity & Pytest CI"]
+    assert ci_wf["name"] in wf_run["workflows"]
+    assert wf_run["types"] == ["completed"]
+
+    # Concurrency queues back-to-back runs instead of cancelling or racing on Kaggle
+    conc = wf.get("concurrency")
+    assert isinstance(conc, dict)
+    assert conc.get("group") == "kaggle-gpu-benchmark"
+    assert conc.get("cancel-in-progress") is False
+
+    # Job-level if guard allows workflow_dispatch or successful push CI runs on main
+    job = wf["jobs"]["kaggle-benchmark"]
+    job_if = str(job.get("if", ""))
+    assert (
+        job_if
+        == "github.event_name == 'workflow_dispatch' || "
+        "(github.event.workflow_run.conclusion == 'success' && "
+        "github.event.workflow_run.head_branch == 'main' && "
+        "github.event.workflow_run.event == 'push')"
+    )
+
+    # Checkout pins the exact workflow_run head_sha when available
+    steps = job["steps"]
+    checkout_steps = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@v4")]
+    assert len(checkout_steps) == 1
+    assert checkout_steps[0].get("with", {}).get("ref") == (
+        "${{ github.event.workflow_run.head_sha || github.sha }}"
+    )
+
+    # Validate step forwards workflow_run.head_sha into INPUT_GIT_REF
+    validate_steps = [s for s in steps if s.get("id") == "validate"]
+    assert len(validate_steps) == 1
+    validate_env = validate_steps[0].get("env") or {}
+    assert validate_env.get("INPUT_GIT_REF") == (
+        "${{ inputs.git_ref || github.event.workflow_run.head_sha || '' }}"
+    )
+
+    # Empty workflow_dispatch inputs on workflow_run fall back to expected defaults
+    cfg = kbw.validate_inputs(
+        kaggle_username="testuser",
+        kaggle_key="secret-key",
+        script="",
+        script_args="",
+        git_ref="deadbeef0123456789abcdef0123456789abcdef",
+        default_git_ref="0000000000000000000000000000000000000000",
+        kernel_title="",
+        kernel_slug="",
+        machine_shape="",
+        sleep_time="",
+        timeout_minutes="",
+        repo="kishoreafk/CEFW",
+        repo_root=REPO_ROOT,
+    )
+    assert cfg["script"] == "scripts/run_stage1_sanity.py"
+    assert cfg["machine_shape"] == "NvidiaTeslaT4X2"
+    assert cfg["git_ref"] == "deadbeef0123456789abcdef0123456789abcdef"
+
+
 # ---------------------------------------------------------------------------
 # 2. .github/workflows/auto-approve-stitch-pr.yml validation
 # ---------------------------------------------------------------------------
