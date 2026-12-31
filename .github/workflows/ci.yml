@@ -24,14 +24,12 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install --index-url https://download.pytorch.org/whl/cpu torch
-          pip install numpy scipy scikit-learn polars pyarrow pyyaml psutil pytest
+          pip install numpy scipy scikit-learn polars pandas pyarrow matplotlib pyyaml psutil requests pytest
 
-      - name: Run split-integrity and leakage pytest suite
+      - name: Syntax check all modules and tests
         run: |
-          pytest -v --strict-markers \
-            tests/test_split_verifier.py \
-            tests/test_oracles_integrity.py \
-            tests/test_models_and_acquisition_guards.py \
-            tests/test_split_guards_and_replay_isolation.py \
-            tests/test_temporal_universe_and_version_guard.py \
-            tests/test_gpu_sync_parity.py
+          python -m compileall -q cefw_act tests
+
+      - name: Run full pytest suite
+        run: |
+          pytest -v --strict-markers

@@ -18,7 +18,7 @@ from cefw_act.models.base_scorer import (
     predict_logits,
 )
 from cefw_act.models.replay_dataset import build_masked_edge_replay_data
-from cefw_act.scripts.run_canonical_locked import MaskedEgoCacheProxy
+from cefw_act.models.loto_calibration import MaskedEgoCacheProxy
 
 
 def _make_edge_array(tuples: List[Tuple[int, int, int, int, float, float]]) -> EdgeArray:
@@ -148,14 +148,14 @@ def test_exact_counterfactual_matches_full_graph_on_hubs_gt_64(model_kind: str) 
         max_neighbors_hop2=16,
         causal_rel_types=causal_rel_types,
     )
-    assert len(ego_cache.in_adj[0]) == 80 > 64
-    assert len(ego_cache.in_adj[1]) == 80 > 64
+    assert ego_cache._incoming_degree(0) == 80 > 64
+    assert ego_cache._incoming_degree(1) == 80 > 64
 
-    in_adj_snapshot = copy.deepcopy(ego_cache.in_adj)
+    in_adj_snapshot = [list(ego_cache._iter_incoming_edges(n)) for n in range(120)]
 
     # Pick existing causal and structural edges on hub 0 and hub 1 for skip/swap tests
-    hub0_causal = next(e for e in ego_cache.in_adj[0] if e[1] in (1, 2))
-    hub1_struct = next(e for e in ego_cache.in_adj[1] if e[1] in (0, 3))
+    hub0_causal = next(e for e in ego_cache._iter_incoming_edges(0) if e[1] in (1, 2))
+    hub1_struct = next(e for e in ego_cache._iter_incoming_edges(1) if e[1] in (0, 3))
 
     dst_nodes = [0, 1, 0, 1, 0, 119, 10, 0]
     extra_edges = [
@@ -198,8 +198,8 @@ def test_exact_counterfactual_matches_full_graph_on_hubs_gt_64(model_kind: str) 
 
     max_err = float(np.max(np.abs(fast_deltas - naive_deltas)))
     assert max_err < 1e-5, f"{model_kind} max_err={max_err}, fast={fast_deltas}, naive={naive_deltas}"
-    # Guardrail: in_adj must not be mutated by hypothetical evaluations
-    assert ego_cache.in_adj == in_adj_snapshot
+    # Guardrail: adjacency must not be mutated by hypothetical evaluations
+    assert [list(ego_cache._iter_incoming_edges(n)) for n in range(120)] == in_adj_snapshot
 
 
 def test_extra_edge_never_evicts_existing_neighbor_on_hub_ge_32() -> None:
@@ -233,8 +233,8 @@ def test_extra_edge_never_evicts_existing_neighbor_on_hub_ge_32() -> None:
         extra = (40, 1, 0, -1.0, 0.01)
         aug_summary = ego_cache._compute_node_summary(0, extra_edge=extra)
 
-        # Slot for (rel=1, anc=0): offset_stats = feat_dim, slot = (1*2 + 0)*5 = 10
-        base_slot = feat_dim + 10
+        # Pooled slot for rel=1: offset_stats = feat_dim, slot = 1*5 = 5
+        base_slot = feat_dim + 5
         # Count must increase from log1p(36) to log1p(37) (no eviction!)
         assert np.isclose(base_summary[base_slot], np.log1p(36.0), atol=1e-5)
         assert np.isclose(aug_summary[base_slot], np.log1p(37.0), atol=1e-5)
@@ -286,7 +286,7 @@ def test_add_edges_new_2hop_causal_edge_updates_h2_signed_sum_on_hub_ge_16() -> 
         causal_rel_types=(1, 2),
     )
 
-    h2_idx = ego_cache.ego_dim - 1  # offset_glob + 5 == h2_signed_sum / max(sqrt(h2_count), 1)
+    h2_idx = ego_cache.ego_dim - 3  # offset_glob + 5 == h2_signed_sum / max(sqrt(h2_count), 1)
     before = ego_cache.get_ego_summaries([0])[0, h2_idx]
     assert np.isclose(before, 0.0, atol=1e-6)
 
@@ -326,7 +326,7 @@ def test_non_causal_2hop_ranking_uses_deterministic_abs_beta_not_insertion_order
         max_neighbors_hop2=16,
         causal_rel_types=None,
     )
-    h2_idx = ego_cache.ego_dim - 1
+    h2_idx = ego_cache.ego_dim - 3
     before = ego_cache.get_ego_summaries([0])[0, h2_idx]
 
     # Append a high-effect edge (beta=2.5, sign=-1.0) at the tail of in_adj[1]

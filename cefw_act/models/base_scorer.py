@@ -17,7 +17,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from cefw_act.data.ego_cache import EgoSubgraphCache
-from cefw_act.data.synthetic_oracle import EdgeArray, REL_GENE_DISEASE, REL_GENE_TISSUE
+from cefw_act.data.split_verifier import verify_disjoint_splits
+from cefw_act.data.synthetic_oracle import EdgeArray, NODE_GENE, REL_GENE_DISEASE, REL_GENE_TISSUE
+from cefw_act.models.amp_utils import (
+    PaddedSequential,
+    align_dim_8,
+    amp_autocast,
+    create_grad_scaler,
+    fp32_autocast,
+)
 from cefw_act.models.factorized import _effective_residual_mask, compute_observed_support
 
 
@@ -89,9 +97,12 @@ class SignedHGTLayer(nn.Module):
             self.observed_ancestries.copy_(a_t[: self.num_ancestries])
         self.zero_unobserved_residuals()
 
+    def _anc_mask(self, dtype: torch.dtype) -> torch.Tensor:
+        return _effective_residual_mask(self.observed_ancestries, dtype)
+
     @torch.no_grad()
     def zero_unobserved_residuals(self) -> None:
-        anc_m = _effective_residual_mask(self.observed_ancestries, self.rel_att_scale_anc_res.dtype).view(
+        anc_m = self._anc_mask(self.rel_att_scale_anc_res.dtype).view(
             1, self.num_ancestries, 1
         )
         self.rel_att_scale_anc_res.data.mul_(anc_m)
@@ -243,7 +254,8 @@ class SignedHGTScorer(nn.Module):
             ek = edge_rel * self.num_ancestries + edge_anc
             flat_idx = edge_dst * ek_dim + ek
             direct_bal.index_add_(0, flat_idx, (edge_sign * edge_beta).to(x.dtype))
-        direct_bal = direct_bal.view(N, ek_dim)
+        direct_bal_ek = direct_bal.view(N, ek_dim)
+        direct_bal_rel = direct_bal_ek.view(N, self.num_rel_types, self.num_ancestries).sum(dim=-1)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
@@ -555,7 +567,8 @@ class ChannelDecoupledSignedHGT(nn.Module):
             ek = c_rel * self.num_ancestries + c_anc
             flat_idx = c_dst * ek_dim + ek
             direct_bal.index_add_(0, flat_idx, (c_sign * c_beta).to(x.dtype))
-        direct_bal = direct_bal.view(N, ek_dim)
+        direct_bal_ek = direct_bal.view(N, ek_dim)
+        direct_bal_rel = direct_bal_ek.view(N, self.num_rel_types, self.num_ancestries).sum(dim=-1)
 
         if center_idx is not None:
             h0_c = h0[center_idx]
@@ -641,17 +654,21 @@ class ChannelDecoupledSignedHGT(nn.Module):
             K_u = cl.k_proj(h0_s_typed).view(uniq_src.shape[0], cl.num_heads, cl.head_dim)
             V_u = cl.v_proj(h0_s_typed)
 
-            edge_kind = c_rel * cl.num_ancestries + c_anc
+            anc_m = _effective_residual_mask(cl.observed_ancestries, dtype).view(1, cl.num_ancestries, 1)
+            att_scale = cl.rel_att_scale_base[c_rel] + (cl.rel_att_scale_anc_res * anc_m)[c_rel, c_anc]
+            msg_scale = cl.rel_msg_scale_base[c_rel] + (cl.rel_msg_scale_anc_res * anc_m)[c_rel, c_anc]
+            msg_gate = cl.rel_msg_gate_base(c_rel) + (cl.rel_msg_gate_anc_res * anc_m)[c_rel, c_anc]
+
             q_e = Q_c[c_dst_local]
             k_e = K_u[inv_src]
             v_e = V_u[inv_src]
 
             att = (q_e * k_e).sum(dim=-1) / (cl.head_dim ** 0.5)
-            att = att * cl.rel_att_scale[edge_kind] + 0.15 * torch.log1p(c_beta.abs()).unsqueeze(-1)
+            att = att * att_scale + 0.15 * torch.log1p(c_beta.abs()).unsqueeze(-1)
             att_w = torch.sigmoid(att) * (0.35 + cl.beta_weight.abs() * c_beta.unsqueeze(-1))
 
-            signed_base = cl.sign_msg_proj(torch.ones_like(v_e) * cl.rel_msg_gate(edge_kind))
-            src_val = (v_e * cl.rel_msg_scale[edge_kind]) + signed_base
+            signed_base = cl.sign_msg_proj(torch.ones_like(v_e) * msg_gate)
+            src_val = (v_e * msg_scale) + signed_base
             msg = src_val * c_sign.unsqueeze(-1)
             msg = (msg.view(-1, cl.num_heads, cl.head_dim) * att_w.unsqueeze(-1)).view(-1, cl.hidden_dim)
             msg = cl.dropout(msg)
@@ -662,12 +679,7 @@ class ChannelDecoupledSignedHGT(nn.Module):
             agg = agg / torch.sqrt(deg.clamp(min=1.0))
 
         h1_mp = cl.norm1(h0_c + cl.dropout(cl.out_proj(agg)))
-        hc_msg_mp = cl.norm2(h1_mp + cl.dropout(cl.ffn(h1_mp)))
-        if graph_has_causal is not None and not bool(graph_has_causal.all()):
-            hc_msg_empty = cl.norm2(h0_c + cl.dropout(cl.ffn(h0_c)))
-            hc_msg = torch.where(graph_has_causal.unsqueeze(-1), hc_msg_mp, hc_msg_empty)
-        else:
-            hc_msg = hc_msg_mp
+        hc_msg = cl.norm2(h1_mp + cl.dropout(cl.ffn(h1_mp)))
 
         h_causal = self.causal_fuse(torch.cat([hc_msg, self.causal_stat_proj(causal_stats)], dim=-1))
         gamma_v = 2.0 * torch.sigmoid(self.gamma_gate(torch.cat([hs_c, causal_stats], dim=-1)))
@@ -681,9 +693,15 @@ class ChannelDecoupledSignedHGT(nn.Module):
             contrib.scatter_(1, ek.unsqueeze(-1), (c_sign * c_beta).unsqueeze(-1))
             db_c.index_add_(0, c_dst_local, contrib)
 
+        dbr_c = db_c.view(B, self.num_rel_types, self.num_ancestries).sum(dim=-1)
+        anc_m_ro = _effective_residual_mask(self.observed_ancestries, dtype)
+        anc_flat_ro = anc_m_ro.repeat(self.num_rel_types).unsqueeze(0)
+        readout = self.signed_readout_rel(dbr_c).squeeze(-1) + F.linear(
+            db_c, self.signed_readout_anc_res.weight * anc_flat_ro
+        ).squeeze(-1)
         logits = (
             self.head(torch.cat([h0_c, hf_c, causal_stats], dim=-1)).squeeze(-1)
-            + self.signed_readout(db_c).squeeze(-1)
+            + readout
             + self.conflict_readout(causal_stats).squeeze(-1)
         )
         return logits
@@ -878,6 +896,57 @@ def filter_inductive_edges(
 _FULL_GRAPH_CACHE_MAX_ENTRIES = 4
 _FULL_GRAPH_CACHE: "OrderedDict[tuple, dict]" = OrderedDict()
 
+DEFAULT_SPLIT_FRACTIONS: dict = {
+    "fit": 0.65,
+    "es": 0.15,
+    "cal": 0.10,
+    "eval": 0.10,
+}
+
+
+def clear_full_graph_cache() -> None:
+    """Clear the cached full-graph GPU/CPU tensor store."""
+    _FULL_GRAPH_CACHE.clear()
+
+
+def _get_cached_full_graph(
+    node_features: np.ndarray,
+    node_type: np.ndarray,
+    edges: EdgeArray,
+    device: torch.device,
+    model: Optional[nn.Module] = None,
+) -> Tuple[dict, Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]]]:
+    """Build or retrieve cached full-graph tensors and optional pre-split edges."""
+    dev = torch.device(device)
+    causal_key = tuple(getattr(model, "causal_rel_types", ())) if hasattr(model, "split_graph_edges") else None
+    key = (
+        id(node_features),
+        node_features.shape,
+        id(node_type),
+        id(edges.src),
+        len(edges),
+        str(dev),
+        causal_key,
+    )
+    entry = _FULL_GRAPH_CACHE.get(key)
+    if entry is not None:
+        _FULL_GRAPH_CACHE.move_to_end(key)
+        return entry["g"], entry["split_edges"]
+
+    g = build_full_graph_tensors(node_features, node_type, edges, dev)
+    split_edges = (
+        model.split_graph_edges(
+            g["edge_src"], g["edge_dst"], g["edge_rel"],
+            g["edge_anc"], g["edge_sign"], g["edge_beta"],
+        )
+        if model is not None and hasattr(model, "split_graph_edges")
+        else None
+    )
+    _FULL_GRAPH_CACHE[key] = {"g": g, "split_edges": split_edges}
+    while len(_FULL_GRAPH_CACHE) > _FULL_GRAPH_CACHE_MAX_ENTRIES:
+        _FULL_GRAPH_CACHE.popitem(last=False)
+    return g, split_edges
+
 
 def partition_train_genes(
     train_genes: np.ndarray,
@@ -978,6 +1047,14 @@ def train_base_scorer(
     )
     model = model.to(device)
     train_edges = filter_inductive_edges(edges, node_type, train_genes)
+    if hasattr(model, "set_observed_support"):
+        obs_rels, obs_ancs = compute_observed_support(
+            train_edges.rel_type,
+            train_edges.ancestry,
+            model.num_rel_types,
+            model.num_ancestries,
+        )
+        model.set_observed_support(obs_rels, obs_ancs)
     val_edges = filter_inductive_edges(edges, node_type, np.union1d(train_genes, val_genes))
     g_tr = build_full_graph_tensors(node_features, node_type, train_edges, device)
     g_val = build_full_graph_tensors(node_features, node_type, val_edges, device)
@@ -999,17 +1076,72 @@ def train_base_scorer(
     )
 
     y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
-    tr_idx = torch.from_numpy(train_genes).to(device)
-    va_idx = torch.from_numpy(val_genes).to(device)
+    tr_idx = torch.from_numpy(np.asarray(train_genes, dtype=np.int64)).to(device)
+    va_idx = torch.from_numpy(np.asarray(val_genes, dtype=np.int64)).to(device)
+
+    lr = float(cfg.get("lr", 0.003))
+    weight_decay = float(cfg.get("weight_decay", 1e-4))
+    epochs = int(cfg.get("epochs", 40))
+    batch_size = _resolve_batch_size(cfg.get("batch_size", DEFAULT_BATCH_SIZE))
+    lr_schedule = str(cfg.get("lr_schedule", "cosine")).lower()
+    lr_min = float(cfg.get("lr_min", lr * 0.05))
+    patience = int(cfg.get("early_stopping_patience", 10))
+    min_delta = float(cfg.get("early_stopping_min_delta", 1e-4))
+    max_full_graph_edges = int(cfg.get("max_full_graph_edges", DEFAULT_MAX_FULL_GRAPH_EDGES))
+    force_minibatch = bool(cfg.get("force_minibatch", False))
+    subgraph_parity_mode = ("force_minibatch" in cfg) or ("max_full_graph_edges" in cfg)
+    use_subgraph_mb = subgraph_parity_mode and (force_minibatch or len(train_edges) > max_full_graph_edges)
+    use_val_subgraph_mb = subgraph_parity_mode and (force_minibatch or len(val_edges) > max_full_graph_edges)
+    tr_graph_index = IncomingGraphIndex(node_features, node_type, train_edges) if use_subgraph_mb else None
+    val_graph_index = IncomingGraphIndex(node_features, node_type, val_edges) if use_val_subgraph_mb else None
+    tr_genes_arr = np.asarray(train_genes, dtype=np.int64)
+    va_genes_arr = np.asarray(val_genes, dtype=np.int64)
 
     opt = torch.optim.AdamW(
         model.parameters(),
         lr=lr,
         weight_decay=weight_decay,
     )
-    epochs = int(cfg.get("epochs", 40))
+    scheduler = None
+    if lr_schedule == "cosine":
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, T_max=max(epochs, 1), eta_min=lr_min
+        )
+    elif lr_schedule not in ("none", "constant"):
+        raise ValueError(f"Unsupported lr_schedule: {lr_schedule!r}")
+
     use_amp = bool(cfg.get("use_amp", True))
     scaler = create_grad_scaler(device, use_amp=use_amp)
+
+    def _eval_split_logits(is_val: bool) -> torch.Tensor:
+        if is_val and use_val_subgraph_mb and val_graph_index is not None:
+            parts = []
+            for start in range(0, len(va_genes_arr), batch_size):
+                chunk = va_genes_arr[start : start + batch_size]
+                batch = val_graph_index.extract_2hop_batch(chunk, device=device)
+                with amp_autocast(device, use_amp=use_amp):
+                    c_logits, _ = model.forward_subgraph(**batch)
+                parts.append(c_logits.float())
+            return torch.cat(parts, dim=0)
+        if (not is_val) and use_subgraph_mb and tr_graph_index is not None:
+            parts = []
+            for start in range(0, len(tr_genes_arr), batch_size):
+                chunk = tr_genes_arr[start : start + batch_size]
+                batch = tr_graph_index.extract_2hop_batch(chunk, device=device)
+                with amp_autocast(device, use_amp=use_amp):
+                    c_logits, _ = model.forward_subgraph(**batch)
+                parts.append(c_logits.float())
+            return torch.cat(parts, dim=0)
+        g = g_val if is_val else g_tr
+        sp = split_edges_val if is_val else split_edges_tr
+        idx = va_idx if is_val else tr_idx
+        with amp_autocast(device, use_amp=use_amp):
+            full_logits, _ = model.forward_subgraph(
+                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                split_edges=sp,
+            )
+        return full_logits[idx].float()
 
     best_loss = float("inf")
     best_epoch = 0
@@ -1019,116 +1151,115 @@ def train_base_scorer(
     n_train = int(len(tr_idx))
     history = []
 
-    if not use_minibatch:
-        g = build_full_graph_tensors(node_features, node_type, edges, device)
-        split_edges = (
-            model.split_graph_edges(
-                g["edge_src"], g["edge_dst"], g["edge_rel"],
-                g["edge_anc"], g["edge_sign"], g["edge_beta"],
-            )
-            if hasattr(model, "split_graph_edges")
-            else None
-        )
-        y_all = torch.from_numpy(labels.astype(np.float32)).to(device)
-        tr_idx = torch.from_numpy(train_genes.astype(np.int64)).to(device)
-        va_idx = torch.from_numpy(val_genes.astype(np.int64)).to(device)
-
-        for ep in range(epochs):
-            model.train()
-            opt.zero_grad()
-            logits, _ = model.forward_subgraph(
-                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                split_edges=split_edges,
-            )
-            loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
-
-            if (ep + 1) % 5 == 0 or ep == epochs - 1:
-                model.eval()
-                with torch.no_grad():
-                    val_logits, _ = model.forward_subgraph(
-                        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                        split_edges=split_edges,
-                    )
-                    v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
-                    v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
-                    v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
-                history.append({"epoch": ep + 1, "train_bce": float(loss.item()), "val_bce": v_loss, "val_acc": v_acc})
-                if v_loss < best_loss:
-                    best_loss = v_loss
-                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
-        if best_state is not None:
-            model.load_state_dict(best_state)
-        model.freeze()
-
-        from sklearn.metrics import average_precision_score, roc_auc_score
-        with torch.no_grad():
-            logits, _ = model.forward_subgraph(
-                g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                split_edges=split_edges,
-            )
-            probs = torch.sigmoid(logits).cpu().numpy()
-        metrics = {
-            "val_bce": round(best_loss, 4),
-            "val_auprc": round(float(average_precision_score(labels[val_genes], probs[val_genes])), 4),
-            "val_auroc": round(float(roc_auc_score(labels[val_genes], probs[val_genes])), 4),
-            "val_acc": round(float(((probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
-            "train_auroc": round(float(roc_auc_score(labels[train_genes], probs[train_genes])), 4),
-        }
-        return model, metrics
-
-    # Thresholded 2-hop ego-subgraph mini-batching with exact full-batch gradient accumulation
-    graph_index = IncomingGraphIndex(node_features, node_type, edges)
-    labels_f32 = np.asarray(labels, dtype=np.float32)
-    train_genes_arr = np.asarray(train_genes, dtype=np.int64)
-    val_genes_arr = np.asarray(val_genes, dtype=np.int64)
-    n_train = len(train_genes_arr)
-
-    def _eval_minibatch_logits(node_indices: np.ndarray) -> torch.Tensor:
-        chunks = []
-        for start in range(0, len(node_indices), batch_size):
-            chunk = node_indices[start : start + batch_size]
-            batch = graph_index.extract_2hop_batch(chunk, device=device)
-            chunk_logits, _ = model.forward_subgraph(**batch)
-            chunks.append(chunk_logits)
-        if not chunks:
-            return torch.zeros(0, dtype=torch.float32, device=device)
-        return torch.cat(chunks, dim=0)
-
     for ep in range(epochs):
         model.train()
-        opt.zero_grad()
-        logits, _ = model.forward_subgraph(
-            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
-            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
-            split_edges=split_edges_tr,
-        )
-        loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-        opt.step()
+        if subgraph_parity_mode:
+            opt.zero_grad()
+            if use_subgraph_mb and tr_graph_index is not None:
+                train_bce_val = 0.0
+                for start in range(0, n_train, batch_size):
+                    chunk = tr_genes_arr[start : start + batch_size]
+                    chunk_t = torch.from_numpy(chunk).to(device)
+                    batch = tr_graph_index.extract_2hop_batch(chunk, device=device)
+                    with amp_autocast(device, use_amp=use_amp):
+                        c_logits, _ = model.forward_subgraph(**batch)
+                        c_loss = F.binary_cross_entropy_with_logits(
+                            c_logits, y_all[chunk_t], reduction="sum"
+                        ) / float(n_train)
+                    if scaler is not None:
+                        scaler.scale(c_loss).backward()
+                    else:
+                        c_loss.backward()
+                    train_bce_val += float(c_loss.item())
+                if scaler is not None:
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+            else:
+                with amp_autocast(device, use_amp=use_amp):
+                    logits, _ = model.forward_subgraph(
+                        g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+                        g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+                        split_edges=split_edges_tr,
+                    )
+                    loss = F.binary_cross_entropy_with_logits(logits[tr_idx], y_all[tr_idx])
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+                train_bce_val = float(loss.item())
+            if hasattr(model, "zero_unobserved_residuals"):
+                model.zero_unobserved_residuals()
+            optimizer_steps += 1
+            train_bce = train_bce_val
+        else:
+            perm = torch.randperm(n_train, device=device)
+            epoch_loss_sum = 0.0
+            epoch_samples = 0
+            for start in range(0, n_train, batch_size):
+                batch_idx = tr_idx[perm[start : start + batch_size]]
+                opt.zero_grad()
+                with amp_autocast(device, use_amp=use_amp):
+                    logits, _ = model.forward_subgraph(
+                        g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
+                        g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
+                        split_edges=split_edges_tr,
+                    )
+                    loss = F.binary_cross_entropy_with_logits(logits[batch_idx], y_all[batch_idx])
+                if scaler is not None:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+                if hasattr(model, "zero_unobserved_residuals"):
+                    model.zero_unobserved_residuals()
+                optimizer_steps += 1
+                bsz = int(len(batch_idx))
+                epoch_loss_sum += float(loss.item()) * bsz
+                epoch_samples += bsz
+            train_bce = epoch_loss_sum / max(epoch_samples, 1)
 
-        if (ep + 1) % 5 == 0 or ep == epochs - 1:
-            model.eval()
-            with torch.no_grad():
-                val_logits, _ = model.forward_subgraph(
-                    g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
-                    g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
-                    split_edges=split_edges_val,
-                )
-                v_loss = float(F.binary_cross_entropy_with_logits(val_logits[va_idx], y_all[va_idx]).item())
-                v_probs = torch.sigmoid(val_logits[va_idx]).cpu().numpy()
-                v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
-            history.append({"epoch": ep + 1, "train_bce": float(loss.item()), "val_bce": v_loss, "val_acc": v_acc})
-            if v_loss < best_loss:
-                best_loss = v_loss
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        lr_epoch = float(opt.param_groups[0]["lr"])
+        if scheduler is not None:
+            scheduler.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_sel_logits = _eval_split_logits(is_val=True)
+            v_loss = float(F.binary_cross_entropy_with_logits(val_sel_logits, y_all[va_idx]).item())
+            v_probs = torch.sigmoid(val_sel_logits).cpu().numpy()
+            v_acc = float(((v_probs >= 0.5) == labels[val_genes]).mean())
+        history.append({
+            "epoch": ep + 1,
+            "lr": lr_epoch,
+            "train_bce": train_bce,
+            "val_bce": v_loss,
+            "val_acc": v_acc,
+        })
+        if best_state is None or v_loss < (best_loss - min_delta):
+            best_loss = v_loss
+            best_epoch = ep + 1
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            no_improve = 0
+        else:
+            no_improve += 1
+            if patience > 0 and no_improve >= patience:
+                break
 
     if best_state is not None:
         model.load_state_dict(best_state)
@@ -1136,24 +1267,25 @@ def train_base_scorer(
 
     from sklearn.metrics import average_precision_score, roc_auc_score
     with torch.no_grad():
-        val_logits, _ = model.forward_subgraph(
-            g_val["x"], g_val["node_type"], g_val["edge_src"], g_val["edge_dst"],
-            g_val["edge_rel"], g_val["edge_anc"], g_val["edge_sign"], g_val["edge_beta"],
-            split_edges=split_edges_val,
-        )
-        val_probs = torch.sigmoid(val_logits).cpu().numpy()
-        tr_logits, _ = model.forward_subgraph(
-            g_tr["x"], g_tr["node_type"], g_tr["edge_src"], g_tr["edge_dst"],
-            g_tr["edge_rel"], g_tr["edge_anc"], g_tr["edge_sign"], g_tr["edge_beta"],
-            split_edges=split_edges_tr,
-        )
-        tr_probs = torch.sigmoid(tr_logits).cpu().numpy()
+        val_probs_sel = torch.sigmoid(_eval_split_logits(is_val=True)).cpu().numpy()
+        tr_probs_sel = torch.sigmoid(_eval_split_logits(is_val=False)).cpu().numpy()
+    val_y = labels[val_genes]
+    tr_y = labels[train_genes]
     metrics = {
         "val_bce": round(best_loss, 4),
-        "val_auprc": round(float(average_precision_score(labels[val_genes], val_probs[val_genes])), 4),
-        "val_auroc": round(float(roc_auc_score(labels[val_genes], val_probs[val_genes])), 4),
-        "val_acc": round(float(((val_probs[val_genes] >= 0.5) == labels[val_genes]).mean()), 4),
-        "train_auroc": round(float(roc_auc_score(labels[train_genes], tr_probs[train_genes])), 4),
+        "val_auprc": round(float(average_precision_score(val_y, val_probs_sel)), 4) if len(np.unique(val_y)) == 2 else 0.0,
+        "val_auroc": round(float(roc_auc_score(val_y, val_probs_sel)), 4) if len(np.unique(val_y)) == 2 else 0.5,
+        "val_acc": round(float(((val_probs_sel >= 0.5) == val_y).mean()), 4),
+        "train_auroc": round(float(roc_auc_score(tr_y, tr_probs_sel)), 4) if len(np.unique(tr_y)) == 2 else 0.5,
+        "best_epoch": int(best_epoch),
+        "epochs_run": int(len(history)),
+        "optimizer_steps": int(optimizer_steps),
+        "batch_size": int(batch_size),
+        "lr_schedule": lr_schedule,
+        "lr_start": round(lr, 6),
+        "lr_final": round(float(opt.param_groups[0]["lr"]), 6),
+        "n_train_fit": int(len(train_genes)),
+        "n_val_es": int(len(val_genes)),
     }
     return model, metrics
 
@@ -1169,34 +1301,37 @@ def predict_logits(
     batch_size: int = DEFAULT_BATCH_SIZE,
     max_full_graph_edges: int = DEFAULT_MAX_FULL_GRAPH_EDGES,
     force_minibatch: bool = False,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Run frozen base scorer on a graph snapshot and return (logits, hidden_emb) for node_indices."""
     model.eval()
     idx_arr = np.asarray(node_indices, dtype=np.int64)
+    if idx_arr.size == 0:
+        hidden_dim = int(model.node_type_emb.embedding_dim)
+        return np.zeros(0, dtype=np.float32), np.zeros((0, hidden_dim), dtype=np.float32)
     if force_minibatch or len(edges) > max_full_graph_edges:
         bs = _resolve_batch_size(batch_size)
-        if idx_arr.size == 0:
-            hidden_dim = int(model.node_type_emb.embedding_dim)
-            return np.zeros(0, dtype=np.float32), np.zeros((0, hidden_dim), dtype=np.float32)
         graph_index = IncomingGraphIndex(node_features, node_type, edges)
         logits_parts = []
         emb_parts = []
         for start in range(0, len(idx_arr), bs):
             chunk = idx_arr[start : start + bs]
             batch = graph_index.extract_2hop_batch(chunk, device=device)
-            chunk_logits, chunk_h = model.forward_subgraph(**batch)
-            logits_parts.append(chunk_logits.cpu().numpy())
-            emb_parts.append(chunk_h.cpu().numpy())
+            with amp_autocast(device, use_amp=use_amp):
+                chunk_logits, chunk_h = model.forward_subgraph(**batch)
+            logits_parts.append(chunk_logits.float().cpu().numpy())
+            emb_parts.append(chunk_h.float().cpu().numpy())
         return np.concatenate(logits_parts, axis=0), np.concatenate(emb_parts, axis=0)
 
     g, split_edges = _get_cached_full_graph(node_features, node_type, edges, device, model=model)
-    logits, h = model.forward_subgraph(
-        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-        split_edges=split_edges,
-    )
+    with amp_autocast(device, use_amp=use_amp):
+        logits, h = model.forward_subgraph(
+            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+            split_edges=split_edges,
+        )
     idx_t = torch.from_numpy(idx_arr).to(device)
-    return logits[idx_t].cpu().numpy(), h[idx_t].cpu().numpy()
+    return logits[idx_t].float().cpu().numpy(), h[idx_t].float().cpu().numpy()
 
 
 @torch.no_grad()
@@ -1209,11 +1344,26 @@ def predict_mc_dropout_probs(
     device: torch.device,
     mc_samples: int = 8,
     seed: Optional[int] = None,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    max_full_graph_edges: int = DEFAULT_MAX_FULL_GRAPH_EDGES,
+    force_minibatch: bool = False,
+    use_amp: bool = True,
+    temperature: float = 1.0,
 ) -> np.ndarray:
     """MC-dropout predictive samples [S, N] for BALD uncertainty baseline (weights stay frozen)."""
     dev = torch.device(device)
-    g = build_full_graph_tensors(node_features, node_type, edges, dev)
-    idx_t = torch.from_numpy(node_indices.astype(np.int64)).to(dev)
+    t_scale = max(float(temperature), 1e-6)
+    idx_arr = np.asarray(node_indices, dtype=np.int64)
+    if idx_arr.size == 0:
+        return np.zeros((mc_samples, 0), dtype=np.float32)
+    use_mb = force_minibatch or len(edges) > max_full_graph_edges
+    if use_mb:
+        bs = _resolve_batch_size(batch_size)
+        graph_index = IncomingGraphIndex(node_features, node_type, edges)
+    else:
+        g, split_edges = _get_cached_full_graph(node_features, node_type, edges, dev, model=model)
+        idx_t = torch.from_numpy(idx_arr).to(dev)
+
     fork_devices = [dev] if (dev.type == "cuda" and torch.cuda.is_available()) else []
     outs = []
     model.train()  # activates dropout only; requires_grad remains False
@@ -1225,11 +1375,23 @@ def predict_mc_dropout_probs(
                 if dev.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.manual_seed_all(seed_int)
             for _ in range(mc_samples):
-                logits, _ = model.forward_subgraph(
-                    g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
-                    g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
-                )
-                outs.append(torch.sigmoid(logits[idx_t]).cpu().numpy())
+                if use_mb:
+                    parts = []
+                    for start in range(0, len(idx_arr), bs):
+                        chunk = idx_arr[start : start + bs]
+                        batch = graph_index.extract_2hop_batch(chunk, device=dev)
+                        with amp_autocast(dev, use_amp=use_amp):
+                            chunk_logits, _ = model.forward_subgraph(**batch)
+                        parts.append(torch.sigmoid(chunk_logits.float() / t_scale).cpu().numpy())
+                    outs.append(np.concatenate(parts, axis=0))
+                else:
+                    with amp_autocast(dev, use_amp=use_amp):
+                        logits, _ = model.forward_subgraph(
+                            g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                            g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                            split_edges=split_edges,
+                        )
+                    outs.append(torch.sigmoid(logits[idx_t].float() / t_scale).cpu().numpy())
     finally:
         model.eval()
     return np.stack(outs, axis=0)
@@ -1246,24 +1408,100 @@ def exact_counterfactual_logit_shifts(
     batch_size: int = 512,
     max_h1: Optional[int] = None,
     max_h2: Optional[int] = None,
+    use_amp: bool = True,
 ) -> np.ndarray:
     """Compute exact full-graph delta_eta = eta(G_t + edit) - eta(G_t) without neighbor capping."""
     model.eval()
     n = len(dst_nodes)
-    deltas = np.zeros(n, dtype=np.float32)
     if n == 0:
-        return deltas
+        return np.zeros(0, dtype=np.float32)
 
-    cache = _unwrap_ego_cache(ego_cache)
+    cache = ego_cache
+    while isinstance(getattr(cache, "_base", None), EgoSubgraphCache):
+        cache = cache._base
+
+    target_device = torch.device(device)
+    dst_arr = np.asarray(dst_nodes, dtype=np.int64)
 
     # Identify active edits (items with neither extra_edge nor skip_edge have exact shift 0.0)
-    active_indices = [
+    active_idx = [
         i for i in range(n)
         if (extra_edges is not None and extra_edges[i] is not None)
         or (skip_edges is not None and skip_edges[i] is not None)
     ]
     if not active_idx:
         return np.zeros(n, dtype=np.float32)
+
+    if isinstance(model, ChannelDecoupledSignedHGT) and max_h1 is None and max_h2 is None:
+        causal_set = set(model.causal_rel_types)
+        causal_indices: List[int] = []
+        struct_indices: List[int] = []
+        for i in active_idx:
+            ex = extra_edges[i] if extra_edges is not None else None
+            sk = skip_edges[i] if skip_edges is not None else None
+            ex_is_struct = ex is not None and int(ex[1]) not in causal_set
+            sk_is_struct = sk is not None and int(sk[1]) not in causal_set
+            if ex_is_struct or sk_is_struct:
+                struct_indices.append(i)
+            else:
+                causal_indices.append(i)
+
+        if causal_indices and not struct_indices:
+            deltas_np = np.zeros(n, dtype=np.float32)
+            entry = cache.get_struct_cache_entry(model, target_device)
+            if entry is None:
+                g = build_full_graph_tensors(cache.node_features, cache.node_type, cache.edges, target_device)
+                with amp_autocast(target_device, use_amp=use_amp):
+                    h0, h_struct = model.compute_full_structural_cache(
+                        g["x"], g["node_type"], g["edge_src"], g["edge_dst"],
+                        g["edge_rel"], g["edge_anc"], g["edge_sign"], g["edge_beta"],
+                    )
+                entry = cache.set_struct_cache_entry(
+                    model, target_device, model.causal_rel_types, h0.float(), h_struct.float(), g["node_type"]
+                )
+            h0 = entry["h0"]
+            h_struct = entry["h_struct"]
+            node_type_t = entry["node_type"]
+            total_causal = cache.count_edges_for_rels(model.causal_rel_types)
+
+            for start in range(0, len(causal_indices), batch_size):
+                chunk_idx = causal_indices[start : start + batch_size]
+                chunk_dst = [int(dst_arr[i]) for i in chunk_idx]
+                ex_chunk = [extra_edges[i] for i in chunk_idx] if extra_edges is not None else None
+                sk_chunk = [skip_edges[i] for i in chunk_idx] if skip_edges is not None else None
+                dst_t = torch.tensor(chunk_dst, dtype=torch.long, device=target_device)
+
+                base_c, _ = cache.extract_causal_1hop_tensors(
+                    chunk_dst, model.causal_rel_types, device=target_device
+                )
+                base_has_causal = torch.full(
+                    (len(chunk_dst),), total_causal > 0, dtype=torch.bool, device=target_device
+                )
+                with amp_autocast(target_device, use_amp=use_amp):
+                    base_logits = model.forward_causal_from_struct_cache(
+                        h0, h_struct, node_type_t, dst_t,
+                        base_c["c_src_global"], base_c["c_dst_local"],
+                        base_c["c_rel"], base_c["c_anc"], base_c["c_sign"], base_c["c_beta"],
+                        graph_has_causal=base_has_causal,
+                    )
+
+                pert_c, net_delta = cache.extract_causal_1hop_tensors(
+                    chunk_dst, model.causal_rel_types,
+                    extra_edges=ex_chunk, skip_edges=sk_chunk, device=target_device,
+                )
+                pert_has_causal = torch.from_numpy((total_causal + net_delta) > 0).to(target_device)
+                with amp_autocast(target_device, use_amp=use_amp):
+                    pert_logits = model.forward_causal_from_struct_cache(
+                        h0, h_struct, node_type_t, dst_t,
+                        pert_c["c_src_global"], pert_c["c_dst_local"],
+                        pert_c["c_rel"], pert_c["c_anc"], pert_c["c_sign"], pert_c["c_beta"],
+                        graph_has_causal=pert_has_causal,
+                    )
+
+                chunk_deltas = (pert_logits.float() - base_logits.float()).cpu().numpy()
+                for local_i, orig_i in enumerate(chunk_idx):
+                    deltas_np[orig_i] = chunk_deltas[local_i]
+            return deltas_np
 
     active_arr = np.asarray(active_idx, dtype=np.int64)
     active_dst = dst_arr[active_arr]
@@ -1273,11 +1511,12 @@ def exact_counterfactual_logit_shifts(
     base_logits_uniq = torch.empty(len(uniq_dst), dtype=torch.float32, device=target_device)
     for start in range(0, len(uniq_dst), batch_size):
         end = min(start + batch_size, len(uniq_dst))
-        base_batch = ego_cache.extract_local_2hop_tensors(
+        base_batch = cache.extract_local_2hop_tensors(
             uniq_dst[start:end], device=target_device, max_h1=max_h1, max_h2=max_h2
         )
-        bl, _ = model.forward_subgraph(**base_batch)
-        base_logits_uniq[start:end] = bl
+        with amp_autocast(target_device, use_amp=use_amp):
+            bl, _ = model.forward_subgraph(**base_batch)
+        base_logits_uniq[start:end] = bl.float()
 
     inv_t = torch.from_numpy(inv_idx)
     if target_device.type == "cuda":
@@ -1302,7 +1541,7 @@ def exact_counterfactual_logit_shifts(
         sk_chunk = [skip_edges[i] for i in chunk_pos] if skip_edges is not None else None
         ex_chunk = [extra_edges[i] for i in chunk_pos] if extra_edges is not None else None
 
-        pert_batch = ego_cache.extract_local_2hop_tensors(
+        pert_batch = cache.extract_local_2hop_tensors(
             chunk_dst,
             extra_edges=ex_chunk,
             skip_edges=sk_chunk,
@@ -1314,19 +1553,4 @@ def exact_counterfactual_logit_shifts(
             pert_logits, _ = model.forward_subgraph(**pert_batch)
         deltas_t[active_idx_t[start:end]] = pert_logits.float() - base_logits_active[start:end]
 
-                chunk_deltas = (pert_logits - base_logits).cpu().numpy()
-                for local_i, orig_i in enumerate(chunk_idx):
-                    deltas[orig_i] = chunk_deltas[local_i]
-
-        if struct_indices:
-            _eval_uncapped_2hop_indices(
-                model, cache, struct_indices, dst_nodes, extra_edges, skip_edges,
-                device=device, batch_size=batch_size, deltas=deltas,
-            )
-        return deltas
-
-    _eval_uncapped_2hop_indices(
-        model, cache, active_indices, dst_nodes, extra_edges, skip_edges,
-        device=device, batch_size=batch_size, deltas=deltas,
-    )
-    return deltas
+    return deltas_t.cpu().numpy()

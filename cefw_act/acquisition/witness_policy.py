@@ -248,6 +248,7 @@ def score_cefw_act_queries(
     delta_res_std: float,
     device: torch.device,
     batch_size: int = 1024,
+    use_amp: bool = True,
     *,
     forbidden_genes: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
@@ -446,6 +447,7 @@ def score_jepa_queries(
         end = min(start + batch_size, len(unique_nodes))
         with amp_autocast(device, use_amp=use_amp):
             z_enc.append(jepa.encode(z_all[start:end]).float())
+            z_tgt.append(jepa.target_encoder(z_all[start:end]).float())
     z_enc_t = torch.cat(z_enc, dim=0)
     z_tgt_t = torch.cat(z_tgt, dim=0)
     u_idx = np.array([node_to_u[int(n)] for n in queries.src], dtype=np.int64)
@@ -462,10 +464,15 @@ def score_jepa_queries(
         rt = torch.from_numpy(queries.rel_type[start:end]).to(device)
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
         with amp_autocast(device, use_amp=use_amp):
-            zp = jepa.predict_latent(zv, zu, rt, at)
-            dz = zp - zv
-            dh = jepa.probe_delta(dz).squeeze(-1).abs()
-        scores[start:end] = (dz.float().norm(dim=-1) + dh.float()).cpu().numpy()
+            feat_c = torch.cat([zv, zu, jepa.rel_emb(rt), jepa.anc_emb(at)], dim=-1)
+            probs = F.softmax(jepa.probe_outcome(feat_c).float(), dim=-1)
+            exp_score = torch.zeros(end - start, device=device, dtype=torch.float32)
+            for k_idx in range(3):
+                ok = torch.full((end - start,), k_idx, dtype=torch.long, device=device)
+                dz = jepa.predict_latent(zv, zu, rt, at, ok) - zv
+                dh = jepa.probe_delta(dz).squeeze(-1).abs()
+                exp_score = exp_score + probs[:, k_idx] * (dz.float().norm(dim=-1) + dh.float())
+        scores[start:end] = exp_score.cpu().numpy()
     return scores
 
 
@@ -627,6 +634,7 @@ def score_ecsc_queries(
     uniform_nonnull: bool = False,
     use_rem_var_only: bool = False,
     tau_seed: Optional[int] = None,
+    use_amp: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 

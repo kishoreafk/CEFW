@@ -119,8 +119,7 @@ def main() -> int:
         num_heads=cfg["base_scorer"]["num_heads"],
         dropout=cfg["base_scorer"]["dropout"],
     )
-    n_fit = int(len(oracle.train_genes) * 0.8)
-    tr_fit, tr_val = oracle.train_genes[:n_fit], oracle.train_genes[n_fit:]
+    tr_fit, tr_val = oracle.tr_fit, oracle.tr_val
     verify_oracle_integrity(
         oracle, train_fit_genes=tr_fit, val_genes=tr_val, context="run_stage1_sanity"
     )

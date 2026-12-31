@@ -7,13 +7,13 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from cefw_act.data.inductive_pipeline import zscore_train_only as _zscore_train_only
 from cefw_act.data.proxy_replay import RealT2DProxyReplayOracle
 from cefw_act.data.proxy_replay_ad import RealADPrimeKGReplayOracle
 from cefw_act.data.proxy_replay_v3 import RealT2DPrimeKGReplayOracle, load_gtex_v10_matrix
 from cefw_act.data.proxy_replay_v4 import (
     RealADv4Oracle,
     RealT2Dv4Oracle,
-    _zscore_train_only,
     fit_train_only_esm2_pca,
 )
 from cefw_act.data.split_verifier import verify_oracle_integrity

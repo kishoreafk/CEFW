@@ -39,6 +39,13 @@ base_scorer:
   weight_decay: 0.0005
   epochs: 40
   batch_size: 256
+  early_stopping_patience: 10
+  early_stopping_min_delta: 0.0001
+  split_fractions:
+    fit: 0.65
+    es: 0.15
+    cal: 0.10
+    eval: 0.10
   use_amp: true
 
 world_model:
@@ -57,6 +64,7 @@ world_model:
   ens_eval_every: 10
   lambda_nll: 0.75
   ens_val_nll_weight: 0.25
+  use_amp: true
 
 jepa_baseline:
   embed_dim: 64

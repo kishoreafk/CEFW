@@ -245,6 +245,7 @@ def main() -> int:
     ap.add_argument("--t2d-json", default=str(default_reports_dir / "surg_t2d_15seed.json"))
     ap.add_argument("--out-sweep", default=str(default_reports_dir / "g3_conformal_sweep.json"))
     ap.add_argument("--out-verdict", default=str(default_reports_dir / "g3_surgical_verdict.json"))
+    ap.add_argument("--policy", default=None)
     args = ap.parse_args()
 
     out = {"diseases": {}}

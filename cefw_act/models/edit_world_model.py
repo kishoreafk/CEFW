@@ -12,15 +12,23 @@ and non-null existence / driver magnitude via |b| and b^2 without memorizing nod
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.stats import spearmanr
+from scipy.stats import pearsonr, spearmanr
+from torch.func import functional_call, stack_module_state, vmap
 
 from cefw_act.data.split_verifier import verify_replay_split_data
+from cefw_act.models.amp_utils import (
+    PaddedSequential,
+    align_dim_8,
+    amp_autocast,
+    create_grad_scaler,
+    fp32_autocast,
+)
 from cefw_act.models.factorized import (
     FactorizedBilinear,
     FactorizedEmbedding,
@@ -361,8 +369,7 @@ class CEFWWorldModel(nn.Module):
             b_prod = bv * bu  # [B, bil_rank]
             cv = self.compat_v(zv_f)
             cu = self.compat_u(zu_f)
-            ek = rel_type * self.num_ancestries + ancestry
-            M = self.bil_mat[ek].float()  # [B, 16, 16]
+            M = self.bil_mat(rel_type, ancestry).float()  # [B, 16, 16]
             s_val = torch.bmm(torch.bmm(cv.unsqueeze(1), M), cu.unsqueeze(-1)).squeeze(-1)  # [B, 1]
             s_sq = s_val.clamp(-5.0, 5.0).pow(2)
             s_feats = torch.cat([s_val, s_val.abs(), s_sq], dim=-1)  # [B, 3]
@@ -394,6 +401,8 @@ class CEFWWorldModel(nn.Module):
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
         s_feats: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Predict post-edit embedding z_tilde' and logit shift delta_eta_hat."""
         if r_e is None:
@@ -419,6 +428,7 @@ def train_cefw_world_model(
     device: torch.device,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    cal_data: Optional[Dict[str, np.ndarray]] = None,
     *,
     train_genes: Optional[np.ndarray] = None,
     val_genes: Optional[np.ndarray] = None,
@@ -433,6 +443,9 @@ def train_cefw_world_model(
         forbidden_genes=forbidden_genes,
         context="train_cefw_world_model",
     )
+    if cal_data is not None:
+        from cefw_act.data.splits import assert_disjoint_replay_splits
+        assert_disjoint_replay_splits(train=train_data, val_select=val_data, val_cal=cal_data)
     model = model.to(device)
     obs_r, obs_a = compute_train_data_support(
         train_data, model.num_rel_types, model.num_ancestries, observed_rels, observed_ancestries
@@ -490,8 +503,6 @@ def train_cefw_world_model(
         tr_batches = _iter_epoch_batches(n_tr, bs, steps_per_ep, device)
         for ic, it in zip(cls_batches, tr_batches):
             opt.zero_grad()
-            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
-            it = torch.randint(0, n_tr, (min(bs, n_tr),), device=device)
 
             nc = ic.shape[0]
             nt = it.shape[0]
@@ -545,40 +556,47 @@ def train_cefw_world_model(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    # Decoupled outcome-head polish (encoder & transition frozen -> zero interference with VICReg / R@10!)
+    # Decoupled outcome-head polish (only outcome-exclusive params trainable -> zero drift on rollout/transition/delta_head!)
     best_acc = float(best_val_metrics.get("outcome_acc", 0.0))
     base_val_rho = float(best_val_metrics.get("spearman_rho", 0.0))
+    base_val_r10 = float(best_val_metrics.get("recall_at_10", 0.0))
+    base_val_rmse = float(best_val_metrics.get("delta_rmse", 1e9))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.eval()
     with torch.no_grad():
         zv_tr_all, zu_tr_all = model.encode(torch.cat([cls_xv, cls_xu], dim=0)).chunk(2, dim=0)
     head_params = (
-        list(model.bil_v.parameters()) + list(model.bil_u.parameters())
-        + [model.bil_mat] + list(model.compat_v.parameters()) + list(model.compat_u.parameters())
+        list(model.bil_v.parameters())
+        + list(model.bil_u.parameters())
         + list(model.outcome_head.parameters())
     )
-    prev_req_grad = [p.requires_grad for p in frozen_compat_params]
-    for p in frozen_compat_params:
+    orig_requires_grad = {name: p.requires_grad for name, p in model.named_parameters()}
+    for p in model.parameters():
         p.requires_grad_(False)
-
-    head_params = list(model.outcome_head.parameters())
+    for p in head_params:
+        p.requires_grad_(True)
+    polish_epochs = int(cfg.get("polish_epochs", 40))
     opt_h = torch.optim.AdamW(head_params, lr=0.002, weight_decay=0.002)
-    for p_ep in range(40):
-        model.train()
-        for _ in range(max(1, n_cls // bs)):
-            ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
-            opt_h.zero_grad()
-            o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
-            l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
-            l_ce.backward()
-            opt_h.step()
-        if (p_ep + 1) % 10 == 0:
-            vm_p = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
-            # Only keep polish if outcome improves AND delta-R@10 / rho stay strong!
-            if vm_p["outcome_acc"] > best_acc and vm_p["spearman_rho"] >= base_val_rho - 0.05:
-                best_acc = vm_p["outcome_acc"]
-                best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                best_val_metrics.update(vm_p)
+    try:
+        for p_ep in range(polish_epochs):
+            model.train()
+            for _ in range(max(1, n_cls // bs)):
+                ic = torch.randint(0, n_cls, (min(bs, n_cls),), device=device)
+                opt_h.zero_grad()
+                o_l = model.predict_outcome_logits(zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic])
+                l_ce = F.cross_entropy(o_l, cls_y[ic], weight=ce_weights)
+                l_ce.backward()
+                opt_h.step()
+            if (p_ep + 1) % 10 == 0:
+                vm_p = evaluate_cefw_world_model(model, val_data, device, use_amp=use_amp, val_tensors=val_tensors)
+                # Only keep polish if outcome improves with zero regression on rho, R@10, and delta_rmse!
+                if _should_accept_polish(vm_p, best_acc, base_val_rho, base_val_r10, base_val_rmse):
+                    best_acc = vm_p["outcome_acc"]
+                    best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_val_metrics.update(vm_p)
+    finally:
+        for name, p in model.named_parameters():
+            p.requires_grad_(orig_requires_grad[name])
     model.load_state_dict(best_out_state)
     model.eval()
 
@@ -714,17 +732,21 @@ def beta_nll_loss(
     min_count: int = 0,
 ) -> torch.Tensor:
     """Seitzer et al. (2022) beta-NLL heteroscedastic Gaussian loss (avoids variance gaming)."""
-    var = torch.exp(logvar).clamp(min=1e-4, max=25.0)
-    nll = 0.5 * ((target - mu).pow(2) / var + torch.log(var))
-    elem = var.detach().pow(beta) * nll if beta > 0.0 else nll
-    if mask is None:
-        return elem.mean()
-    m_f = mask.float()
-    cnt = m_f.sum()
-    loss_raw = (elem * m_f).sum() / cnt.clamp(min=1.0)
-    if min_count > 0:
-        return torch.where(cnt >= float(min_count), loss_raw, mu.new_tensor(0.0))
-    return loss_raw
+    with fp32_autocast(mu.device):
+        mu_f = mu.float()
+        logvar_f = logvar.float()
+        target_f = target.float()
+        var = torch.exp(logvar_f).clamp(min=1e-4, max=25.0)
+        nll = 0.5 * ((target_f - mu_f).pow(2) / var + torch.log(var))
+        elem = var.detach().pow(beta) * nll if beta > 0.0 else nll
+        if mask is None:
+            return elem.mean()
+        m_f = mask.float()
+        cnt = m_f.sum()
+        loss_raw = (elem * m_f).sum() / cnt.clamp(min=1.0)
+        if min_count > 0:
+            return torch.where(cnt >= float(min_count), loss_raw, mu_f.new_tensor(0.0))
+        return loss_raw
 
 
 def _masked_infonce_loss(
@@ -809,6 +831,8 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
         s_feats: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if r_e is None:
             r_e = self.rel_emb(rel_type)
@@ -834,8 +858,12 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         ancestry: torch.Tensor,
         outcome_idx: torch.Tensor,
         s_feats: Optional[torch.Tensor] = None,
+        r_e: Optional[torch.Tensor] = None,
+        a_e: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        z_prime, mu, _ = self.rollout_dist(z_v, z_u, rel_type, ancestry, outcome_idx, s_feats=s_feats)
+        z_prime, mu, _ = self.rollout_dist(
+            z_v, z_u, rel_type, ancestry, outcome_idx, s_feats=s_feats, r_e=r_e, a_e=a_e
+        )
         return z_prime, mu
 
     def predict_from_latents(
@@ -845,13 +873,17 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
         outcome_temp: float = 1.0,
+        logit_bias: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute (probs [B,3], mu [B,3], var_al [B,3]) with 1x compat_features and batched {0,2} rollout."""
         B = z_v.shape[0]
         t_out = max(float(outcome_temp), 1e-4)
         b_prod, s_feats = self._compat_features(z_v, z_u, rel_type, ancestry)
         o_logits = self.predict_outcome_logits(z_v, z_u, rel_type, ancestry, compat_feats=(b_prod, s_feats))
-        probs = F.softmax(o_logits / t_out if t_out != 1.0 else o_logits, dim=-1)
+        scaled = o_logits / t_out if t_out != 1.0 else o_logits
+        if logit_bias is not None:
+            scaled = scaled + logit_bias
+        probs = F.softmax(scaled, dim=-1)
 
         zv_2 = torch.cat([z_v, z_v], dim=0)
         zu_2 = torch.cat([z_u, z_u], dim=0)
@@ -1135,24 +1167,19 @@ class CEFWProbabilisticEnsemble:
             return z, z.clone(), z.clone(), z.clone(), z.clone()
         t_out = max(float(outcome_temp), 1e-4)
         bias_t = logit_bias.to(device=device, dtype=torch.float32) if logit_bias is not None else None
-        p_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        mu_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        va_all = torch.zeros((M, B, 3), device=device, dtype=torch.float32)
-        for mi, m in enumerate(self.members):
-            m.eval()
-            zv = m.encode(xv)
-            zu = m.encode(xu)
-            o_logits = m.predict_outcome_logits(zv, zu, rel, anc)
-            scaled = o_logits / t_out if t_out != 1.0 else o_logits
-            if bias_t is not None:
-                scaled = scaled + bias_t
-            p_all[mi] = F.softmax(scaled, dim=-1)
-            for k_idx in range(3):
-                ok = torch.full((B,), k_idx, dtype=torch.long, device=device)
-                _, mu_k, lv_k = m.rollout_dist(zv, zu, rel, anc, ok)
-                mu_all[mi, :, k_idx] = mu_k
-                if k_idx != 1:
-                    va_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
+        params, buffers = self._get_stacked_state(device)
+        template = self.members[0]
+        template.eval()
+
+        def _pred_one(p, b, zv_m, zu_m):
+            return functional_call(
+                template,
+                (p, b),
+                (zv_m, zu_m, rel, anc),
+                {"_mode": "predict_from_latents", "outcome_temp": t_out, "logit_bias": bias_t},
+            )
+
+        p_all, mu_all, va_all = vmap(_pred_one, in_dims=(0, 0, 0, 0))(params, buffers, zv_all, zu_all)
         p_bar = p_all.mean(dim=0)
         mu_bar = mu_all.mean(dim=0)
         var_al = va_all.mean(dim=0)
@@ -1170,15 +1197,20 @@ class CEFWProbabilisticEnsemble:
         rel: torch.Tensor,
         anc: torch.Tensor,
         outcome_temp: float = 1.0,
+        logit_bias: Optional[torch.Tensor] = None,
+        use_amp: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (probs [B,3], mu [B,3], sigma_tot [B,3], var_al [B,3], var_ep [B,3])."""
         B = xv.shape[0]
         if B == 0:
             z = torch.zeros((0, 3), device=xv.device, dtype=torch.float32)
             return z, z.clone(), z.clone(), z.clone(), z.clone()
-        z_both = self.encode_members(torch.cat([xv, xu], dim=0))
-        zv_all, zu_all = z_both.chunk(2, dim=1)
-        return self.predict_batch_from_latents(zv_all, zu_all, rel, anc, outcome_temp=outcome_temp)
+        with amp_autocast(xv.device, use_amp=use_amp):
+            z_both = self.encode_members(torch.cat([xv, xu], dim=0))
+            zv_all, zu_all = z_both.chunk(2, dim=1)
+            return self.predict_batch_from_latents(
+                zv_all, zu_all, rel, anc, outcome_temp=outcome_temp, logit_bias=logit_bias
+            )
 
 
 @torch.no_grad()
@@ -1187,8 +1219,8 @@ def _evaluate_prob_member_calibration(
     val_data: Dict[str, np.ndarray],
     device: torch.device,
     val_tensors: Optional[Dict[str, torch.Tensor]] = None,
-) -> Tuple[float, float]:
-    """Compute validation Gaussian NLL (beta=0.0) from rollout_dist and 3-class outcome ECE."""
+) -> Tuple[Dict[str, float], float]:
+    """Evaluate heteroscedastic Gaussian NLL, 3-class outcome ECE, and |err|-sigma correlation."""
     model.eval()
     vt = val_tensors if val_tensors is not None else prepare_val_tensors(val_data, device)
     xv = vt["cls_xv"]
@@ -1209,16 +1241,42 @@ def _evaluate_prob_member_calibration(
     tanc = vt["tr_anc"]
     toid = vt["tr_oidx"]
     tdelta = vt["tr_delta_eta"] if "tr_delta_eta" in vt else torch.from_numpy(val_data["tr_delta_eta"]).to(device)
-    if len(toid) > 0:
-        _, mu_v, lv_v = model.rollout_dist(model.encode(txv), model.encode(txu), trel, tanc, toid)
-        nn_m = toid != 1
-        if nn_m.any():
-            val_nll = float(beta_nll_loss(mu_v[nn_m], lv_v[nn_m], tdelta[nn_m], beta=0.0).item())
-        else:
-            val_nll = float(beta_nll_loss(mu_v, lv_v, tdelta, beta=0.0).item())
-    else:
-        val_nll = 0.0
-    return round(val_nll, 4), round(val_ece, 4)
+
+    zt_v = model.encode(txv)
+    zt_u = model.encode(txu)
+    _, mu_hat, lv_hat = model.rollout_dist(zt_v, zt_u, trel, tanc, toid)
+
+    nn_mask = toid != 1
+    if not bool(nn_mask.any()):
+        return {
+            "val_nll": 0.0,
+            "val_ece": round(val_ece, 4),
+            "err_sigma_pearson": 0.0,
+            "err_sigma_spearman": 0.0,
+        }, 0.0
+
+    mu_nn = mu_hat[nn_mask]
+    lv_nn = lv_hat[nn_mask]
+    target_nn = tdelta[nn_mask]
+    raw_val_nll = float(beta_nll_loss(mu_nn, lv_nn, target_nn, beta=0.0).item())
+
+    sig_nn = torch.sqrt(torch.exp(lv_nn).clamp(min=1e-4, max=25.0)).cpu().numpy()
+    abs_err_nn = torch.abs(target_nn - mu_nn).cpu().numpy()
+
+    def _safe_corr(fn, a: np.ndarray, b: np.ndarray) -> float:
+        if len(a) < 5 or np.std(a) < 1e-8 or np.std(b) < 1e-8:
+            return 0.0
+        val = fn(a, b).statistic
+        return 0.0 if (val is None or np.isnan(val)) else float(val)
+
+    err_sigma_pearson = _safe_corr(pearsonr, abs_err_nn, sig_nn)
+    err_sigma_spearman = _safe_corr(spearmanr, abs_err_nn, sig_nn)
+    return {
+        "val_nll": round(raw_val_nll, 4),
+        "val_ece": round(val_ece, 4),
+        "err_sigma_pearson": round(err_sigma_pearson, 4),
+        "err_sigma_spearman": round(err_sigma_spearman, 4),
+    }, raw_val_nll
 
 
 def _train_prob_member(
@@ -1290,8 +1348,8 @@ def _train_prob_member(
         tr_local_batches = _iter_epoch_batches(len(boot_tr), bs, steps_per_ep, device)
         for ic_loc, it_loc in zip(cls_local_batches, tr_local_batches):
             opt.zero_grad()
-            ic = boot_cls[torch.randint(0, len(boot_cls), (min(bs, len(boot_cls)),), device=device)]
-            it = boot_tr[torch.randint(0, len(boot_tr), (min(bs, len(boot_tr)),), device=device)]
+            ic = boot_cls[ic_loc]
+            it = boot_tr[it_loc]
 
             nc = ic.shape[0]
             nt = it.shape[0]
@@ -1328,10 +1386,16 @@ def _train_prob_member(
         scheduler.step()
         if (ep + 1) % eval_every == 0 or ep == epochs - 1:
             vm = evaluate_cefw_world_model(model, val_data, device, val_tensors=val_tensors)
-            val_nll, val_ece = _evaluate_prob_member_calibration(model, val_data, device, val_tensors=val_tensors)
-            vm["val_nll"] = val_nll
-            vm["val_ece"] = val_ece
-            score = _score_prob_member(vm)
+            cal, raw_val_nll = _evaluate_prob_member_calibration(model, val_data, device, val_tensors=val_tensors)
+            vm.update(cal)
+            score = (
+                0.7 * vm["spearman_rho"]
+                + 0.6 * vm["spearman_rho_expected"]
+                + 1.2 * vm["recall_at_10"]
+                + 0.6 * vm["outcome_acc"]
+                - 0.4 * vm["delta_rmse"]
+                - val_nll_weight * raw_val_nll
+            )
             if score > best_score:
                 best_score = score
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
@@ -1353,6 +1417,7 @@ def train_cefw_ensemble(
     beta_nll: float = 0.5,
     observed_rels: Optional[Sequence[bool] | np.ndarray] = None,
     observed_ancestries: Optional[Sequence[bool] | np.ndarray] = None,
+    cal_data: Optional[Dict[str, np.ndarray]] = None,
     *,
     train_genes: Optional[np.ndarray] = None,
     val_genes: Optional[np.ndarray] = None,
@@ -1367,16 +1432,123 @@ def train_cefw_ensemble(
         forbidden_genes=forbidden_genes,
         context="train_cefw_ensemble",
     )
+    if cal_data is not None:
+        from cefw_act.data.splits import assert_disjoint_replay_splits
+        assert_disjoint_replay_splits(train=train_data, val_select=val_data, val_cal=cal_data)
+    obs_rels, obs_ancs = compute_train_data_support(
+        train_data,
+        num_rel_types=ensemble.members[0].num_rel_types,
+        num_ancestries=ensemble.members[0].num_ancestries,
+        observed_rels=observed_rels,
+        observed_ancestries=observed_ancestries,
+    )
+    ensemble.set_observed_support(obs_rels, obs_ancs)
+
+    M = ensemble.num_members
+    epochs = int(cfg.get("ens_epochs", 60))
+    bs = int(cfg.get("ens_batch_size", 512))
+    eval_every = max(1, int(cfg.get("ens_eval_every", 10)))
+    lr = float(cfg.get("lr", 0.0025))
+    wd = float(cfg.get("weight_decay", 0.001))
+    lambda_ce = float(cfg.get("lambda_ce", 1.5))
+    lambda_var = float(cfg.get("lambda_var", 1.0))
+    var_c = float(cfg.get("vicreg_var_coeff", 2.0))
+    cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
+    lambda_nll = float(cfg.get("lambda_nll", 0.75))
+
+    # Upload all 12 training arrays and validation arrays to device ONCE
+    cls_xv = torch.from_numpy(train_data["cls_xv"]).to(device)
+    cls_xu = torch.from_numpy(train_data["cls_xu"]).to(device)
+    cls_rel = torch.from_numpy(train_data["cls_rel"]).to(device)
+    cls_anc = torch.from_numpy(train_data["cls_anc"]).to(device)
+    cls_y = torch.from_numpy(outcome_val_to_idx(train_data["cls_outcome"])).to(device)
+
+    tr_xv = torch.from_numpy(train_data["tr_xv"]).to(device)
+    tr_xv_full = torch.from_numpy(train_data["tr_xv_full"]).to(device)
+    tr_xu = torch.from_numpy(train_data["tr_xu"]).to(device)
+    tr_rel = torch.from_numpy(train_data["tr_rel"]).to(device)
+    tr_anc = torch.from_numpy(train_data["tr_anc"]).to(device)
+    tr_oidx = torch.from_numpy(outcome_val_to_idx(train_data["tr_outcome"])).to(device)
+    tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
+
     val_tensors = prepare_val_tensors(val_data, device)
-    member_logs = []
-    for mi, m in enumerate(ensemble.members):
-        trained_m, ml = _train_prob_member(
-            m, train_data, val_data, cfg, device,
-            member_seed=base_seed + 1009 * (mi + 1),
-            beta_nll=beta_nll,
-            observed_rels=observed_rels,
-            observed_ancestries=observed_ancestries,
-            val_tensors=val_tensors,
+    val_xv = val_tensors["cls_xv"]
+    val_xu = val_tensors["cls_xu"]
+    val_rel = val_tensors["cls_rel"]
+    val_anc = val_tensors["cls_anc"]
+    val_y_cls = val_data["cls_outcome"]
+
+    val_txv = val_tensors["tr_xv"]
+    val_txv_full = val_tensors["tr_xv_full"]
+    val_txu = val_tensors["tr_xu"]
+    val_trel = val_tensors["tr_rel"]
+    val_tanc = val_tensors["tr_anc"]
+    val_toid = val_tensors["tr_oidx"]
+    val_tdelta_true = val_data["tr_delta_eta"]
+    val_nn_mask = val_data["tr_outcome"] != 0
+
+    counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
+    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+
+    # Per-member 85% bootstrap subsampling for epistemic diversity
+    n_cls = cls_xv.shape[0]
+    n_tr = tr_xv.shape[0]
+    n_boot_cls = min(n_cls, max(16, int(0.85 * n_cls)))
+    n_boot_tr = min(n_tr, max(16, int(0.85 * n_tr)))
+    boot_cls_list = []
+    boot_tr_list = []
+    for mi in range(M):
+        rng = np.random.default_rng(base_seed + 1009 * (mi + 1))
+        boot_tr_list.append(rng.choice(n_tr, size=n_boot_tr, replace=False))
+        boot_cls_list.append(rng.choice(n_cls, size=n_boot_cls, replace=False))
+    boot_cls = torch.from_numpy(np.stack(boot_cls_list, axis=0)).to(device)
+    boot_tr = torch.from_numpy(np.stack(boot_tr_list, axis=0)).to(device)
+
+    bs_c = min(bs, n_boot_cls)
+    bs_t = min(bs, n_boot_tr)
+    steps_per_ep = max(1, max(n_boot_cls, n_boot_tr) // bs)
+
+    torch.manual_seed(base_seed + 1009)
+    for m in ensemble.members:
+        m.to(device)
+    raw_params, raw_buffers = stack_module_state(ensemble.members)
+    params = {k: nn.Parameter(v.detach().clone()) for k, v in raw_params.items()}
+    buffers = {k: v.detach().clone() for k, v in raw_buffers.items()}
+
+    opt = torch.optim.AdamW(list(params.values()), lr=lr, weight_decay=wd)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=2e-4)
+
+    template = ensemble.members[0]
+    step_kwargs = {
+        "_mode": "ens_train_step",
+        "beta_nll": beta_nll,
+        "lambda_nll": lambda_nll,
+        "lambda_ce": lambda_ce,
+        "lambda_var": lambda_var,
+        "var_c": var_c,
+        "cov_c": cov_c,
+    }
+
+    def _member_train_step(p, b, ic_m, it_m):
+        return functional_call(
+            template,
+            (p, b),
+            (
+                cls_xv[ic_m], cls_xu[ic_m], cls_rel[ic_m], cls_anc[ic_m], cls_y[ic_m],
+                tr_xv[it_m], tr_xu[it_m], tr_xv_full[it_m], tr_rel[it_m], tr_anc[it_m], tr_oidx[it_m], tr_delta[it_m],
+                ce_weights,
+            ),
+            step_kwargs,
+        )
+
+    vmapped_train_step = vmap(_member_train_step, in_dims=(0, 0, 0, 0), randomness="different")
+
+    def _member_eval_val(p, b):
+        return functional_call(
+            template,
+            (p, b),
+            (val_xv, val_xu, val_rel, val_anc, val_txv, val_txv_full, val_txu, val_trel, val_tanc, val_toid),
+            {"_mode": "eval_val_member"},
         )
 
     vmapped_eval_val = vmap(_member_eval_val, in_dims=(0, 0))
@@ -1443,7 +1615,10 @@ def train_cefw_ensemble(
                 )
                 if score > best_scores[mi]:
                     best_scores[mi] = score
-                    best_states[mi] = {k: v[mi].detach().cpu().clone() for k, v in params.items()}
+                    best_states[mi] = {
+                        **{k: v[mi].detach().cpu().clone() for k, v in params.items()},
+                        **{k: v[mi].detach().cpu().clone() for k, v in buffers.items()},
+                    }
                     best_logs[mi] = {
                         "epoch": ep + 1,
                         "outcome_acc": round(acc, 4),
@@ -1458,15 +1633,38 @@ def train_cefw_ensemble(
         if best_states[mi] is not None:
             m.load_state_dict(best_states[mi])
         else:
-            m.load_state_dict({k: v[mi].detach().cpu().clone() for k, v in params.items()})
+            m.load_state_dict({
+                **{k: v[mi].detach().cpu().clone() for k, v in params.items()},
+                **{k: v[mi].detach().cpu().clone() for k, v in buffers.items()},
+            })
         m.to(device)
         m.eval()
     ensemble.sync_stacked_params()
 
-    audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+    if cal_data is not None:
+        audit = evaluate_cefw_ensemble(ensemble, cal_data, device)
+        audit["eval_split"] = "cal_data"
+    else:
+        audit = evaluate_cefw_ensemble(ensemble, val_data, device, val_tensors=val_tensors)
+        audit["eval_split"] = "val_data"
     audit["beta_nll"] = beta_nll
     audit["num_members"] = ensemble.num_members
     audit["member_recall_at_10"] = [ml["recall_at_10"] for ml in best_logs]
+    audit["member_selected_epochs"] = [ml["epoch"] for ml in best_logs]
+    with torch.no_grad():
+        val_nn_t = torch.from_numpy(val_nn_mask).to(device)
+        if int(val_nn_t.sum().item()) > 0:
+            z_tr_both = ensemble.encode_members(torch.cat([val_txv, val_txu], dim=0))
+            ztv_m, ztu_m = z_tr_both.chunk(2, dim=1)
+            val_tdelta_t = torch.from_numpy(val_tdelta_true.astype(np.float32)).to(device)
+            member_val_nlls = []
+            for mi, m in enumerate(ensemble.members):
+                _, mu_m, lv_m = m.rollout_dist(ztv_m[mi], ztu_m[mi], val_trel, val_tanc, val_toid)
+                nll_m = float(beta_nll_loss(mu_m, lv_m, val_tdelta_t, beta=0.0, mask=val_nn_t, min_count=1).item())
+                member_val_nlls.append(round(nll_m, 4))
+        else:
+            member_val_nlls = [0.0] * ensemble.num_members
+    audit["member_val_nll"] = member_val_nlls
     return ensemble, audit
 
 
@@ -1646,56 +1844,6 @@ def evaluate_cefw_ensemble(
     tdelta_true = val_data["tr_delta_eta"]
     nn_mask = val_data["tr_outcome"] != 0
 
-    B_tr = txv.shape[0]
-    p_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
-    mu_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
-    va_tr_all = torch.zeros((M, B_tr, 3), device=device, dtype=torch.float32)
-    dr10_list = []
-    state_r10 = 0.0
-    for mi, m in enumerate(ensemble.members):
-        m.eval()
-        zt_v = m.encode(txv)
-        zt_f = m.encode(txv_full)
-        zt_u = m.encode(txu)
-        r_e = m.rel_emb(trel)
-        a_e = m.anc_emb(tanc)
-        b_prod, s_feats = m._compat_features(zt_v, zt_u, trel, tanc)
-        p_tr_all[mi] = F.softmax(
-            m.predict_outcome_logits(zt_v, zt_u, trel, tanc, s_feats=s_feats, b_prod=b_prod, r_e=r_e, a_e=a_e),
-            dim=-1,
-        )
-        zp_by_k = {}
-        for k_idx in (0, 2):
-            ok = torch.full((B_tr,), k_idx, dtype=torch.long, device=device)
-            zp_k, mu_k, lv_k = m.rollout_dist(
-                zt_v, zt_u, trel, tanc, ok, s_feats=s_feats, r_e=r_e, a_e=a_e
-            )
-            zp_by_k[k_idx] = zp_k
-            mu_tr_all[mi, :, k_idx] = mu_k
-            va_tr_all[mi, :, k_idx] = torch.exp(lv_k).clamp(min=1e-4, max=25.0)
-        zp = torch.where(
-            (toid_t == 0).unsqueeze(-1),
-            zp_by_k[0],
-            torch.where((toid_t == 2).unsqueeze(-1), zp_by_k[2], zt_v),
-        )
-        dz_p = (zp - zt_v).cpu().numpy()[nn_mask][:300]
-        dz_t = (zt_f - zt_v).cpu().numpy()[nn_mask][:300]
-        dr10_list.append(compute_retrieval_recall_at_k(dz_p, dz_t, k=10))
-        if mi == 0:
-            state_r10 = compute_retrieval_recall_at_k(
-                zp.cpu().numpy()[nn_mask][:300],
-                zt_f.cpu().numpy()[nn_mask][:300],
-                k=10,
-            )
-
-    p_tr = p_tr_all.mean(dim=0)
-    mu_tr = mu_tr_all.mean(dim=0)
-    val_al_tr = va_tr_all.mean(dim=0)
-    val_ep_tr = mu_tr_all.var(dim=0, unbiased=False)
-    val_ep_tr[:, 1] = 0.0
-    sig_tr = torch.sqrt((val_al_tr + val_ep_tr).clamp(min=0.0) + 1e-6)
-    sig_tr[:, 1] = 0.0
-
     p_tr, mu_tr, sig_tr, val_al_tr, val_ep_tr = ensemble.predict_batch(txv, txu, trel, tanc, use_amp=use_amp)
     row_idx = np.arange(len(toid))
     mu_np = mu_tr.float().cpu().numpy()[row_idx, toid]
@@ -1724,6 +1872,10 @@ def evaluate_cefw_ensemble(
 
     # Member-averaged delta_R@10 and eRank (using member 0 for representation geometry audit)
     m0_vm = evaluate_cefw_world_model(ensemble.members[0], val_data, device, use_amp=use_amp, val_tensors=vt)
+    state_r10 = float(m0_vm["state_recall_at_10"])
+    erank = float(m0_vm["effective_rank"])
+    num_rank = int(m0_vm["numerical_rank"])
+    std_mean = float(m0_vm["embed_std_mean"])
     dr10_list = []
     n_t = txv.shape[0]
     txv_full = torch.from_numpy(val_data["tr_xv_full"]).to(device)

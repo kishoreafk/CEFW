@@ -93,15 +93,18 @@ def _reference_signed_hgt_layer_forward(
     K = layer.k_proj(h_typed).view(N, layer.num_heads, layer.head_dim)
     V = layer.v_proj(h_typed)
 
-    edge_kind = edge_rel * layer.num_ancestries + edge_anc
+    anc_m = layer._anc_mask(h.dtype).view(1, layer.num_ancestries, 1)
+    att_scale = layer.rel_att_scale_base[edge_rel] + (layer.rel_att_scale_anc_res * anc_m)[edge_rel, edge_anc]
+    msg_scale = layer.rel_msg_scale_base[edge_rel] + (layer.rel_msg_scale_anc_res * anc_m)[edge_rel, edge_anc]
+    msg_gate = layer.rel_msg_gate_base(edge_rel) + (layer.rel_msg_gate_anc_res * anc_m)[edge_rel, edge_anc]
     q_e = Q[edge_dst]
     k_e = K[edge_src]
     att = (q_e * k_e).sum(dim=-1) / (layer.head_dim ** 0.5)
-    att = att * layer.rel_att_scale[edge_kind] + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
+    att = att * att_scale + 0.15 * torch.log1p(edge_beta.abs()).unsqueeze(-1)
     att_w = torch.sigmoid(att) * (0.35 + layer.beta_weight.abs() * edge_beta.unsqueeze(-1))
 
-    signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * layer.rel_msg_gate(edge_kind))
-    src_val = (V[edge_src] * layer.rel_msg_scale[edge_kind]) + signed_base
+    signed_base = layer.sign_msg_proj(torch.ones_like(V[edge_src]) * msg_gate)
+    src_val = (V[edge_src] * msg_scale) + signed_base
     msg = src_val * edge_sign.unsqueeze(-1)
     msg = (msg.view(-1, layer.num_heads, layer.head_dim) * att_w.unsqueeze(-1)).view(-1, layer.hidden_dim)
     msg = layer.dropout(msg)

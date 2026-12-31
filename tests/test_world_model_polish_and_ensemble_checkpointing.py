@@ -110,9 +110,9 @@ def test_outcome_polish_freezes_shared_compat_and_preserves_rollout_outputs(
     observed_trainable_during_polish = []
     call_count = {"n": 0}
 
-    def wrapped_eval(m, vd, dev, val_tensors=None):
+    def wrapped_eval(m, vd, dev, use_amp=True, val_tensors=None):
         call_count["n"] += 1
-        res = real_eval(m, vd, dev, val_tensors=val_tensors)
+        res = real_eval(m, vd, dev, use_amp=use_amp, val_tensors=val_tensors)
         if call_count["n"] == 1:
             # First eval is at end of main training (epoch 10)
             pre_polish_weights.update(_clone_frozen_weights(m))
@@ -186,9 +186,9 @@ def test_outcome_polish_rejects_regression_on_rho_recall_or_rmse(
     pre_polish_state = {}
     pre_polish_metrics = {}
 
-    def wrapped_eval(m, vd, dev, val_tensors=None):
+    def wrapped_eval(m, vd, dev, use_amp=True, val_tensors=None):
         call_count["n"] += 1
-        res = real_eval(m, vd, dev, val_tensors=val_tensors)
+        res = real_eval(m, vd, dev, use_amp=use_amp, val_tensors=val_tensors)
         if call_count["n"] == 1:
             pre_polish_state.update({k: v.detach().cpu().clone() for k, v in m.state_dict().items()})
             pre_polish_metrics.update(res)
@@ -343,7 +343,7 @@ def test_train_cefw_ensemble_records_member_epochs_and_val_nll_and_preserves_sta
     prob_member = CEFWProbabilisticMember(ego_dim=12, embed_dim=16, hidden_dim=32, num_rel_types=4, num_ancestries=2)
     # State dict key names remain identical between deterministic and probabilistic models
     assert set(det_model.state_dict().keys()) == set(prob_member.state_dict().keys())
-    assert "bil_mat" in det_model.state_dict()
+    assert "bil_mat.base" in det_model.state_dict()
 
     ens = CEFWProbabilisticEnsemble(ego_dim=12, num_members=2, embed_dim=16, hidden_dim=32, num_rel_types=4, num_ancestries=2)
     _, audit = train_cefw_ensemble(ens, train_data, val_data, cfg, device, base_seed=42, beta_nll=0.5)

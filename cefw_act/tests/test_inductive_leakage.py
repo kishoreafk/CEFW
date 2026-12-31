@@ -448,7 +448,7 @@ def test_heldout_gtex_column_perturbation_invariance(tmp_path: Path, kind: str, 
     "kind,disease,esm2_start",
     [
         ("t2d_v4", "t2d", 47),
-        ("ad_v4", "ad", 40),
+        ("ad_v4", "ad", 39),
     ],
 )
 def test_heldout_tissue_esm2_populated_and_aligned(
@@ -457,7 +457,7 @@ def test_heldout_tissue_esm2_populated_and_aligned(
     """Held-out tissue ESM-2 slices must be non-zero and aligned with train_genes ESM-2 statistics."""
     fx = _build_synthetic_fixture(tmp_path / "esm2", disease=disease)
     oracle = _make_oracle(kind, fx, esm2_pca_dim=8)
-    core_dim = oracle.feature_dim - 5
+    core_dim = getattr(oracle, "core_dim", oracle.feature_dim - 4)
     assert core_dim - esm2_start == 8
 
     tr_esm = oracle.node_features[oracle.train_genes, esm2_start:core_dim]

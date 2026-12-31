@@ -25,11 +25,29 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import polars as pl
 
+from cefw_act.data.inductive_pipeline import (
+    aggregate_train_only_node_features,
+    cap_primekg_context_edges,
+    fit_inductive_gtex_features,
+)
+from cefw_act.data.primekg_strip import (
+    AD_MONDO_IDS,
+    AD_NAME_REGEX,
+    match_disease_nodes,
+    strip_disease_and_2hop_drugs,
+)
 from cefw_act.data.proxy_replay_v3 import (
     _active_disk_cache_dir,
     _atomic_write_pickle,
     _hash_cache_key,
     load_gtex_v10_matrix,
+)
+from cefw_act.data.split_transforms import (
+    fit_apply_pca_zscore,
+    fit_apply_quantile_threshold,
+    fit_apply_zscore,
+    fit_tissue_pca_zscore,
+    split_gene_indices,
 )
 from cefw_act.data.split_verifier import (
     assert_unique_keys,
@@ -85,7 +103,34 @@ def load_primekg_ad_stripped_context(
     cache_dir: Optional[str | Path] = None,
 ) -> dict:
     """Load PrimeKG and strip AD disease families and 2-hop drugs (assert 0 remain)."""
-    nodes = pl.read_csv(primekg_dir / "nodes.csv", infer_schema=False)
+    primekg_dir = Path(primekg_dir)
+    nodes_path = primekg_dir / "nodes.csv"
+    edges_path = primekg_dir / "edges.csv"
+    disk_cache = _active_disk_cache_dir(cache_dir)
+    cache_path: Optional[Path] = None
+    if disk_cache is not None:
+        st_n = nodes_path.stat()
+        st_e = edges_path.stat()
+        key = _hash_cache_key([
+            "primekg_ad",
+            st_n.st_size,
+            st_n.st_mtime_ns,
+            st_e.st_size,
+            st_e.st_mtime_ns,
+            max_context_nodes,
+            max_ppi_edges,
+            max_ctx_edges,
+            gene_symbols,
+        ])
+        cache_path = disk_cache / f"primekg_ad_{key}.pkl"
+        if cache_path.exists():
+            try:
+                with open(cache_path, "rb") as fh:
+                    return pickle.load(fh)
+            except Exception:
+                pass
+
+    nodes = pl.read_csv(nodes_path, infer_schema=False)
     ad_node_idx, ad_names = match_disease_nodes(
         nodes,
         mondo_ids=AD_MONDO_IDS,
@@ -243,16 +288,16 @@ class RealADPrimeKGReplayOracle:
         )
         eq = pl.read_parquet(self.ad_overlay_dir / "eqtl_ad_highpip_edges.parquet")
         gn = pl.read_parquet(self.gnomad_path)
-        joined = select_inductive_gene_universe(
+        universe = select_temporal_gene_universe(
             ot=ot,
             eq=eq,
             gn=gn,
             obs_tissues=self.obs_tissues,
+            max_genes=self.max_genes,
             ot_columns=[
                 "targetId", "symbol", "score_2609", "score_2612",
-                "delta", "gwas_cs_2612", "chembl_2612", "genetic_2612",
+                "gwas_cs_2612", "chembl_2612", "genetic_2612",
             ],
-            max_genes=self.max_genes,
             pan=None,
             min_gnomad_genes=2500,
         )
@@ -287,20 +332,23 @@ class RealADPrimeKGReplayOracle:
         else:
             gtex_mat, gtex_tissues, t_to_col = gtex_cache
 
-        # Fit GTEx PCA-16 across 68 tissues strictly on tr_fit (zero leakage!)
-        tissue_pca_all, self.tissue_pca_params = fit_tissue_pca_zscore(
-            gtex_mat, self.tr_fit, n_components=16, seed=self.seed
+        # Fit GTEx PCA-16 across observed GTEx tissues strictly on tr_fit (zero leakage!)
+        tissue_pca_all, gene_expr_pca8, gene_t_pca16, _gtex_params = fit_inductive_gtex_features(
+            gtex_mat=gtex_mat,
+            gtex_tissues=gtex_tissues,
+            t_to_col=t_to_col,
+            train_genes=self.tr_fit,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            eqtl_to_gtex=AD_EQTL_TO_GTEX_V10,
+            seed=self.seed,
+            tissue_pca_dim=16,
+            gene_pca_dim=8,
+            return_params=True,
         )
-        gene_expr_pca8, self.gene_pca8_params = fit_apply_pca_zscore(
-            gtex_mat, self.tr_fit, n_components=8, seed=self.seed, center=False
-        )
-
-        expr_probs = np.maximum(gtex_mat, 0.0)
-        expr_denom = expr_probs.sum(axis=1, keepdims=True)
-        expr_w = np.where(expr_denom > 1e-6, expr_probs / np.maximum(expr_denom, 1e-6), 1.0 / len(gtex_tissues))
-        gene_t_pca16, self.gene_t_pca16_zscore_params = fit_apply_zscore(
-            (expr_w @ tissue_pca_all).astype(np.float32), self.tr_fit
-        )
+        self.tissue_pca_params = _gtex_params["tissue_pca_params"]
+        self.gene_pca8_params = _gtex_params["gene_pca8_params"]
+        self.gene_t_pca16_zscore_params = _gtex_params["gene_t_pca16_zscore_params"]
 
         # Node layout: [genes | 8 AD eQTL tissues | PrimeKG non-AD ctx nodes]
         self.num_tissues = len(self.all_tissues)
@@ -423,16 +471,18 @@ class RealADPrimeKGReplayOracle:
         )
         self.obs_edges = self.obs_edges_0.subset(np.arange(len(self.obs_edges_0)))
 
-        for cid, glist in ctx_genes.items():
-            self.node_features[cid, :core_dim] = self.node_features[glist, :core_dim].mean(axis=0)
-        for t_name in self.obs_tissues:
-            nid = tissue_to_nid[t_name]
-            m_t = (self.obs_edges_0.src == nid) & (self.obs_edges_0.dst < self.num_genes)
-            if m_t.sum() > 0:
-                self.node_features[nid, :16] = self.node_features[self.obs_edges_0.dst[m_t], :16].mean(axis=0)
-        train_mean_16 = self.node_features[self.tr_fit, :16].mean(axis=0)
-        for t_name in self.heldout_tissues:
-            self.node_features[tissue_to_nid[t_name], :16] = train_mean_16
+        aggregate_train_only_node_features(
+            node_features=self.node_features,
+            obs_edges_0=self.obs_edges_0,
+            train_genes=self.tr_fit,
+            num_genes=self.num_genes,
+            core_dim=core_dim,
+            tissue_to_nid=tissue_to_nid,
+            obs_tissues=self.obs_tissues,
+            heldout_tissues=self.heldout_tissues,
+            tissue_core_end=16,
+            ctx_genes=ctx_genes,
+        )
 
         obs_deg = np.bincount(self.obs_edges_0.dst, minlength=self.num_nodes).astype(np.float32)
         self.node_features[:, core_dim + 4] = np.log1p(obs_deg) / max(float(np.log1p(obs_deg).max()), 1.0)

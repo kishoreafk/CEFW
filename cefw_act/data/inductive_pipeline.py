@@ -218,13 +218,17 @@ def fit_inductive_gtex_features(
     seed: int,
     tissue_pca_dim: int = 16,
     gene_pca_dim: int = 8,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    return_params: bool = False,
+):
     """Fit GTEx tissue PCA and gene expression PCA strictly on observed tissues & train_genes.
 
     Held-out-only GTEx tissue columns are excluded from all centering, PCA fitting, z-scoring,
     and gene-side expression weighting; held-out tissue embeddings are projected using the
     frozen centering, PCA, and z-score parameters fit on observed tissues and train_genes.
     """
+    from types import SimpleNamespace
+    from cefw_act.data.split_transforms import fit_apply_zscore
+
     n_genes, n_tissues = gtex_mat.shape
     obs_gtex_names = {eqtl_to_gtex[t] for t in obs_tissues if t in eqtl_to_gtex}
     heldout_only_gtex = {
@@ -245,6 +249,7 @@ def fit_inductive_gtex_features(
     n_comp_t = min(tissue_pca_dim, X_t_obs_c.shape[0] - 1, X_t_obs_c.shape[1])
 
     tissue_pca_all = np.zeros((n_tissues, tissue_pca_dim), dtype=np.float32)
+    pca_t = None
     if n_comp_t >= 1:
         pca_t = PCA(n_components=n_comp_t, random_state=seed)
         pca_t.fit(X_t_obs_c)
@@ -259,6 +264,7 @@ def fit_inductive_gtex_features(
     n_comp_g = min(gene_pca_dim, X_g_train.shape[0] - 1, X_g_train.shape[1])
 
     gene_expr_pca = np.zeros((n_genes, gene_pca_dim), dtype=np.float32)
+    pca_g = None
     if n_comp_g >= 1:
         pca_g = PCA(n_components=n_comp_g, random_state=seed).fit(X_g_train)
         raw_gene_pca = pca_g.transform(X_g_obs).astype(np.float32)
@@ -272,10 +278,17 @@ def fit_inductive_gtex_features(
         expr_probs / np.maximum(expr_denom, 1e-6),
         1.0 / float(len(obs_gtex_cols)),
     )
-    gene_t_pca = zscore_train_only(
+    gene_t_pca, gene_t_pca_zscore_params = fit_apply_zscore(
         (expr_w @ tissue_pca_all[obs_gtex_cols]).astype(np.float32),
         train_genes,
     )
+    if return_params:
+        params = {
+            "tissue_pca_params": SimpleNamespace(pca=pca_t, mean=X_t_mu),
+            "gene_pca8_params": SimpleNamespace(pca=pca_g),
+            "gene_t_pca16_zscore_params": gene_t_pca_zscore_params,
+        }
+        return tissue_pca_all, gene_expr_pca, gene_t_pca, params
     return tissue_pca_all, gene_expr_pca, gene_t_pca
 
 

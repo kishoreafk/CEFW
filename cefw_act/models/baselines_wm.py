@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import copy
 import warnings
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -19,7 +19,13 @@ import torch.nn.functional as F
 from scipy.stats import spearmanr
 
 from cefw_act.data.split_verifier import verify_disjoint_splits, verify_replay_split_data
-
+from cefw_act.models.amp_utils import (
+    PaddedSequential,
+    align_dim_8,
+    amp_autocast,
+    create_grad_scaler,
+    fp32_autocast,
+)
 from cefw_act.models.edit_world_model import (
     compute_effective_rank,
     compute_retrieval_recall_at_k,
@@ -59,8 +65,10 @@ class EMAGraphJEPA(nn.Module):
         for p in self.target_encoder.parameters():
             p.requires_grad = False
 
-        self.rel_emb = nn.Embedding(num_rel_types, 16)
-        self.anc_emb = nn.Embedding(num_ancestries, 8)
+        self.num_rel_types = num_rel_types
+        self.num_ancestries = num_ancestries
+        self.rel_emb = FactorizedEmbedding(num_rel_types, 16)
+        self.anc_emb = FactorizedEmbedding(num_ancestries, 8)
         self.out_emb = nn.Embedding(3, 16)
         self.predictor = nn.Sequential(
             nn.Linear(embed_dim * 2 + 16 + 8 + 16, hidden_dim),
@@ -101,8 +109,10 @@ class EMAGraphJEPA(nn.Module):
         z_u: torch.Tensor,
         rel_type: torch.Tensor,
         ancestry: torch.Tensor,
-        outcome_idx: torch.Tensor,
+        outcome_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if outcome_idx is None:
+            outcome_idx = torch.ones(z_v.shape[0], dtype=torch.long, device=z_v.device)
         inp = torch.cat(
             [z_v, z_u, self.rel_emb(rel_type), self.anc_emb(ancestry), self.out_emb(outcome_idx)],
             dim=-1,
@@ -133,6 +143,14 @@ def train_ema_jepa_baseline(
         context="train_ema_jepa_baseline",
     )
     model = model.to(device)
+    obs_rels, obs_ancs = compute_train_data_support(
+        train_data,
+        num_rel_types=model.num_rel_types,
+        num_ancestries=model.num_ancestries,
+        observed_rels=observed_rels,
+        observed_ancestries=observed_ancestries,
+    )
+    model.set_observed_support(obs_rels, obs_ancs)
     enc_params = (
         list(model.encoder.parameters())
         + list(model.rel_emb.parameters())
@@ -164,7 +182,7 @@ def train_ema_jepa_baseline(
             with amp_autocast(device, use_amp=use_amp):
                 zv = model.encode(txv[it])
                 zu = model.encode(txu[it])
-                z_pred = model.predict_latent(zv, zu, trel[it], tanc[it])
+                z_pred = model.predict_latent(zv, zu, trel[it], tanc[it], toid[it])
                 with torch.no_grad():
                     z_tgt = model.target_encoder(txv_full[it])
                 loss = F.mse_loss(z_pred, z_tgt)
@@ -178,6 +196,7 @@ def train_ema_jepa_baseline(
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(enc_params, 2.0)
                 opt.step()
+            model.zero_unobserved_residuals()
             model.update_ema()
 
     # Fit linear readout probes post-hoc on FROZEN JEPA representation
@@ -198,7 +217,7 @@ def train_ema_jepa_baseline(
         with amp_autocast(device, use_amp=use_amp):
             zv_tr = model.encode(txv)
             zu_tr = model.encode(txu)
-            zp_tr = model.predict_latent(zv_tr, zu_tr, trel, tanc)
+            zp_tr = model.predict_latent(zv_tr, zu_tr, trel, tanc, toid)
             dz_tr = (zp_tr - zv_tr).float()
             zv_c = model.encode(cls_xv)
             zu_c = model.encode(cls_xu)
@@ -260,7 +279,7 @@ def evaluate_ema_jepa(
     with amp_autocast(device, use_amp=use_amp):
         ztv = model.encode(txv)
         ztu = model.encode(txu)
-        zt_pred = model.predict_latent(ztv, ztu, trel, tanc)
+        zt_pred = model.predict_latent(ztv, ztu, trel, tanc, toid)
         zt_full = model.target_encoder(txv_full)
         dh_t = model.probe_delta(zt_pred - ztv).squeeze(-1)
         zt_masked_tgt = model.target_encoder(txv)
@@ -319,6 +338,8 @@ class VariationalEIGProxy(nn.Module):
     ):
         super().__init__()
         self.latent_dim = latent_dim
+        self.num_rel_types = int(num_rel_types)
+        self.num_ancestries = int(num_ancestries)
         ego_in_pad = align_dim_8(ego_dim)
         self.enc_mu = PaddedSequential(
             ego_dim,
@@ -533,7 +554,19 @@ def train_go_cbed_proxy(
             )
             o_loss = F.cross_entropy(o_logits, cy[ic])
 
-            loss = y_loss + beta_kl * kl + 0.5 * o_loss
+            post_loss = torch.zeros((), device=device)
+            if has_tr:
+                it = torch.randint(0, txv.shape[0], (min(256, txv.shape[0]),), device=device)
+                mu_tv, lv_tv = model.encode_params(txv[it])
+                mu_tu, _ = model.encode_params(txu[it])
+                mu1, lv1 = model.predict_posterior_params(
+                    mu_tv, lv_tv, mu_tu, trel[it], tanc[it], toid[it]
+                )
+                with torch.no_grad():
+                    mu_target, lv_target = model.encode_params(txv_full[it])
+                post_loss = F.mse_loss(mu1, mu_target) + 0.5 * F.mse_loss(lv1, lv_target)
+
+            loss = y_loss + beta_kl * kl + 0.5 * o_loss + lambda_post * post_loss
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(opt)
@@ -557,13 +590,17 @@ def online_update_go_cbed(
     steps: int = 8,
     device: torch.device = torch.device("cpu"),
     use_amp: bool = True,
+    xv_post: Optional[np.ndarray] = None,
+    post_xv: Optional[np.ndarray] = None,
 ) -> None:
     """Simulate GO-CBED joint online variational self-update on revealed edges (surrogate drift)."""
     if len(outcome_obs) == 0:
         return
-    if post_xv is None:
+    if xv_post is None:
+        xv_post = post_xv
+    if xv_post is None:
         warnings.warn(
-            "online_update_go_cbed called without post_xv; skipping post_delta/out_emb posterior update.",
+            "online_update_go_cbed called without post_xv/xv_post; skipping post_delta/out_emb posterior update.",
             UserWarning,
             stacklevel=2,
         )
@@ -575,16 +612,21 @@ def online_update_go_cbed(
     trel = torch.from_numpy(rel_obs.astype(np.int64)).to(device)
     tanc = torch.from_numpy(anc_obs.astype(np.int64)).to(device)
     ty = torch.from_numpy(outcome_val_to_idx(outcome_obs)).to(device)
-    tpost_xv = torch.from_numpy(post_xv.astype(np.float32)).to(device) if post_xv is not None else None
+    tpost_xv = torch.from_numpy(xv_post.astype(np.float32)).to(device) if xv_post is not None else None
     for _ in range(steps):
         opt.zero_grad()
         with amp_autocast(device, use_amp=use_amp):
-            mu_v, _ = model.encode_params(txv)
+            mu_v, lv_v = model.encode_params(txv)
             mu_u, _ = model.encode_params(txu)
             logits = model.outcome_head(
                 torch.cat([mu_v, mu_u, model.rel_emb(trel), model.anc_emb(tanc)], dim=-1)
             )
             loss = F.cross_entropy(logits, ty)
+            if tpost_xv is not None:
+                mu1, lv1 = model.predict_posterior_params(mu_v, lv_v, mu_u, trel, tanc, ty)
+                with torch.no_grad():
+                    mu_target, lv_target = model.encode_params(tpost_xv)
+                loss = loss + 0.5 * (F.mse_loss(mu1, mu_target) + 0.5 * F.mse_loss(lv1, lv_target))
         if scaler is not None:
             scaler.scale(loss).backward()
             scaler.unscale_(opt)

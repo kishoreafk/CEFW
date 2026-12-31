@@ -479,6 +479,7 @@ class TestSelectBatchGreedyDiverse:
             "uniform_nonnull",
             "use_rem_var_only",
             "tau_seed",
+            "use_amp",
         ]
         sig_sel = list(inspect.signature(select_batch_greedy_diverse).parameters.keys())
         assert sig_sel == [
