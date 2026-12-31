@@ -28,38 +28,46 @@ base_scorer:
   hidden_dim: 64
   num_heads: 4
   dropout: 0.30
+  feature_dropout: 0.15
   lr: 0.0015
   weight_decay: 0.02
-  epochs: 60
+  epochs: 40
   batch_size: 256
   warmup_epochs: 5
   drop_edge_rate: 0.15
   label_smoothing: 0.05
+  auc_loss_weight: 0.35
   ema_decay: 0.95
-  early_stopping_patience: 15
+  early_stopping_patience: 10
   selection_metric: "val_auroc_bce"
+  num_ensemble_members: 3
 
 world_model:
   embed_dim: 64
   hidden_dim: 128
   lr: 0.0025
   weight_decay: 0.001
-  epochs: 90
-  ens_epochs: 90
-  ens_batch_size: 256
+  epochs: 60
+  ens_epochs: 60
+  ens_batch_size: 384
   ens_eval_every: 5
+  ens_early_stopping_patience: 15
   loto_epochs: 35
   loto_class_prior_bias: true
   loto_tissue_balanced: true
-  loto_bias_l2: 0.05
+  loto_bias_l2: 0.01
   loto_tissue_variance_shrinkage: true
+  loto_nonnull_brier_weight: 0.5
   batch_size: 256
-  beta_nll: 0.5
+  beta_nll: 0.3
+  faithful_heteroscedastic: true
+  calibrate_delta_scale: true
   lambda_delta: 4.0
   lambda_nll: 0.75
   lambda_ce: 1.5
   lambda_var: 1.0
-  outcome_label_smoothing: 0.08
+  outcome_label_smoothing: 0.02
+  tissue_context_dropout: 0.20
   vicreg_var_coeff: 2.0
   vicreg_cov_coeff: 0.08
 
@@ -84,7 +92,7 @@ conformal:
   use_mondrian_tv: true
   mvcp_eta: 0.08
   adaptive_density_ratio: true
-  pac_delta: 0.05
+  pac_delta: 0.025
   top_k_pool: 400
 
 acquisition:
