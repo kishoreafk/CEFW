@@ -1167,6 +1167,7 @@ def fit_loto_ensemble_outcome_temp(
     delta_raw_skip = bool(wm_cfg.get("delta_raw_feature_skip", False))
     outcome_zu_drop = float(wm_cfg.get("outcome_zu_dropout", 0.0))
     outcome_zu_mix = float(wm_cfg.get("outcome_zu_mixup_alpha", 0.0))
+    decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1210,6 +1211,7 @@ def fit_loto_ensemble_outcome_temp(
             delta_raw_feature_skip=delta_raw_skip,
             outcome_zu_dropout=outcome_zu_drop,
             outcome_zu_mixup_alpha=outcome_zu_mix,
+            decoupled_nonnull_outcome_head=decoupled_nonnull,
         )
         obs_r, obs_a = compute_train_data_support(
             fold_train,

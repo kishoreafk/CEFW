@@ -600,12 +600,14 @@ def _worker_canonical_seed(
     delta_raw_skip = bool(cfg["world_model"].get("delta_raw_feature_skip", False))
     outcome_zu_drop = float(cfg["world_model"].get("outcome_zu_dropout", 0.0))
     outcome_zu_mix = float(cfg["world_model"].get("outcome_zu_mixup_alpha", 0.0))
+    decoupled_nonnull = bool(cfg["world_model"].get("decoupled_nonnull_outcome_head", False))
 
     det_wm = CEFWWorldModel(
         ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
         use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
         delta_raw_feature_skip=delta_raw_skip,
         outcome_zu_dropout=outcome_zu_drop, outcome_zu_mixup_alpha=outcome_zu_mix,
+        decoupled_nonnull_outcome_head=decoupled_nonnull,
     )
     det_wm, det_val = train_cefw_world_model(
         det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
@@ -616,6 +618,7 @@ def _worker_canonical_seed(
         use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
         delta_raw_feature_skip=delta_raw_skip,
         outcome_zu_dropout=outcome_zu_drop, outcome_zu_mixup_alpha=outcome_zu_mix,
+        decoupled_nonnull_outcome_head=decoupled_nonnull,
     )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,

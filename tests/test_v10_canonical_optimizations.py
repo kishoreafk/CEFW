@@ -454,14 +454,15 @@ def test_v10_canonical_locked_yaml_contract():
     assert ycfg["world_model"]["beta_nll"] == pytest.approx(0.3)
     assert ycfg["world_model"]["use_cosine_outcome_head"] is True
     assert ycfg["world_model"]["calibrate_delta_scale"] is True
-    # New v10 optimizations
-    assert ycfg["base_scorer"]["use_gbdt_sign_scorer"] is True
+    # New v10 optimizations (v11 replaces GBDT with SmoothLinearSIGNScorer and tunes ens_epochs/patience)
+    assert ycfg["base_scorer"]["use_gbdt_sign_scorer"] is False
+    assert ycfg["base_scorer"]["use_smooth_linear_sign_scorer"] is True
     assert ycfg["world_model"]["outcome_zu_dropout"] == pytest.approx(0.35)
     assert ycfg["world_model"]["outcome_zu_mixup_alpha"] == pytest.approx(0.30)
     assert ycfg["world_model"]["vrex_outcome_weight"] == pytest.approx(2.5)
     assert ycfg["world_model"]["lambda_delta"] == pytest.approx(8.0)
-    assert ycfg["world_model"]["ens_epochs"] == 75
-    assert ycfg["world_model"]["ens_early_stopping_patience"] == 18
+    assert ycfg["world_model"]["ens_epochs"] == 60
+    assert ycfg["world_model"]["ens_early_stopping_patience"] == 15
     assert ycfg["world_model"]["loto_epochs"] == 25
     assert ycfg["world_model"]["epochs"] == 45
     assert ycfg["jepa_baseline"]["epochs"] == 25

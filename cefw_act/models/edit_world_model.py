@@ -666,6 +666,7 @@ class CEFWWorldModel(nn.Module):
         delta_raw_feature_skip: bool = False,
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
+        decoupled_nonnull_outcome_head: bool = False,
     ):
         super().__init__()
         self.ego_dim = ego_dim
@@ -677,6 +678,7 @@ class CEFWWorldModel(nn.Module):
         self.delta_raw_feature_skip = bool(delta_raw_feature_skip)
         self.outcome_zu_dropout = float(outcome_zu_dropout)
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
+        self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
 
         # 2-hop ego encoder E_phi (low dropout preserves crisp single-edge delta_z!)
         enc_drop = 0.05
@@ -707,21 +709,52 @@ class CEFWWorldModel(nn.Module):
 
         cls_in = bil_rank * 2 + 3 + 16 + 8 + embed_dim
         cls_in_pad = align_dim_8(cls_in)
-        outcome_proj: nn.Module = (
-            _CosineLogitHead(hidden_dim // 2, 3, init_scale=8.0)
-            if self.use_cosine_outcome_head
-            else nn.Linear(hidden_dim // 2, 3)
-        )
-        self.outcome_head = PaddedSequential(
-            cls_in,
-            nn.LayerNorm(cls_in),
-            nn.Dropout(dropout),
-            nn.Linear(cls_in_pad, hidden_dim // 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            outcome_proj,
-            pad_at_index=2,
-        )
+        if self.decoupled_nonnull_outcome_head:
+            # Tissue-invariant Non-Null Head: takes ONLY [z_v, r_e, a_e, LayerNorm(s_feats)] (NO b_prod / |b_prod|)
+            nn_in = embed_dim + 16 + 8 + 3
+            nn_in_pad = align_dim_8(nn_in)
+            self.nonnull_s_norm: Optional[nn.Module] = nn.LayerNorm(3)
+            self.nonnull_head: Optional[PaddedSequential] = PaddedSequential(
+                nn_in,
+                nn.LayerNorm(nn_in),
+                nn.Dropout(dropout),
+                nn.Linear(nn_in_pad, hidden_dim // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim // 2, 1),
+                pad_at_index=2,
+            )
+            # Sign Head: takes full [b_prod, |b_prod|, s_feats, r_e, a_e, z_v] -> scalar logit_sign
+            self.sign_head: Optional[PaddedSequential] = PaddedSequential(
+                cls_in,
+                nn.LayerNorm(cls_in),
+                nn.Dropout(dropout),
+                nn.Linear(cls_in_pad, hidden_dim // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim // 2, 1),
+                pad_at_index=2,
+            )
+            self.outcome_head: Optional[PaddedSequential] = None
+        else:
+            outcome_proj: nn.Module = (
+                _CosineLogitHead(hidden_dim // 2, 3, init_scale=8.0)
+                if self.use_cosine_outcome_head
+                else nn.Linear(hidden_dim // 2, 3)
+            )
+            self.outcome_head = PaddedSequential(
+                cls_in,
+                nn.LayerNorm(cls_in),
+                nn.Dropout(dropout),
+                nn.Linear(cls_in_pad, hidden_dim // 2),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                outcome_proj,
+                pad_at_index=2,
+            )
+            self.nonnull_s_norm = None
+            self.nonnull_head = None
+            self.sign_head = None
 
         # Transition predictor T_psi(z_v, z_u, r, a, o_tilde, compat_feats) -> z_tilde'
         trans_in = embed_dim * 2 + 16 + 8 + 16 + 3
@@ -817,6 +850,56 @@ class CEFWWorldModel(nn.Module):
             s_feats = torch.cat([s_val, s_val.abs(), s_sq], dim=-1)  # [B, 3]
             return b_prod, s_feats
 
+    def _compute_decoupled_outcome_logits(
+        self,
+        z_v: torch.Tensor,
+        r_e: torch.Tensor,
+        a_e: torch.Tensor,
+        b_prod: torch.Tensor,
+        s_feats: torch.Tensor,
+        return_hidden: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Factorized tissue-invariant non-null + sign recombination into 3-class log-probs [neg, null, pos]."""
+        assert self.nonnull_s_norm is not None and self.nonnull_head is not None and self.sign_head is not None
+        s_norm = self.nonnull_s_norm(s_feats.to(z_v.dtype))
+        nn_feat = torch.cat([z_v, r_e, a_e, s_norm], dim=-1)
+        logit_nn = self.nonnull_head(nn_feat).squeeze(-1)
+
+        sign_feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
+        h_penult: Optional[torch.Tensor] = None
+        if return_hidden:
+            h = sign_feat
+            n_layers = len(self.sign_head)
+            for idx, module in enumerate(self.sign_head):
+                if idx == self.sign_head.pad_at_index:
+                    h = self.sign_head._pad_input(h)
+                if idx == n_layers - 1:
+                    h_penult = h
+                    logit_sign = module(h_penult).squeeze(-1)
+                    break
+                h = module(h)
+            else:
+                logit_sign = h.squeeze(-1)
+        else:
+            logit_sign = self.sign_head(sign_feat).squeeze(-1)
+
+        with fp32_autocast(z_v.device):
+            l_nn = logit_nn.float()
+            l_sgn = logit_sign.float()
+            log_p_nn = F.logsigmoid(l_nn)
+            log_p_null = F.logsigmoid(-l_nn)
+            log_p_pos_given_nn = F.logsigmoid(l_sgn)
+            log_p_neg_given_nn = F.logsigmoid(-l_sgn)
+            logits = torch.stack(
+                [
+                    log_p_nn + log_p_neg_given_nn,
+                    log_p_null,
+                    log_p_nn + log_p_pos_given_nn,
+                ],
+                dim=-1,
+            )
+        return logits, h_penult
+
     def predict_outcome_logits_with_hidden(
         self,
         z_v: torch.Tensor,
@@ -837,6 +920,13 @@ class CEFWWorldModel(nn.Module):
             b_prod, s_feats = self._compat_features(z_v, z_u_eff, rel_type, ancestry)
         else:
             b_prod, s_feats = compat_feats
+        if self.decoupled_nonnull_outcome_head:
+            logits, h_penult = self._compute_decoupled_outcome_logits(
+                z_v, r_e, a_e, b_prod, s_feats, return_hidden=True
+            )
+            assert h_penult is not None
+            return logits, h_penult
+        assert self.outcome_head is not None
         feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
         h = feat
         n_layers = len(self.outcome_head)
@@ -869,6 +959,12 @@ class CEFWWorldModel(nn.Module):
             b_prod, s_feats = self._compat_features(z_v, z_u_eff, rel_type, ancestry)
         else:
             b_prod, s_feats = compat_feats
+        if self.decoupled_nonnull_outcome_head:
+            logits, _ = self._compute_decoupled_outcome_logits(
+                z_v, r_e, a_e, b_prod, s_feats, return_hidden=False
+            )
+            return logits
+        assert self.outcome_head is not None
         # Include z_v for SAS/gene bias while avoiding full pairwise (z_v, z_u) ID memorization
         feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
         return self.outcome_head(feat)
@@ -1142,11 +1238,22 @@ def train_cefw_world_model(
         zv_tr_all, zu_tr_all = model.encode(torch.cat([cls_xv, cls_xu], dim=0)).chunk(2, dim=0)
     zv_tr_all = zv_tr_all.float()
     zu_tr_all = zu_tr_all.float()
-    head_params = (
-        list(model.bil_v.parameters())
-        + list(model.bil_u.parameters())
-        + list(model.outcome_head.parameters())
-    )
+    if model.decoupled_nonnull_outcome_head:
+        assert model.nonnull_s_norm is not None and model.nonnull_head is not None and model.sign_head is not None
+        head_params = (
+            list(model.bil_v.parameters())
+            + list(model.bil_u.parameters())
+            + list(model.nonnull_s_norm.parameters())
+            + list(model.nonnull_head.parameters())
+            + list(model.sign_head.parameters())
+        )
+    else:
+        assert model.outcome_head is not None
+        head_params = (
+            list(model.bil_v.parameters())
+            + list(model.bil_u.parameters())
+            + list(model.outcome_head.parameters())
+        )
     orig_requires_grad = {name: p.requires_grad for name, p in model.named_parameters()}
     for p in model.parameters():
         p.requires_grad_(False)
@@ -1530,6 +1637,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         delta_raw_feature_skip: bool = False,
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
+        decoupled_nonnull_outcome_head: bool = False,
     ):
         super().__init__(
             ego_dim=ego_dim,
@@ -1543,6 +1651,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             delta_raw_feature_skip=delta_raw_feature_skip,
             outcome_zu_dropout=outcome_zu_dropout,
             outcome_zu_mixup_alpha=outcome_zu_mixup_alpha,
+            decoupled_nonnull_outcome_head=decoupled_nonnull_outcome_head,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
@@ -1856,6 +1965,7 @@ class CEFWProbabilisticEnsemble:
         delta_raw_feature_skip: bool = False,
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
+        decoupled_nonnull_outcome_head: bool = False,
     ):
         self.ego_dim = ego_dim
         self.embed_dim = embed_dim
@@ -1867,6 +1977,7 @@ class CEFWProbabilisticEnsemble:
         self.delta_raw_feature_skip = bool(delta_raw_feature_skip)
         self.outcome_zu_dropout = float(outcome_zu_dropout)
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
+        self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
         self.members = [
             CEFWProbabilisticMember(
                 ego_dim=ego_dim,
@@ -1880,6 +1991,7 @@ class CEFWProbabilisticEnsemble:
                 delta_raw_feature_skip=self.delta_raw_feature_skip,
                 outcome_zu_dropout=self.outcome_zu_dropout,
                 outcome_zu_mixup_alpha=self.outcome_zu_mixup_alpha,
+                decoupled_nonnull_outcome_head=self.decoupled_nonnull_outcome_head,
             )
             for _ in range(num_members)
         ]
@@ -2844,10 +2956,12 @@ def train_loto_outcome_folds(
     min_tr_len = None
     max_tr_len = 0
 
+    decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
     for fi, tr_idx, _ in fold_specs:
         torch.manual_seed(seed + 3001 + fi)
         m = CEFWProbabilisticMember(
-            ego_dim=ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4
+            ego_dim=ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
+            decoupled_nonnull_outcome_head=decoupled_nonnull,
         ).to(device)
         obs_r_f, obs_a_f = compute_observed_support(
             all_rel[tr_idx], all_anc[tr_idx], num_rel_types=m.num_rel_types, num_ancestries=m.num_ancestries
