@@ -447,7 +447,7 @@ def test_feature_skip_hgt_parity_weighted_ensemble_and_v8_yaml_contract():
     assert ycfg["world_model"]["tissue_context_dropout"] == pytest.approx(0.0)
     assert ycfg["world_model"]["vrex_outcome_weight"] > 0.0
     assert ycfg["world_model"]["use_cosine_outcome_head"] is True
-    assert ycfg["world_model"]["loto_group_dro_eta"] > 0.0
+    assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
     assert ycfg["world_model"]["wide_delta_head"] is True
     assert ycfg["world_model"]["lambda_delta"] >= 6.0
     assert ycfg["world_model"]["weighted_ensemble_members"] is True
