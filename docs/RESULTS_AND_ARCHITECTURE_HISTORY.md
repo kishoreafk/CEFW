@@ -1,16 +1,53 @@
 # CEFW Results & Architecture History
 
-> **Evaluation Integrity Notice**: **Iterative T2D/AD-NS hyperparameter tuning has been halted** to prevent adaptive meta-overfitting on the locked benchmark datasets. Active engineering on `kishoreafk/CEFW` is now focused strictly on **peer-review evaluation integrity** (matched baseline epoch budgets, scale-normalized `delta_nrmse`, uncapped vs. capped diagnostics via `--disable-causal-caps`, standalone CEFW runtime reporting, and full 6-policy reporting).
->
-> **Verification Status**: **VERIFIED (`main@9d3a54e`, 2027-01-01)** — Final Kaggle Dual-T4 (`2× NVIDIA T4`, 15 seeds per disease) Peer-Review Remediation runs (PR #69, matched `jepa_baseline.epochs: 35` / `go_cbed_baseline.epochs: 30`) are verified for **both** the locked capped configuration and the `--disable-causal-caps` uncapped ablation.
+> **Anti-Goodhart Scientific Closure (`main@3e1d0f2`)**: **Iterative T2D/AD-NS hyperparameter tuning has been permanently halted** to prevent adaptive meta-overfitting on the locked benchmark datasets. All four closure phases are complete and verified: **Phase 1** (`main@e73824e`, PR #72), **Phase 2** (`main@8aaa17f`, PR #73), **Phase 3** (`main@3e1d0f2`, PRs #74–#76: single-shot blind external validation on IBD with **zero hyperparameter edits**), and **Phase 4** (reproducible camera-ready bundle & documentation hygiene).
 
-This document maintains a verified, chronological engineering and ML record for **`kishoreafk/CEFW`** across Stage 1/2 verification gates and the locked 15-seed cross-disease Canonical Benchmark (**Type 2 Diabetes [T2D]** and **Alzheimer's Disease / Neurodegeneration [AD-NS]**) on Kaggle Dual-T4 GPUs (`2× NVIDIA T4`).
+This document maintains a verified, chronological engineering and ML record for **`kishoreafk/CEFW`** across Stage 1/2 verification gates, the locked 15-seed cross-disease Canonical Benchmark (**Type 2 Diabetes [T2D]** and **Alzheimer's Disease / Neurodegeneration [AD-NS]**), and single-shot blind external validation on **Inflammatory Bowel Disease (IBD: `MONDO_0005265` + IBDverse `QTS000045`)** on Kaggle Dual-T4 GPUs (`2× NVIDIA T4`).
 
-All benchmark metrics below are grounded strictly in verified repository commits/PRs (`git log`) and verified Kaggle Dual-T4 runs.
+All benchmark metrics below are grounded strictly in verified repository commits/PRs (`git log`), verified Kaggle Dual-T4 runs, and exact Phase 2 CPU replay (`max_replay_err = 0.0`).
 
 ---
 
-## 1. Peer-Review Audit & Remediation (VERIFIED `main@9d3a54e`, 2027-01-01)
+## 0. Camera-Ready Scientific Closure (Phases 1–4)
+
+### Phase 1 — Anti-Goodhart Lock & Capped/Uncapped Dual-T4 Closure (`main@e73824e`, PR #72)
+- **Non-Sharpening OOD LOTO Bound**: Locked `world_model.loto_t_nn_min: 1.0` (with `loto_decoupled_center_temp: true`) in `cefw_act/configs/canonical_locked.yaml`, fixing PR #68's AD-NS over-sharpening (`0.1007 -> 0.0668` capped; `0.1094 -> 0.0644` uncapped) while preserving T2D calibration (`0.0356` capped & uncapped).
+- **Matched Neural Baseline Budgets**: Enforced `jepa_baseline.epochs: 35`, `go_cbed_baseline.epochs: 30`, `world_model.epochs: 30`, and `conformal.alpha: 0.10` via automated guard tests (`tests/test_camera_ready_guards.py`).
+- **Read-Only Top-50 Witness Trace Logging**: Added zero-side-effect `flipped_top50_witnesses` trace logging inside `run_locked_episode`.
+- **Verified 15-Seed Dual-T4 Results (`main@e73824e`)**:
+  - **T2D Capped**: Base AUROC `0.7400`, Round-0 J@50 `0.7711 ± 0.0617`, `delta_rmse = 0.0674`, `std(Δη_true) = 0.1624`, `delta_nRMSE = 0.4176`, `CEFW R@10 = 0.9222` vs. `EMA-JEPA (35ep) = 0.6413` (`ΔR@10 = +0.2809`, `15/0/0`), `U0 ECE_3c = 0.0356` (raw `0.0421`), `min_cell_cov = 0.9713` (per-seed min `0.9543`), **CEFW AUSSC `0.7984 ± 0.0497`** / Final J@50 **`0.8250 ± 0.0662`**, paired `CEFW − Entropy = +0.0469` (`t_p = 9.21e-5`, `Wilcoxon p = 0.00189`, `12W/1T/2L`), runtime `1081.57s` standalone / `1291.34s` full.
+  - **T2D Uncapped (`--disable-causal-caps`)**: Base AUROC `0.7219`, Round-0 J@50 `0.7899 ± 0.0591`, `delta_rmse = 0.0966`, `std(Δη_true) = 0.1542`, `delta_nRMSE = 0.6331`, `CEFW R@10 = 0.9126` vs. `EMA-JEPA = 0.6438` (`ΔR@10 = +0.2688`, `15/0/0`), `U0 ECE_3c = 0.0356` (raw `0.0366`), `min_cell_cov = 0.9676`, **CEFW AUSSC `0.8438 ± 0.0548`** / Final J@50 **`0.9059 ± 0.0652`**, paired `CEFW − Entropy = +0.0405` (`t_p = 4.09e-4`, `Wilcoxon p = 0.000854`, `14W/0T/1L`), runtime `1044.19s` standalone / `1235.52s` full.
+  - **AD-NS Capped**: Base AUROC `0.6603`, Round-0 J@50 `0.9414 ± 0.0404`, `delta_rmse = 0.0414`, `std(Δη_true) = 0.0755`, `delta_nRMSE = 0.5171`, `CEFW R@10 = 0.9932` vs. `EMA-JEPA = 0.8558` (`ΔR@10 = +0.1374`, `15/0/0`), `U0 ECE_3c = 0.0668` (raw `0.0683`), `min_cell_cov = 0.9448` (per-seed min `0.9171`), **CEFW AUSSC `0.9868 ± 0.0093`** / Final J@50 **`1.0000 ± 0.0000`**, paired `CEFW − Entropy = +0.0167` (`t_p = 0.00596`, `Wilcoxon p = 0.00664`, `10W/4T/1L`), runtime `836.33s` standalone / `995.13s` full.
+  - **AD-NS Uncapped (`--disable-causal-caps`)**: Base AUROC `0.6591`, Round-0 J@50 `0.9190 ± 0.0390`, `delta_rmse = 0.0445`, `std(Δη_true) = 0.0837`, `delta_nRMSE = 0.5077`, `CEFW R@10 = 0.9927` vs. `EMA-JEPA = 0.8558` (`ΔR@10 = +0.1369`, `15/0/0`), `U0 ECE_3c = 0.0644` (raw `0.0660`), `min_cell_cov = 0.9459`, **CEFW AUSSC `0.9804 ± 0.0141`** / Final J@50 **`0.9974 ± 0.0098`**, paired `CEFW − Entropy = +0.0243` (`t_p = 0.00259`, `Wilcoxon p = 0.00177`, `14W/0T/1L`), runtime `826.29s` standalone / `976.38s` full.
+
+### Phase 2 — Zero-Error Conformal Pareto Replay & Witness Case Studies (`main@8aaa17f`, PR #73)
+- **Exact Read-Only Replay Verification**: Replayed locked Phase 1 traces (`15 seeds × 5 rounds`) through `ConformalShortlistTracker` with **`max_replay_err = 0.000000e+00`** across both T2D and AD-NS.
+- **8-Point Efficiency–Coverage Pareto Sweep (`α = 0.10`)**: Swept 5 Nominal Mondrian+TV points (`γ ∈ {1.00, 0.95, 0.85, 0.80, 0.75}`) and 3 PAC-Mondrian points (`δ ∈ {0.10, 0.05, 0.012}` at `γ = 0.80`), contrasting two recommended operating points:
+  - **Tight Nominal (`γ = 0.80`)**: T2D `SL = 191.14/350` (`47.83%` singletons, Marginal Cov `0.9109`, Worst-Stratum Final Cov `0.9008`); AD-NS `SL = 228.28/350` (`37.28%` singletons, Marginal Cov `0.8988`, Worst-Stratum Final Cov `0.8932`).
+  - **Conservative PAC (`δ = 0.012, γ = 0.80`)**: T2D `SL = 294.83/350` (`16.22%` singletons, Marginal Cov `0.9763`, Worst-Stratum Final Cov `0.9713`, Min Cell Cov `0.9543`); AD-NS `SL = 277.88/350` (`21.83%` singletons, Marginal Cov `0.9458`, Worst-Stratum Final Cov `0.9448`, Min Cell Cov `0.9171`).
+- **Top-50 Witness Gene Case Studies**:
+  - **T2D**: `51` events / `39` unique genes; recurrent `PDE1C`, `ABO`, `LPL`, `VIPR2` (`2/15` seeds).
+  - **AD-NS**: `43` events / `30` unique genes; recurrent `WNT10B`, `NDUFA12`, `TUFM` (`3/15` seeds); largest flip `BACE2` (`114 -> 44`, `ΔScore = +0.6069` via `QTD000434_ROSMAP_DLPFC`).
+
+### Phase 3 — Single-Shot Blind External Validation on IBD (`main@3e1d0f2`, PRs #74–#76)
+- **Zero Hyperparameter Edits**: Evaluated the exact frozen `canonical_locked.yaml` configuration on an unseen third disease (**Inflammatory Bowel Disease**, `MONDO_0005265` + IBDverse `QTS000045`, PMID `42236949`).
+- **Overlay Integrity & Leakage Stripping**:
+  - Open Targets temporal split (`ot_2609_ftp` -> `26.12`): `8,742` total genes (`270` clinical, `270` ChEMBL, `2,254` GWAS credible sets, `3,101` new in 26.12).
+  - eQTL graph (`88,843` total edges, `12,635` unique genes, `4,353` overlapping OT genes): `G_0` = 4 bulk GTEx tissues (`40,611` edges: colon sigmoid, colon transverse, small intestine, blood); `U_0` = 10 held-out immune cell types (`48,232` edges: 8 IBDverse `QTS000045` single-cell types + BLUEPRINT monocyte + OneK1K CD14 Mono).
+  - PrimeKG IBD stripping: **`825,322` edges removed** across `28` IBD/Crohn/UC nodes and `386` 2-hop drugs (`ibd_disease_edges = 0`).
+- **Verified Single-Shot Dual-T4 Results (`main@3e1d0f2`)**:
+  - **Blind IBD Capped**: Base AUROC `0.7012 ± 0.0383`, Round-0 J@50 `0.8735 ± 0.0404`, `delta_rmse = 0.0543`, `std(Δη_true) = 0.1052`, `delta_nRMSE = 0.5132`, `CEFW R@10 = 0.9692` vs. `EMA-JEPA = 0.7636` (`ΔR@10 = +0.2057`, `15/0/0`), **CEFW AUSSC `0.9394 ± 0.0283`** / Final J@50 **`0.9819 ± 0.0277`** (vs. Entropy `0.9028`, BALD `0.8977`, EMA-JEPA `0.8819`, Random `0.8802`, GO-CBED `0.8776`), paired `CEFW − Entropy = +0.0366` (`t_p = 7.39e-4`, `Wilcoxon p = 0.00147`, **`13W/2T/0L`**), `min_cell_cov = 0.9209` (`ibd_cov_high_deg = 0.9209`, `ibd_cov_low_deg = 0.9328`), runtime `765.94s` standalone / `924.38s` full.
+  - **Blind IBD Uncapped**: Base AUROC `0.6992 ± 0.0398`, Round-0 J@50 `0.8388 ± 0.0702`, `delta_rmse = 0.0525`, `std(Δη_true) = 0.1081`, `delta_nRMSE = 0.4951`, `CEFW R@10 = 0.9703` vs. `EMA-JEPA = 0.7636` (`ΔR@10 = +0.2067`, `15/0/0`), **CEFW AUSSC `0.9048 ± 0.0561`** / Final J@50 **`0.9492 ± 0.0467`** (vs. Entropy `0.8735`, BALD `0.8673`, Random `0.8524`, GO-CBED `0.8522`, EMA-JEPA `0.8520`), paired `CEFW − Entropy = +0.0313` (`t_p = 0.00135`, `Wilcoxon p = 0.000854`, **`12W/0T/3L`**), `min_cell_cov = 0.9303` (`ibd_cov_high_deg = 0.9303`, `ibd_cov_low_deg = 0.9364`), runtime `767.81s` standalone / `919.19s` full.
+  - **Blind IBD Witness Case Studies**: `82` events / `53` unique genes; recurrent `CNR1` (`4/15`, `QTD000834_IBDverse_Naive_B`), `CCL3L3` (`3/15`, `QTD000826_IBDverse_CD8_TRM_TRGC2`), `PLD1`/`BST1`/`IFNLR1`/`EPHA1` (`2/15`); largest flips `WFS1` (`80 -> 33`, `+0.8259` via `QTD000021_BLUEPRINT_monocyte`), `MYH11` (`49 -> 108`, `-0.7413` via `QTD000836_IBDverse_Plasma_B_CD38int`), `PRKCA` (`17 -> 44`, `-0.6550` via `QTD000826_IBDverse_CD8_TRM_TRGC2`).
+  - **Honest Bulk-to-scRNA Calibration Discussion**: Blind IBD exhibits `U0 ECE_3c = 0.1029` (raw `0.1008`; uncapped `0.1031` / raw `0.0975`) and `U0 ECE_nn = 0.0950` (raw `0.0936`), higher than T2D (`0.0356`) and AD-NS (`0.0668`), reflecting genuine technology shift from bulk GTEx ($G_0$) to single-cell IBDverse eQTLs ($U_0$). Non-sharpening LOTO remains conservative (`LOTO T_nn = 1.0469`) and PAC-Mondrian preserves valid worst-stratum coverage (`min_cell_cov = 0.9209 >= 0.90`).
+
+### Phase 4 — Reproducible Camera-Ready Bundle & Documentation Hygiene
+- Added deterministic bundle generator [`cefw_act/scripts/build_camera_ready_bundle.py`](../cefw_act/scripts/build_camera_ready_bundle.py) generating [`reports/camera_ready_summary.json`](../reports/camera_ready_summary.json), [`reports/camera_ready_tables.md`](../reports/camera_ready_tables.md), and four 300-DPI publication figures (`reports/figures/fig1_acquisition_dualview.png`, `fig2_anticollapse_and_nrmse.png`, `fig3_conformal_pareto.png`, `fig4_blind_ibd_generalization.png`).
+- Updated `README.md` framing to multi-tissue and cross-ancestry functional genomics (eQTL/GWAS) active evidence acquisition, embedded all 4 camera-ready figures, and added regression tests in `tests/test_camera_ready_bundle.py`.
+
+---
+
+## 1. Peer-Review Audit & Remediation (Historical `main@9d3a54e`, Pre-Phase 1)
 
 Following scientific peer review, four evaluation-integrity gaps were identified, remediated (PR #69, `main@9d3a54e`), and **verified on Kaggle Dual-T4 (`2× NVIDIA T4`, 15 seeds per disease)** without modifying any locked CEFW hyperparameters or relaxing zero-leakage guarantees:
 

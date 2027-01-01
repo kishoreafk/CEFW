@@ -1,0 +1,1742 @@
+{
+  "schema_version": "camera_ready_bundle_v1",
+  "provenance": {
+    "phase1_commit": "main@e73824e",
+    "phase1_pr": "#72",
+    "phase2_commit": "main@8aaa17f",
+    "phase2_pr": "#73",
+    "phase3_commit": "main@3e1d0f2",
+    "phase3_prs": "#74-#76",
+    "locked_config": "cefw_act/configs/canonical_locked.yaml",
+    "jepa_baseline_epochs": 35,
+    "go_cbed_baseline_epochs": 30,
+    "world_model_epochs": 30,
+    "loto_t_nn_min": 1.0,
+    "conformal_alpha": 0.1,
+    "blind_ibd_hyperparameter_edits": 0,
+    "n_seeds": 15,
+    "n_rounds": 6,
+    "hardware": "Kaggle Dual-T4 (2x NVIDIA T4)"
+  },
+  "runs": {
+    "t2d_capped": {
+      "run_id": "t2d_capped",
+      "disease": "T2D",
+      "regime": "Capped",
+      "phase": "Phase 1 locked",
+      "commit": "main@e73824e",
+      "causal_caps_disabled": false,
+      "elapsed_sec": 1291.34,
+      "cefw_standalone_elapsed_sec": 1081.57,
+      "base_val_auroc": 0.74,
+      "base_val_auroc_std": null,
+      "round0_j50_mean": 0.7711,
+      "round0_j50_std": 0.0617,
+      "wm": {
+        "delta_rmse": 0.0674,
+        "delta_true_std": 0.1624,
+        "delta_nrmse": 0.4176,
+        "ens_r10": 0.9222,
+        "jepa_r10": 0.6413,
+        "delta_r10": 0.2809,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.0421,
+        "cal_3c": 0.0356,
+        "raw_nn": 0.0357,
+        "cal_nn": 0.0367,
+        "loto_t_nn": null
+      },
+      "min_cell_cov": 0.9713,
+      "per_seed_min_cov": 0.9543,
+      "group_coverages": {
+        "CSA_depleted_high_deg": 0.9836,
+        "CSA_depleted_low_deg": 0.9713,
+        "CSA_covered_high_deg": 0.9897,
+        "CSA_covered_low_deg": 0.9771
+      },
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0469,
+        "t_p": 9.21e-05,
+        "wilcoxon_p": 0.00189,
+        "wins": 12,
+        "ties": 1,
+        "losses": 2,
+        "wtl": "12W/1T/2L"
+      },
+      "policies": {
+        "random": {
+          "aussc_mean": 0.7716,
+          "aussc_std": 0.0496,
+          "final_j50_mean": 0.7703,
+          "final_j50_std": 0.0501,
+          "t50w": 2.87,
+          "sl_size": 287.22,
+          "rounds_mean": [
+            0.7711,
+            0.7752,
+            0.7791,
+            0.7682,
+            0.7658,
+            0.7703
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0626,
+            0.0586,
+            0.0508,
+            0.0463,
+            0.0518
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.7515,
+          "aussc_std": 0.0498,
+          "final_j50_mean": 0.7158,
+          "final_j50_std": 0.051,
+          "t50w": 5.6,
+          "sl_size": 292.22,
+          "rounds_mean": [
+            0.7711,
+            0.7856,
+            0.7688,
+            0.7382,
+            0.7296,
+            0.7158
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0617,
+            0.0614,
+            0.0616,
+            0.0528,
+            0.0528
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.7616,
+          "aussc_std": 0.0579,
+          "final_j50_mean": 0.7542,
+          "final_j50_std": 0.0581,
+          "t50w": 2.8,
+          "sl_size": 287.35,
+          "rounds_mean": [
+            0.7711,
+            0.7669,
+            0.7608,
+            0.7585,
+            0.7584,
+            0.7542
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0634,
+            0.0662,
+            0.0622,
+            0.0605,
+            0.0602
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.7677,
+          "aussc_std": 0.0579,
+          "final_j50_mean": 0.7662,
+          "final_j50_std": 0.0514,
+          "t50w": 0.73,
+          "sl_size": 284.97,
+          "rounds_mean": [
+            0.7711,
+            0.769,
+            0.769,
+            0.7667,
+            0.7643,
+            0.7662
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0639,
+            0.0639,
+            0.0613,
+            0.0563,
+            0.0532
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.7583,
+          "aussc_std": 0.0581,
+          "final_j50_mean": 0.7484,
+          "final_j50_std": 0.0622,
+          "t50w": 4.0,
+          "sl_size": 290.51,
+          "rounds_mean": [
+            0.7711,
+            0.7587,
+            0.7608,
+            0.7565,
+            0.7541,
+            0.7484
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0639,
+            0.0651,
+            0.062,
+            0.0568,
+            0.0644
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.7984,
+          "aussc_std": 0.0497,
+          "final_j50_mean": 0.825,
+          "final_j50_std": 0.0662,
+          "t50w": 3.4,
+          "sl_size": 294.83,
+          "rounds_mean": [
+            0.7711,
+            0.8005,
+            0.8062,
+            0.7959,
+            0.7919,
+            0.825
+          ],
+          "rounds_std": [
+            0.0639,
+            0.0598,
+            0.047,
+            0.0552,
+            0.0593,
+            0.0685
+          ]
+        }
+      }
+    },
+    "t2d_uncapped": {
+      "run_id": "t2d_uncapped",
+      "disease": "T2D",
+      "regime": "Uncapped",
+      "phase": "Phase 1 locked",
+      "commit": "main@e73824e",
+      "causal_caps_disabled": true,
+      "elapsed_sec": 1235.52,
+      "cefw_standalone_elapsed_sec": 1044.19,
+      "base_val_auroc": 0.7219,
+      "base_val_auroc_std": null,
+      "round0_j50_mean": 0.7899,
+      "round0_j50_std": 0.0591,
+      "wm": {
+        "delta_rmse": 0.0966,
+        "delta_true_std": 0.1542,
+        "delta_nrmse": 0.6331,
+        "ens_r10": 0.9126,
+        "jepa_r10": 0.6438,
+        "delta_r10": 0.2688,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.0366,
+        "cal_3c": 0.0356,
+        "raw_nn": 0.0372,
+        "cal_nn": 0.0397,
+        "loto_t_nn": null
+      },
+      "min_cell_cov": 0.9676,
+      "per_seed_min_cov": null,
+      "group_coverages": {},
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0405,
+        "t_p": 0.000409,
+        "wilcoxon_p": 0.000854,
+        "wins": 14,
+        "ties": 0,
+        "losses": 1,
+        "wtl": "14W/0T/1L"
+      },
+      "policies": {
+        "random": {
+          "aussc_mean": 0.7875,
+          "aussc_std": 0.0588,
+          "final_j50_mean": 0.7917,
+          "final_j50_std": 0.0547,
+          "t50w": 3.07,
+          "sl_size": 292.87,
+          "rounds_mean": [
+            0.7899,
+            0.7859,
+            0.7839,
+            0.7837,
+            0.7897,
+            0.7917
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0643,
+            0.067,
+            0.0649,
+            0.0583,
+            0.0566
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.8033,
+          "aussc_std": 0.0581,
+          "final_j50_mean": 0.8226,
+          "final_j50_std": 0.061,
+          "t50w": 5.27,
+          "sl_size": 294.77,
+          "rounds_mean": [
+            0.7899,
+            0.7879,
+            0.7991,
+            0.8092,
+            0.8113,
+            0.8226
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0641,
+            0.0703,
+            0.0593,
+            0.0591,
+            0.0631
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.7931,
+          "aussc_std": 0.0574,
+          "final_j50_mean": 0.7898,
+          "final_j50_std": 0.0586,
+          "t50w": 2.73,
+          "sl_size": 294.79,
+          "rounds_mean": [
+            0.7899,
+            0.7986,
+            0.8007,
+            0.7922,
+            0.7874,
+            0.7898
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0644,
+            0.0634,
+            0.0643,
+            0.0558,
+            0.0606
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.7877,
+          "aussc_std": 0.0579,
+          "final_j50_mean": 0.7878,
+          "final_j50_std": 0.0599,
+          "t50w": 0.53,
+          "sl_size": 292.81,
+          "rounds_mean": [
+            0.7899,
+            0.7876,
+            0.7855,
+            0.7877,
+            0.7877,
+            0.7878
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0594,
+            0.0588,
+            0.0607,
+            0.0607,
+            0.062
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.7937,
+          "aussc_std": 0.0551,
+          "final_j50_mean": 0.8,
+          "final_j50_std": 0.0507,
+          "t50w": 3.87,
+          "sl_size": 294.45,
+          "rounds_mean": [
+            0.7899,
+            0.7941,
+            0.7941,
+            0.7879,
+            0.7961,
+            0.8
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0597,
+            0.0612,
+            0.0644,
+            0.059,
+            0.0525
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.8438,
+          "aussc_std": 0.0548,
+          "final_j50_mean": 0.9059,
+          "final_j50_std": 0.0652,
+          "t50w": 4.2,
+          "sl_size": 295.81,
+          "rounds_mean": [
+            0.7899,
+            0.8026,
+            0.8312,
+            0.856,
+            0.8774,
+            0.9059
+          ],
+          "rounds_std": [
+            0.0612,
+            0.0593,
+            0.0603,
+            0.0603,
+            0.0682,
+            0.0675
+          ]
+        }
+      }
+    },
+    "ad_capped": {
+      "run_id": "ad_capped",
+      "disease": "AD-NS",
+      "regime": "Capped",
+      "phase": "Phase 1 locked",
+      "commit": "main@e73824e",
+      "causal_caps_disabled": false,
+      "elapsed_sec": 995.13,
+      "cefw_standalone_elapsed_sec": 836.33,
+      "base_val_auroc": 0.6603,
+      "base_val_auroc_std": null,
+      "round0_j50_mean": 0.9414,
+      "round0_j50_std": 0.0404,
+      "wm": {
+        "delta_rmse": 0.0414,
+        "delta_true_std": 0.0755,
+        "delta_nrmse": 0.5171,
+        "ens_r10": 0.9932,
+        "jepa_r10": 0.8558,
+        "delta_r10": 0.1374,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.0683,
+        "cal_3c": 0.0668,
+        "raw_nn": 0.0673,
+        "cal_nn": 0.0678,
+        "loto_t_nn": null
+      },
+      "min_cell_cov": 0.9448,
+      "per_seed_min_cov": 0.9171,
+      "group_coverages": {
+        "cov_high_deg": 0.9448,
+        "cov_low_deg": 0.9529
+      },
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0167,
+        "t_p": 0.00596,
+        "wilcoxon_p": 0.00664,
+        "wins": 10,
+        "ties": 4,
+        "losses": 1,
+        "wtl": "10W/4T/1L"
+      },
+      "policies": {
+        "random": {
+          "aussc_mean": 0.9534,
+          "aussc_std": 0.0345,
+          "final_j50_mean": 0.9639,
+          "final_j50_std": 0.0325,
+          "t50w": 1.87,
+          "sl_size": 279.28,
+          "rounds_mean": [
+            0.9414,
+            0.9438,
+            0.9538,
+            0.9564,
+            0.9614,
+            0.9639
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0394,
+            0.0358,
+            0.0378,
+            0.0353,
+            0.0337
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.9701,
+          "aussc_std": 0.0266,
+          "final_j50_mean": 0.9948,
+          "final_j50_std": 0.0133,
+          "t50w": 3.6,
+          "sl_size": 279.87,
+          "rounds_mean": [
+            0.9414,
+            0.9516,
+            0.9663,
+            0.9793,
+            0.987,
+            0.9948
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0456,
+            0.0286,
+            0.0287,
+            0.0239,
+            0.0138
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.9647,
+          "aussc_std": 0.0245,
+          "final_j50_mean": 0.9818,
+          "final_j50_std": 0.024,
+          "t50w": 2.87,
+          "sl_size": 279.09,
+          "rounds_mean": [
+            0.9414,
+            0.9537,
+            0.9662,
+            0.9714,
+            0.974,
+            0.9818
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0349,
+            0.0247,
+            0.023,
+            0.024,
+            0.0248
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.9526,
+          "aussc_std": 0.0347,
+          "final_j50_mean": 0.9614,
+          "final_j50_std": 0.0341,
+          "t50w": 2.27,
+          "sl_size": 278.23,
+          "rounds_mean": [
+            0.9414,
+            0.9462,
+            0.9511,
+            0.9564,
+            0.959,
+            0.9614
+          ],
+          "rounds_std": [
+            0.0418,
+            0.037,
+            0.0332,
+            0.0375,
+            0.0391,
+            0.0353
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.9508,
+          "aussc_std": 0.0334,
+          "final_j50_mean": 0.9586,
+          "final_j50_std": 0.0261,
+          "t50w": 1.6,
+          "sl_size": 279.7,
+          "rounds_mean": [
+            0.9414,
+            0.9463,
+            0.9513,
+            0.9513,
+            0.9562,
+            0.9586
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0392,
+            0.0386,
+            0.0386,
+            0.0317,
+            0.027
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.9868,
+          "aussc_std": 0.0093,
+          "final_j50_mean": 1.0,
+          "final_j50_std": 0.0,
+          "t50w": 2.87,
+          "sl_size": 277.88,
+          "rounds_mean": [
+            0.9414,
+            0.9818,
+            0.9974,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0248,
+            0.0101,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      }
+    },
+    "ad_uncapped": {
+      "run_id": "ad_uncapped",
+      "disease": "AD-NS",
+      "regime": "Uncapped",
+      "phase": "Phase 1 locked",
+      "commit": "main@e73824e",
+      "causal_caps_disabled": true,
+      "elapsed_sec": 976.38,
+      "cefw_standalone_elapsed_sec": 826.29,
+      "base_val_auroc": 0.6591,
+      "base_val_auroc_std": null,
+      "round0_j50_mean": 0.919,
+      "round0_j50_std": 0.039,
+      "wm": {
+        "delta_rmse": 0.0445,
+        "delta_true_std": 0.0837,
+        "delta_nrmse": 0.5077,
+        "ens_r10": 0.9927,
+        "jepa_r10": 0.8558,
+        "delta_r10": 0.1369,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.066,
+        "cal_3c": 0.0644,
+        "raw_nn": 0.0708,
+        "cal_nn": 0.0711,
+        "loto_t_nn": null
+      },
+      "min_cell_cov": 0.9459,
+      "per_seed_min_cov": null,
+      "group_coverages": {},
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0243,
+        "t_p": 0.00259,
+        "wilcoxon_p": 0.00177,
+        "wins": 14,
+        "ties": 0,
+        "losses": 1,
+        "wtl": "14W/0T/1L"
+      },
+      "policies": {
+        "random": {
+          "aussc_mean": 0.9309,
+          "aussc_std": 0.0354,
+          "final_j50_mean": 0.9437,
+          "final_j50_std": 0.0353,
+          "t50w": 1.87,
+          "sl_size": 281.42,
+          "rounds_mean": [
+            0.919,
+            0.9214,
+            0.9313,
+            0.9313,
+            0.9387,
+            0.9437
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0394,
+            0.0398,
+            0.0398,
+            0.0365,
+            0.0366
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.9561,
+          "aussc_std": 0.0285,
+          "final_j50_mean": 0.9872,
+          "final_j50_std": 0.0299,
+          "t50w": 3.67,
+          "sl_size": 279.71,
+          "rounds_mean": [
+            0.919,
+            0.9337,
+            0.9561,
+            0.9638,
+            0.9769,
+            0.9872
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0371,
+            0.0281,
+            0.0304,
+            0.0347,
+            0.031
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.9488,
+          "aussc_std": 0.026,
+          "final_j50_mean": 0.9792,
+          "final_j50_std": 0.024,
+          "t50w": 2.73,
+          "sl_size": 280.63,
+          "rounds_mean": [
+            0.919,
+            0.9259,
+            0.9408,
+            0.9588,
+            0.969,
+            0.9792
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0261,
+            0.0239,
+            0.0336,
+            0.0328,
+            0.0248
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.9387,
+          "aussc_std": 0.0291,
+          "final_j50_mean": 0.9611,
+          "final_j50_std": 0.0243,
+          "t50w": 2.2,
+          "sl_size": 278.82,
+          "rounds_mean": [
+            0.919,
+            0.9238,
+            0.936,
+            0.9462,
+            0.9462,
+            0.9611
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0364,
+            0.033,
+            0.0364,
+            0.0364,
+            0.0252
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.9335,
+          "aussc_std": 0.0361,
+          "final_j50_mean": 0.9563,
+          "final_j50_std": 0.0337,
+          "t50w": 1.8,
+          "sl_size": 280.55,
+          "rounds_mean": [
+            0.919,
+            0.9215,
+            0.9265,
+            0.9363,
+            0.9412,
+            0.9563
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0418,
+            0.044,
+            0.0409,
+            0.0366,
+            0.0348
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.9804,
+          "aussc_std": 0.0141,
+          "final_j50_mean": 0.9974,
+          "final_j50_std": 0.0098,
+          "t50w": 3.2,
+          "sl_size": 279.08,
+          "rounds_mean": [
+            0.919,
+            0.9766,
+            0.9948,
+            0.9974,
+            0.9974,
+            0.9974
+          ],
+          "rounds_std": [
+            0.0404,
+            0.0246,
+            0.0138,
+            0.0101,
+            0.0101,
+            0.0101
+          ]
+        }
+      }
+    },
+    "ibd_capped": {
+      "run_id": "ibd_capped",
+      "disease": "Blind IBD",
+      "regime": "Capped",
+      "phase": "Phase 3 Blind Single-Shot",
+      "commit": "main@3e1d0f2",
+      "causal_caps_disabled": false,
+      "elapsed_sec": 924.38,
+      "cefw_standalone_elapsed_sec": 765.94,
+      "base_val_auroc": 0.7012,
+      "base_val_auroc_std": 0.0383,
+      "round0_j50_mean": 0.8735,
+      "round0_j50_std": 0.0404,
+      "wm": {
+        "delta_rmse": 0.0543,
+        "delta_true_std": 0.1052,
+        "delta_nrmse": 0.5132,
+        "ens_r10": 0.9692,
+        "jepa_r10": 0.7636,
+        "delta_r10": 0.2057,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.1008,
+        "cal_3c": 0.1029,
+        "raw_nn": 0.0936,
+        "cal_nn": 0.095,
+        "loto_t_nn": 1.0469
+      },
+      "min_cell_cov": 0.9209,
+      "per_seed_min_cov": null,
+      "group_coverages": {
+        "ibd_cov_high_deg": 0.9209,
+        "ibd_cov_low_deg": 0.9328
+      },
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0366,
+        "t_p": 0.000739,
+        "wilcoxon_p": 0.00147,
+        "wins": 13,
+        "ties": 2,
+        "losses": 0,
+        "wtl": "13W/2T/0L"
+      },
+      "per_seed_cefw_minus_entropy": [
+        {
+          "seed": 1,
+          "diff": 0.0382
+        },
+        {
+          "seed": 2,
+          "diff": 0.0547
+        },
+        {
+          "seed": 3,
+          "diff": 0.0748
+        },
+        {
+          "seed": 5,
+          "diff": 0.0622
+        },
+        {
+          "seed": 7,
+          "diff": 0.0
+        },
+        {
+          "seed": 11,
+          "diff": 0.0121
+        },
+        {
+          "seed": 13,
+          "diff": 0.0133
+        },
+        {
+          "seed": 17,
+          "diff": 0.0489
+        },
+        {
+          "seed": 19,
+          "diff": 0.0535
+        },
+        {
+          "seed": 23,
+          "diff": 0.0109
+        },
+        {
+          "seed": 29,
+          "diff": 0.0
+        },
+        {
+          "seed": 42,
+          "diff": 0.1106
+        },
+        {
+          "seed": 99,
+          "diff": 0.0118
+        },
+        {
+          "seed": 123,
+          "diff": 0.0571
+        },
+        {
+          "seed": 2026,
+          "diff": 0.0002
+        }
+      ],
+      "policies": {
+        "random": {
+          "aussc_mean": 0.8802,
+          "aussc_std": 0.0373,
+          "final_j50_mean": 0.8876,
+          "final_j50_std": 0.0395,
+          "t50w": 3.8,
+          "sl_size": 274.57,
+          "rounds_mean": [
+            0.8735,
+            0.8761,
+            0.8783,
+            0.8804,
+            0.8851,
+            0.8876
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0461,
+            0.0434,
+            0.0364,
+            0.0371,
+            0.0409
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.9028,
+          "aussc_std": 0.0356,
+          "final_j50_mean": 0.9437,
+          "final_j50_std": 0.0357,
+          "t50w": 5.27,
+          "sl_size": 273.76,
+          "rounds_mean": [
+            0.8735,
+            0.8854,
+            0.8883,
+            0.9023,
+            0.9239,
+            0.9437
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0436,
+            0.0547,
+            0.0475,
+            0.0417,
+            0.0369
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.8977,
+          "aussc_std": 0.0364,
+          "final_j50_mean": 0.9214,
+          "final_j50_std": 0.0391,
+          "t50w": 6.53,
+          "sl_size": 273.3,
+          "rounds_mean": [
+            0.8735,
+            0.8806,
+            0.8899,
+            0.9069,
+            0.9141,
+            0.9214
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0431,
+            0.0374,
+            0.0436,
+            0.0405,
+            0.0405
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.8776,
+          "aussc_std": 0.0313,
+          "final_j50_mean": 0.8827,
+          "final_j50_std": 0.0344,
+          "t50w": 2.4,
+          "sl_size": 273.4,
+          "rounds_mean": [
+            0.8735,
+            0.8758,
+            0.8779,
+            0.8778,
+            0.8781,
+            0.8827
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0395,
+            0.0311,
+            0.0284,
+            0.0371,
+            0.0356
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.8819,
+          "aussc_std": 0.0414,
+          "final_j50_mean": 0.8928,
+          "final_j50_std": 0.0493,
+          "t50w": 2.13,
+          "sl_size": 273.8,
+          "rounds_mean": [
+            0.8735,
+            0.8805,
+            0.8783,
+            0.8831,
+            0.8831,
+            0.8928
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0406,
+            0.0432,
+            0.0444,
+            0.0444,
+            0.051
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.9394,
+          "aussc_std": 0.0283,
+          "final_j50_mean": 0.9819,
+          "final_j50_std": 0.0277,
+          "t50w": 5.47,
+          "sl_size": 273.21,
+          "rounds_mean": [
+            0.8735,
+            0.9043,
+            0.9463,
+            0.9613,
+            0.9691,
+            0.9819
+          ],
+          "rounds_std": [
+            0.0418,
+            0.0386,
+            0.0395,
+            0.0325,
+            0.0359,
+            0.0287
+          ]
+        }
+      }
+    },
+    "ibd_uncapped": {
+      "run_id": "ibd_uncapped",
+      "disease": "Blind IBD",
+      "regime": "Uncapped",
+      "phase": "Phase 3 Blind Single-Shot",
+      "commit": "main@3e1d0f2",
+      "causal_caps_disabled": true,
+      "elapsed_sec": 919.19,
+      "cefw_standalone_elapsed_sec": 767.81,
+      "base_val_auroc": 0.6992,
+      "base_val_auroc_std": 0.0398,
+      "round0_j50_mean": 0.8388,
+      "round0_j50_std": 0.0702,
+      "wm": {
+        "delta_rmse": 0.0525,
+        "delta_true_std": 0.1081,
+        "delta_nrmse": 0.4951,
+        "ens_r10": 0.9703,
+        "jepa_r10": 0.7636,
+        "delta_r10": 0.2067,
+        "r10_wtl": "15/0/0"
+      },
+      "u0_ece": {
+        "raw_3c": 0.0975,
+        "cal_3c": 0.1031,
+        "raw_nn": 0.0977,
+        "cal_nn": 0.0999,
+        "loto_t_nn": null
+      },
+      "min_cell_cov": 0.9303,
+      "per_seed_min_cov": null,
+      "group_coverages": {
+        "ibd_cov_high_deg": 0.9303,
+        "ibd_cov_low_deg": 0.9364
+      },
+      "paired_cefw_vs_entropy": {
+        "mean_diff": 0.0313,
+        "t_p": 0.00135,
+        "wilcoxon_p": 0.000854,
+        "wins": 12,
+        "ties": 0,
+        "losses": 3,
+        "wtl": "12W/0T/3L"
+      },
+      "per_seed_cefw_minus_entropy": [
+        {
+          "seed": 1,
+          "diff": -0.0171
+        },
+        {
+          "seed": 2,
+          "diff": 0.0439
+        },
+        {
+          "seed": 3,
+          "diff": 0.0196
+        },
+        {
+          "seed": 5,
+          "diff": 0.024
+        },
+        {
+          "seed": 7,
+          "diff": 0.0242
+        },
+        {
+          "seed": 11,
+          "diff": -0.0125
+        },
+        {
+          "seed": 13,
+          "diff": 0.0387
+        },
+        {
+          "seed": 17,
+          "diff": 0.0246
+        },
+        {
+          "seed": 19,
+          "diff": -0.0119
+        },
+        {
+          "seed": 23,
+          "diff": 0.07
+        },
+        {
+          "seed": 29,
+          "diff": 0.0303
+        },
+        {
+          "seed": 42,
+          "diff": 0.0457
+        },
+        {
+          "seed": 99,
+          "diff": 0.0949
+        },
+        {
+          "seed": 123,
+          "diff": 0.0498
+        },
+        {
+          "seed": 2026,
+          "diff": 0.0447
+        }
+      ],
+      "policies": {
+        "random": {
+          "aussc_mean": 0.8524,
+          "aussc_std": 0.059,
+          "final_j50_mean": 0.8673,
+          "final_j50_std": 0.054,
+          "t50w": 4.4,
+          "sl_size": 276.28,
+          "rounds_mean": [
+            0.8388,
+            0.8407,
+            0.8514,
+            0.8559,
+            0.8606,
+            0.8673
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0691,
+            0.0603,
+            0.0575,
+            0.0599,
+            0.0559
+          ]
+        },
+        "entropy": {
+          "aussc_mean": 0.8735,
+          "aussc_std": 0.0649,
+          "final_j50_mean": 0.9081,
+          "final_j50_std": 0.0626,
+          "t50w": 5.67,
+          "sl_size": 277.03,
+          "rounds_mean": [
+            0.8388,
+            0.8552,
+            0.87,
+            0.8823,
+            0.8868,
+            0.9081
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0799,
+            0.0618,
+            0.0715,
+            0.0692,
+            0.0648
+          ]
+        },
+        "bald": {
+          "aussc_mean": 0.8673,
+          "aussc_std": 0.0604,
+          "final_j50_mean": 0.8912,
+          "final_j50_std": 0.0617,
+          "t50w": 5.73,
+          "sl_size": 276.89,
+          "rounds_mean": [
+            0.8388,
+            0.8495,
+            0.8652,
+            0.8771,
+            0.8818,
+            0.8912
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0652,
+            0.0607,
+            0.0639,
+            0.0646,
+            0.0638
+          ]
+        },
+        "go_cbed": {
+          "aussc_mean": 0.8522,
+          "aussc_std": 0.0608,
+          "final_j50_mean": 0.8632,
+          "final_j50_std": 0.0613,
+          "t50w": 2.67,
+          "sl_size": 275.7,
+          "rounds_mean": [
+            0.8388,
+            0.8429,
+            0.8539,
+            0.8561,
+            0.8586,
+            0.8632
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0675,
+            0.0624,
+            0.0604,
+            0.0641,
+            0.0634
+          ]
+        },
+        "jepa": {
+          "aussc_mean": 0.852,
+          "aussc_std": 0.0645,
+          "final_j50_mean": 0.8587,
+          "final_j50_std": 0.0638,
+          "t50w": 2.47,
+          "sl_size": 278.29,
+          "rounds_mean": [
+            0.8388,
+            0.8476,
+            0.8521,
+            0.8565,
+            0.8584,
+            0.8587
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0706,
+            0.07,
+            0.0675,
+            0.0616,
+            0.0661
+          ]
+        },
+        "cefw_canonical": {
+          "aussc_mean": 0.9048,
+          "aussc_std": 0.0561,
+          "final_j50_mean": 0.9492,
+          "final_j50_std": 0.0467,
+          "t50w": 7.2,
+          "sl_size": 277.02,
+          "rounds_mean": [
+            0.8388,
+            0.8826,
+            0.9012,
+            0.9199,
+            0.937,
+            0.9492
+          ],
+          "rounds_std": [
+            0.0727,
+            0.0758,
+            0.0699,
+            0.0588,
+            0.0554,
+            0.0484
+          ]
+        }
+      }
+    }
+  },
+  "phase2_pareto": {
+    "max_replay_err": 0.0,
+    "seeds": 15,
+    "rounds": 5,
+    "alpha": 0.1,
+    "recommended_operating_points": {
+      "tight_nominal": "Nominal (gamma=0.80)",
+      "conservative_pac": "PAC (delta=0.012, gamma=0.80)"
+    },
+    "t2d": [
+      {
+        "label": "Nominal (gamma=1.00)",
+        "pac_enabled": false,
+        "tv_gamma": 1.0,
+        "pac_delta": null,
+        "marginal_cov": 0.9051,
+        "worst_stratum_final_cov": 0.8885,
+        "min_cell_cov": 0.8657,
+        "mean_shortlist_size": 184.86,
+        "pct_ambiguous": 50.19,
+        "singleton_rate": 49.81,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.95)",
+        "pac_enabled": false,
+        "tv_gamma": 0.95,
+        "pac_delta": null,
+        "marginal_cov": 0.9065,
+        "worst_stratum_final_cov": 0.8913,
+        "min_cell_cov": 0.8714,
+        "mean_shortlist_size": 186.43,
+        "pct_ambiguous": 50.66,
+        "singleton_rate": 49.34,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.85)",
+        "pac_enabled": false,
+        "tv_gamma": 0.85,
+        "pac_delta": null,
+        "marginal_cov": 0.9094,
+        "worst_stratum_final_cov": 0.8941,
+        "min_cell_cov": 0.8686,
+        "mean_shortlist_size": 189.21,
+        "pct_ambiguous": 51.56,
+        "singleton_rate": 48.44,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.80)",
+        "pac_enabled": false,
+        "tv_gamma": 0.8,
+        "pac_delta": null,
+        "marginal_cov": 0.9109,
+        "worst_stratum_final_cov": 0.9008,
+        "min_cell_cov": 0.8686,
+        "mean_shortlist_size": 191.14,
+        "pct_ambiguous": 52.17,
+        "singleton_rate": 47.83,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.75)",
+        "pac_enabled": false,
+        "tv_gamma": 0.75,
+        "pac_delta": null,
+        "marginal_cov": 0.9118,
+        "worst_stratum_final_cov": 0.9014,
+        "min_cell_cov": 0.8686,
+        "mean_shortlist_size": 192.62,
+        "pct_ambiguous": 52.64,
+        "singleton_rate": 47.36,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.1, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.1,
+        "marginal_cov": 0.9613,
+        "worst_stratum_final_cov": 0.9586,
+        "min_cell_cov": 0.9229,
+        "mean_shortlist_size": 266.62,
+        "pct_ambiguous": 75.41,
+        "singleton_rate": 24.59,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.05, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.05,
+        "marginal_cov": 0.9668,
+        "worst_stratum_final_cov": 0.9634,
+        "min_cell_cov": 0.9343,
+        "mean_shortlist_size": 277.3,
+        "pct_ambiguous": 78.61,
+        "singleton_rate": 21.39,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.012, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.012,
+        "marginal_cov": 0.9763,
+        "worst_stratum_final_cov": 0.9713,
+        "min_cell_cov": 0.9543,
+        "mean_shortlist_size": 294.83,
+        "pct_ambiguous": 83.78,
+        "singleton_rate": 16.22,
+        "n_cand": 350
+      }
+    ],
+    "ad": [
+      {
+        "label": "Nominal (gamma=1.00)",
+        "pac_enabled": false,
+        "tv_gamma": 1.0,
+        "pac_delta": null,
+        "marginal_cov": 0.897,
+        "worst_stratum_final_cov": 0.8843,
+        "min_cell_cov": 0.84,
+        "mean_shortlist_size": 225.92,
+        "pct_ambiguous": 61.97,
+        "singleton_rate": 38.03,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.95)",
+        "pac_enabled": false,
+        "tv_gamma": 0.95,
+        "pac_delta": null,
+        "marginal_cov": 0.8977,
+        "worst_stratum_final_cov": 0.8872,
+        "min_cell_cov": 0.8457,
+        "mean_shortlist_size": 226.62,
+        "pct_ambiguous": 62.2,
+        "singleton_rate": 37.8,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.85)",
+        "pac_enabled": false,
+        "tv_gamma": 0.85,
+        "pac_delta": null,
+        "marginal_cov": 0.8986,
+        "worst_stratum_final_cov": 0.8913,
+        "min_cell_cov": 0.8514,
+        "mean_shortlist_size": 227.89,
+        "pct_ambiguous": 62.6,
+        "singleton_rate": 37.4,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.80)",
+        "pac_enabled": false,
+        "tv_gamma": 0.8,
+        "pac_delta": null,
+        "marginal_cov": 0.8988,
+        "worst_stratum_final_cov": 0.8932,
+        "min_cell_cov": 0.8514,
+        "mean_shortlist_size": 228.28,
+        "pct_ambiguous": 62.72,
+        "singleton_rate": 37.28,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.75)",
+        "pac_enabled": false,
+        "tv_gamma": 0.75,
+        "pac_delta": null,
+        "marginal_cov": 0.8993,
+        "worst_stratum_final_cov": 0.8947,
+        "min_cell_cov": 0.8514,
+        "mean_shortlist_size": 228.89,
+        "pct_ambiguous": 62.9,
+        "singleton_rate": 37.1,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.1, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.1,
+        "marginal_cov": 0.9302,
+        "worst_stratum_final_cov": 0.9245,
+        "min_cell_cov": 0.8943,
+        "mean_shortlist_size": 261.81,
+        "pct_ambiguous": 73.18,
+        "singleton_rate": 26.82,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.05, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.05,
+        "marginal_cov": 0.9344,
+        "worst_stratum_final_cov": 0.9285,
+        "min_cell_cov": 0.8971,
+        "mean_shortlist_size": 266.44,
+        "pct_ambiguous": 74.6,
+        "singleton_rate": 25.4,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.012, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.012,
+        "marginal_cov": 0.9458,
+        "worst_stratum_final_cov": 0.9448,
+        "min_cell_cov": 0.9171,
+        "mean_shortlist_size": 277.88,
+        "pct_ambiguous": 78.17,
+        "singleton_rate": 21.83,
+        "n_cand": 350
+      }
+    ],
+    "cross_disease_mean": [
+      {
+        "label": "Nominal (gamma=1.00)",
+        "pac_enabled": false,
+        "tv_gamma": 1.0,
+        "pac_delta": null,
+        "marginal_cov": 0.9011,
+        "worst_stratum_final_cov": 0.8864,
+        "min_cell_cov": 0.8528,
+        "mean_shortlist_size": 205.39,
+        "pct_ambiguous": 56.08,
+        "singleton_rate": 43.92,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.95)",
+        "pac_enabled": false,
+        "tv_gamma": 0.95,
+        "pac_delta": null,
+        "marginal_cov": 0.9021,
+        "worst_stratum_final_cov": 0.8892,
+        "min_cell_cov": 0.8585,
+        "mean_shortlist_size": 206.53,
+        "pct_ambiguous": 56.43,
+        "singleton_rate": 43.57,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.85)",
+        "pac_enabled": false,
+        "tv_gamma": 0.85,
+        "pac_delta": null,
+        "marginal_cov": 0.904,
+        "worst_stratum_final_cov": 0.8927,
+        "min_cell_cov": 0.86,
+        "mean_shortlist_size": 208.55,
+        "pct_ambiguous": 57.08,
+        "singleton_rate": 42.92,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.80)",
+        "pac_enabled": false,
+        "tv_gamma": 0.8,
+        "pac_delta": null,
+        "marginal_cov": 0.9049,
+        "worst_stratum_final_cov": 0.897,
+        "min_cell_cov": 0.86,
+        "mean_shortlist_size": 209.71,
+        "pct_ambiguous": 57.45,
+        "singleton_rate": 42.55,
+        "n_cand": 350
+      },
+      {
+        "label": "Nominal (gamma=0.75)",
+        "pac_enabled": false,
+        "tv_gamma": 0.75,
+        "pac_delta": null,
+        "marginal_cov": 0.9056,
+        "worst_stratum_final_cov": 0.8981,
+        "min_cell_cov": 0.86,
+        "mean_shortlist_size": 210.75,
+        "pct_ambiguous": 57.77,
+        "singleton_rate": 42.23,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.1, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.1,
+        "marginal_cov": 0.9458,
+        "worst_stratum_final_cov": 0.9415,
+        "min_cell_cov": 0.9086,
+        "mean_shortlist_size": 264.22,
+        "pct_ambiguous": 74.3,
+        "singleton_rate": 25.7,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.05, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.05,
+        "marginal_cov": 0.9506,
+        "worst_stratum_final_cov": 0.946,
+        "min_cell_cov": 0.9157,
+        "mean_shortlist_size": 271.87,
+        "pct_ambiguous": 76.6,
+        "singleton_rate": 23.39,
+        "n_cand": 350
+      },
+      {
+        "label": "PAC (delta=0.012, gamma=0.80)",
+        "pac_enabled": true,
+        "tv_gamma": 0.8,
+        "pac_delta": 0.012,
+        "marginal_cov": 0.961,
+        "worst_stratum_final_cov": 0.9581,
+        "min_cell_cov": 0.9357,
+        "mean_shortlist_size": 286.36,
+        "pct_ambiguous": 80.97,
+        "singleton_rate": 19.02,
+        "n_cand": 350
+      }
+    ]
+  },
+  "witness_case_studies": {
+    "t2d": {
+      "disease": "T2D",
+      "total_events": 51,
+      "unique_genes": 39,
+      "recurrent_genes": [
+        "PDE1C",
+        "ABO",
+        "LPL",
+        "VIPR2"
+      ],
+      "recurrent_freq": "2/15 seeds",
+      "notable_flips": []
+    },
+    "ad": {
+      "disease": "AD-NS",
+      "total_events": 43,
+      "unique_genes": 30,
+      "recurrent_genes": [
+        "WNT10B",
+        "NDUFA12",
+        "TUFM"
+      ],
+      "recurrent_freq": "3/15 seeds",
+      "notable_flips": [
+        {
+          "gene": "BACE2",
+          "rank_before": 114,
+          "rank_after": 44,
+          "delta_score": 0.6069,
+          "acquired_tissue": "QTD000434_ROSMAP_DLPFC"
+        }
+      ]
+    },
+    "ibd": {
+      "disease": "Blind IBD",
+      "total_events": 82,
+      "unique_genes": 53,
+      "recurrent_genes": [
+        {
+          "gene": "CNR1",
+          "freq": "4/15 seeds",
+          "tissue": "QTD000834_IBDverse_Naive_B"
+        },
+        {
+          "gene": "CCL3L3",
+          "freq": "3/15 seeds",
+          "tissue": "QTD000826_IBDverse_CD8_TRM_TRGC2"
+        },
+        {
+          "gene": "PLD1",
+          "freq": "2/15 seeds",
+          "tissue": "IBDverse/immune"
+        },
+        {
+          "gene": "BST1",
+          "freq": "2/15 seeds",
+          "tissue": "IBDverse/immune"
+        },
+        {
+          "gene": "IFNLR1",
+          "freq": "2/15 seeds",
+          "tissue": "IBDverse/immune"
+        },
+        {
+          "gene": "EPHA1",
+          "freq": "2/15 seeds",
+          "tissue": "IBDverse/immune"
+        }
+      ],
+      "notable_flips": [
+        {
+          "gene": "WFS1",
+          "rank_before": 80,
+          "rank_after": 33,
+          "delta_score": 0.8259,
+          "acquired_tissue": "QTD000021_BLUEPRINT_monocyte"
+        },
+        {
+          "gene": "MYH11",
+          "rank_before": 49,
+          "rank_after": 108,
+          "delta_score": -0.7413,
+          "acquired_tissue": "QTD000836_IBDverse_Plasma_B_CD38int"
+        },
+        {
+          "gene": "PRKCA",
+          "rank_before": 17,
+          "rank_after": 44,
+          "delta_score": -0.655,
+          "acquired_tissue": "QTD000826_IBDverse_CD8_TRM_TRGC2"
+        }
+      ]
+    }
+  },
+  "ibd_overlay_manifest": {
+    "disease_id": "MONDO_0005265",
+    "study_id": "QTS000045",
+    "pmid": "42236949",
+    "temporal_split_mode": "ot_2609_ftp",
+    "ot_2612_data_version": "26.12",
+    "ot_total_genes": 8742,
+    "ot_clinical_2612": 270,
+    "ot_chembl_2612": 270,
+    "ot_gwas_cs_2612": 2254,
+    "ot_new_2612": 3101,
+    "eqtl_total_edges": 88843,
+    "eqtl_unique_genes": 12635,
+    "g0_tissue_count": 4,
+    "g0_edge_count": 40611,
+    "g0_tissues": [
+      "GTEx colon_sigmoid",
+      "GTEx colon_transverse",
+      "GTEx small_intestine",
+      "GTEx blood"
+    ],
+    "u0_tissue_count": 10,
+    "u0_edge_count": 48232,
+    "u0_tissues_description": "8 IBDverse QTS000045 single-cell types + BLUEPRINT monocyte + OneK1K CD14 Mono",
+    "overlap_eqtl_ot_genes": 4353,
+    "primekg_edges_removed": 825322,
+    "primekg_ibd_nodes_stripped": 28,
+    "primekg_2hop_drugs_stripped": 386,
+    "ibd_disease_edges_remaining": 0
+  }
+}
