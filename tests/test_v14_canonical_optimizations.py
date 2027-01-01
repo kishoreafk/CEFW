@@ -391,7 +391,7 @@ def test_cefw_canonical_uses_tau_cal_and_margin_from_yaml():
 
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
     assert ycfg["acquisition"]["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
-    assert ycfg["acquisition"]["canonical_include_margin"] is True
+    assert ycfg["acquisition"]["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
 
@@ -420,13 +420,13 @@ def test_v14_canonical_locked_yaml_contract():
     assert bs["structural_gbdt_causal_residual_cap"] == pytest.approx(0.85)
 
     wm = ycfg["world_model"]
-    assert wm["epochs"] == 40
+    assert wm["epochs"] == 30  # v22 trimmed det baseline 40 -> 30
     assert wm["loto_epochs"] == 20
     assert wm["decoupled_nonnull_outcome_head"] is True
     assert wm["nonnull_head_tissue_free"] is False
     assert wm["nonnull_intrinsic_only"] is False  # v15 uses mask_unseen_tissue_ego instead
     assert wm["mask_unseen_tissue_ego"] is True
-    assert wm["nonnull_zv_dropout"] == pytest.approx(0.15)
+    assert wm["nonnull_zv_dropout"] == pytest.approx(0.20)  # v22 increased 0.15 -> 0.20
     assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.0)
     assert wm["loto_nonnull_ece_weight"] == pytest.approx(0.75)
     assert wm["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
@@ -436,6 +436,6 @@ def test_v14_canonical_locked_yaml_contract():
 
     acq = ycfg["acquisition"]
     assert acq["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
-    assert acq["canonical_include_margin"] is True
+    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert acq["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert acq["canonical_topk_var_reduction"] is False

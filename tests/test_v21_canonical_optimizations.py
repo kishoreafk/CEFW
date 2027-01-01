@@ -422,12 +422,12 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert ycfg["conformal"]["alpha"] == pytest.approx(0.10)
     assert ycfg["conformal"]["tv_gamma"] == pytest.approx(0.80)
     assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.012)
-    assert ycfg["jepa_baseline"]["epochs"] == 20
-    assert ycfg["go_cbed_baseline"]["epochs"] == 20
+    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
 
     # Target 1: world_model & calibration settings
     wm = ycfg["world_model"]
-    assert wm["epochs"] == 40
+    assert wm["epochs"] == 30  # v22 trimmed det baseline 40 -> 30
     assert wm["ens_epochs"] == 50
     assert wm["loto_epochs"] == 20
     assert wm["outcome_unweighted_ce"] is True
@@ -437,8 +437,8 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert wm["loto_group_dro_eta"] == pytest.approx(0.0)
     assert wm["mask_unseen_tissue_ego"] is True
     assert wm["vrex_outcome_weight"] == pytest.approx(2.5)
-    assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.5)
-    assert wm["nonnull_tissue_std_weight"] == pytest.approx(0.20)
+    assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v22 reverted 2.5 -> 2.0
+    assert wm["nonnull_tissue_std_weight"] == pytest.approx(0.25)  # v22 reverted 0.20 -> 0.25
 
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]
@@ -446,14 +446,14 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert acq["canonical_shortlist_agree_weight"] == pytest.approx(3.0)
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
     assert acq["canonical_use_tau_cal"] is True
-    assert acq["canonical_include_margin"] is True
+    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert acq["canonical_unsigned_cross_gain"] is False
     assert acq["canonical_topk_var_reduction"] is False
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)
-    assert acq["canonical_temperature"] == pytest.approx(0.20)
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.72)
+    assert acq["canonical_temperature"] == pytest.approx(0.10)  # v22 tightened 0.20 -> 0.10
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.90)  # v22 increased 0.72 -> 0.90
 
     # LOTO wiring
     loto_src = inspect.getsource(fit_loto_ensemble_outcome_temp)
