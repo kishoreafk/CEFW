@@ -379,6 +379,9 @@ def run_locked_episode(
             canon_shortlist_agree_weight = float(
                 cfg["acquisition"].get("canonical_shortlist_agree_weight", 0.0)
             )
+            canon_shortlist_agree_misclass_focus = bool(
+                cfg["acquisition"].get("canonical_shortlist_agree_misclass_focus", False)
+            )
             canon_error_directed_weight = float(
                 cfg["acquisition"].get("canonical_error_directed_weight", 0.0)
             )
@@ -400,6 +403,7 @@ def run_locked_episode(
                 post_discrepancy_weight=canon_post_discrepancy_weight,
                 shortlist_agree_weight=canon_shortlist_agree_weight,
                 error_directed_weight=canon_error_directed_weight,
+                shortlist_agree_misclass_focus=canon_shortlist_agree_misclass_focus,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:

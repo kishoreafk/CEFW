@@ -335,17 +335,17 @@ def test_v18_canonical_locked_yaml_and_wiring():
     assert acq["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert acq["canonical_include_margin"] is True
     assert acq["canonical_topk_var_reduction"] is False
-    assert acq["canonical_exp_shift_weight"] == pytest.approx(0.05)  # v20 tightened 0.15 -> 0.05
+    assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)  # v21 removed undirected shift dilution
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)  # v19 replaced with shortlist_agree_weight
-    assert acq["canonical_temperature"] == pytest.approx(0.18)  # v20 sharpened 0.35 -> 0.18
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.80)  # v20 increased 0.65 -> 0.80
+    assert acq["canonical_temperature"] == pytest.approx(0.20)  # v21 tuned 0.18 -> 0.20
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.72)  # v21 tuned 0.80 -> 0.72
     # Shared baseline defaults remain intact
     assert acq["temperature"] == pytest.approx(0.5)
 
-    # v18/v19/v20 Target 2 config keys
+    # v18/v19/v20/v21 Target 2 config keys
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v20 balanced 2.0 with std_weight=0.25
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v21 tuned 2.0 -> 2.5 with std_weight=0.20
     assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(0.0)
     assert ycfg["world_model"]["loto_decoupled_fold_agg"] == "median"
 
