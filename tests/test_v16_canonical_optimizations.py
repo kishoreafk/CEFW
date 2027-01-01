@@ -505,9 +505,9 @@ def test_v16_canonical_locked_yaml_and_runner_wiring():
 
     # v16/v17 Gap 1 & Gap 2 config keys
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
-    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is True
+    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v19 increased 1.5 -> 2.5 with std_weight=0.05
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v20 balanced 2.0 with std_weight=0.25
 
     # Runner wiring
     ep_src = inspect.getsource(rcl.run_locked_episode)

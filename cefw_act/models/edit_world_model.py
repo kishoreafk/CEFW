@@ -1244,6 +1244,7 @@ def train_cefw_world_model(
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
+    outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     use_amp = bool(cfg.get("use_amp", True))
@@ -1273,7 +1274,11 @@ def train_cefw_world_model(
     tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
-    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    ce_weights = (
+        torch.ones(3, device=device, dtype=torch.float32)
+        if outcome_unweighted_ce
+        else (counts.sum() / (3.0 * counts)).to(device)
+    )
     prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     n_cls = cls_xv.shape[0]
@@ -2602,6 +2607,7 @@ def _train_prob_member(
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
+    outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
@@ -2634,7 +2640,11 @@ def _train_prob_member(
     tr_delta = torch.from_numpy(train_data["tr_delta_eta"]).to(device)
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
-    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    ce_weights = (
+        torch.ones(3, device=device, dtype=torch.float32)
+        if outcome_unweighted_ce
+        else (counts.sum() / (3.0 * counts)).to(device)
+    )
     prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     # Mild bootstrap subsample (85%) per member for healthy epistemic diversity
@@ -2841,6 +2851,7 @@ def train_cefw_ensemble(
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
+    outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     wm_ema_decay = float(cfg.get("wm_ema_decay", 0.0))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     calibrate_delta_scale = bool(cfg.get("calibrate_delta_scale", False))
@@ -2894,7 +2905,11 @@ def train_cefw_ensemble(
     val_nn_mask = val_data["tr_outcome"] != 0
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
-    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    ce_weights = (
+        torch.ones(3, device=device, dtype=torch.float32)
+        if outcome_unweighted_ce
+        else (counts.sum() / (3.0 * counts)).to(device)
+    )
     prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     # Per-member 85% bootstrap subsampling for epistemic diversity

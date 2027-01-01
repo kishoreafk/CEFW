@@ -468,7 +468,7 @@ def test_v15_canonical_locked_yaml_and_runner_wiring():
     # 1. AUSSC J@50
     assert ycfg["acquisition"]["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
     assert ycfg["acquisition"]["canonical_include_margin"] is True
-    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is True
+    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
 
     # 2. Cross-Disease U0 Outcome ECE

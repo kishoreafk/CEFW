@@ -1139,6 +1139,7 @@ def _train_loto_fold_ensemble_vmap(
     tissue_coral_weight = float(fold_cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(fold_cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(fold_cfg.get("nonnull_tissue_std_weight", 0.5))
+    outcome_unweighted_ce = bool(fold_cfg.get("outcome_unweighted_ce", False))
     faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
@@ -1190,7 +1191,11 @@ def _train_loto_fold_ensemble_vmap(
     val_nn_mask = fold_inner_val["tr_outcome"] != 0
 
     counts = torch.bincount(cls_y, minlength=3).float().clamp(min=1.0)
-    ce_weights = (counts.sum() / (3.0 * counts)).to(device)
+    ce_weights = (
+        torch.ones(3, device=device, dtype=torch.float32)
+        if outcome_unweighted_ce
+        else (counts.sum() / (3.0 * counts)).to(device)
+    )
     prior_probs = (counts / counts.sum().clamp(min=1.0)).to(device)
 
     n_cls = cls_xv.shape[0]
