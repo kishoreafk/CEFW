@@ -454,9 +454,10 @@ def test_v10_canonical_locked_yaml_contract():
     assert ycfg["world_model"]["beta_nll"] == pytest.approx(0.3)
     assert ycfg["world_model"]["use_cosine_outcome_head"] is True
     assert ycfg["world_model"]["calibrate_delta_scale"] is True
-    # New v10 optimizations (v11 replaces GBDT with SmoothLinearSIGNScorer and tunes ens_epochs/patience)
+    # New v10 optimizations (v12 uses causal-invariant StructuralGBDTScorer)
     assert ycfg["base_scorer"]["use_gbdt_sign_scorer"] is False
-    assert ycfg["base_scorer"]["use_smooth_linear_sign_scorer"] is True
+    assert ycfg["base_scorer"]["use_smooth_linear_sign_scorer"] is False
+    assert ycfg["base_scorer"]["use_structural_gbdt_scorer"] is True
     assert ycfg["world_model"]["outcome_zu_dropout"] == pytest.approx(0.35)
     assert ycfg["world_model"]["outcome_zu_mixup_alpha"] == pytest.approx(0.30)
     assert ycfg["world_model"]["vrex_outcome_weight"] == pytest.approx(2.5)

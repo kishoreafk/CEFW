@@ -51,7 +51,8 @@ base_scorer:
   sign_mlp_weight_decay: 0.05
   sign_mlp_dropout: 0.35
   use_gbdt_sign_scorer: false
-  use_smooth_linear_sign_scorer: true
+  use_smooth_linear_sign_scorer: false
+  use_structural_gbdt_scorer: true
   calibrate_family_temperatures: true
 
 world_model:
@@ -81,6 +82,7 @@ world_model:
   weighted_ensemble_members: true
   use_cosine_outcome_head: true
   decoupled_nonnull_outcome_head: true
+  nonnull_head_tissue_free: true
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
@@ -117,7 +119,7 @@ conformal:
   use_mondrian_tv: true
   mvcp_eta: 0.08
   adaptive_density_ratio: true
-  pac_delta: 0.025
+  pac_delta: 0.015
   top_k_pool: 400
 
 acquisition:

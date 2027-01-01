@@ -375,4 +375,4 @@ def test_pac_delta_0025_tightens_coverage_and_v6_yaml_contract():
     assert cfg["world_model"]["loto_nonnull_brier_weight"] > 0.0
     assert cfg["world_model"]["ens_epochs"] >= 60
     assert cfg["world_model"]["ens_early_stopping_patience"] > 0
-    assert cfg["conformal"]["pac_delta"] == pytest.approx(0.025)
+    assert cfg["conformal"]["pac_delta"] == pytest.approx(0.015)

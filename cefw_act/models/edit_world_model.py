@@ -667,6 +667,7 @@ class CEFWWorldModel(nn.Module):
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
+        nonnull_head_tissue_free: bool = False,
     ):
         super().__init__()
         self.ego_dim = ego_dim
@@ -679,6 +680,7 @@ class CEFWWorldModel(nn.Module):
         self.outcome_zu_dropout = float(outcome_zu_dropout)
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
         self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
+        self.nonnull_head_tissue_free = bool(nonnull_head_tissue_free)
 
         # 2-hop ego encoder E_phi (low dropout preserves crisp single-edge delta_z!)
         enc_drop = 0.05
@@ -710,10 +712,15 @@ class CEFWWorldModel(nn.Module):
         cls_in = bil_rank * 2 + 3 + 16 + 8 + embed_dim
         cls_in_pad = align_dim_8(cls_in)
         if self.decoupled_nonnull_outcome_head:
-            # Tissue-invariant Non-Null Head: takes ONLY [z_v, r_e, a_e, LayerNorm(s_feats)] (NO b_prod / |b_prod|)
-            nn_in = embed_dim + 16 + 8 + 3
+            if self.nonnull_head_tissue_free:
+                # Strictly tissue-free Non-Null Head: takes ONLY [z_v, r_e, a_e] (zero dependence on z_u / s_feats)
+                nn_in = embed_dim + 16 + 8
+                self.nonnull_s_norm: Optional[nn.Module] = None
+            else:
+                # Tissue-invariant Non-Null Head: takes ONLY [z_v, r_e, a_e, LayerNorm(s_feats)] (NO b_prod / |b_prod|)
+                nn_in = embed_dim + 16 + 8 + 3
+                self.nonnull_s_norm = nn.LayerNorm(3)
             nn_in_pad = align_dim_8(nn_in)
-            self.nonnull_s_norm: Optional[nn.Module] = nn.LayerNorm(3)
             self.nonnull_head: Optional[PaddedSequential] = PaddedSequential(
                 nn_in,
                 nn.LayerNorm(nn_in),
@@ -860,9 +867,13 @@ class CEFWWorldModel(nn.Module):
         return_hidden: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Factorized tissue-invariant non-null + sign recombination into 3-class log-probs [neg, null, pos]."""
-        assert self.nonnull_s_norm is not None and self.nonnull_head is not None and self.sign_head is not None
-        s_norm = self.nonnull_s_norm(s_feats.to(z_v.dtype))
-        nn_feat = torch.cat([z_v, r_e, a_e, s_norm], dim=-1)
+        assert self.nonnull_head is not None and self.sign_head is not None
+        if self.nonnull_head_tissue_free:
+            nn_feat = torch.cat([z_v, r_e, a_e], dim=-1)
+        else:
+            assert self.nonnull_s_norm is not None
+            s_norm = self.nonnull_s_norm(s_feats.to(z_v.dtype))
+            nn_feat = torch.cat([z_v, r_e, a_e, s_norm], dim=-1)
         logit_nn = self.nonnull_head(nn_feat).squeeze(-1)
 
         sign_feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
@@ -1239,11 +1250,11 @@ def train_cefw_world_model(
     zv_tr_all = zv_tr_all.float()
     zu_tr_all = zu_tr_all.float()
     if model.decoupled_nonnull_outcome_head:
-        assert model.nonnull_s_norm is not None and model.nonnull_head is not None and model.sign_head is not None
+        assert model.nonnull_head is not None and model.sign_head is not None
         head_params = (
             list(model.bil_v.parameters())
             + list(model.bil_u.parameters())
-            + list(model.nonnull_s_norm.parameters())
+            + (list(model.nonnull_s_norm.parameters()) if model.nonnull_s_norm is not None else [])
             + list(model.nonnull_head.parameters())
             + list(model.sign_head.parameters())
         )
@@ -1638,6 +1649,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
+        nonnull_head_tissue_free: bool = False,
     ):
         super().__init__(
             ego_dim=ego_dim,
@@ -1652,6 +1664,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             outcome_zu_dropout=outcome_zu_dropout,
             outcome_zu_mixup_alpha=outcome_zu_mixup_alpha,
             decoupled_nonnull_outcome_head=decoupled_nonnull_outcome_head,
+            nonnull_head_tissue_free=nonnull_head_tissue_free,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
@@ -1966,6 +1979,7 @@ class CEFWProbabilisticEnsemble:
         outcome_zu_dropout: float = 0.0,
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
+        nonnull_head_tissue_free: bool = False,
     ):
         self.ego_dim = ego_dim
         self.embed_dim = embed_dim
@@ -1978,6 +1992,7 @@ class CEFWProbabilisticEnsemble:
         self.outcome_zu_dropout = float(outcome_zu_dropout)
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
         self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
+        self.nonnull_head_tissue_free = bool(nonnull_head_tissue_free)
         self.members = [
             CEFWProbabilisticMember(
                 ego_dim=ego_dim,
@@ -1992,6 +2007,7 @@ class CEFWProbabilisticEnsemble:
                 outcome_zu_dropout=self.outcome_zu_dropout,
                 outcome_zu_mixup_alpha=self.outcome_zu_mixup_alpha,
                 decoupled_nonnull_outcome_head=self.decoupled_nonnull_outcome_head,
+                nonnull_head_tissue_free=self.nonnull_head_tissue_free,
             )
             for _ in range(num_members)
         ]
@@ -2957,11 +2973,13 @@ def train_loto_outcome_folds(
     max_tr_len = 0
 
     decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
+    nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
     for fi, tr_idx, _ in fold_specs:
         torch.manual_seed(seed + 3001 + fi)
         m = CEFWProbabilisticMember(
             ego_dim=ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
             decoupled_nonnull_outcome_head=decoupled_nonnull,
+            nonnull_head_tissue_free=nonnull_tissue_free,
         ).to(device)
         obs_r_f, obs_a_f = compute_observed_support(
             all_rel[tr_idx], all_anc[tr_idx], num_rel_types=m.num_rel_types, num_ancestries=m.num_ancestries
