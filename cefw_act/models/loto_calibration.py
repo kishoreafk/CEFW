@@ -886,6 +886,7 @@ def fit_decoupled_loto_calibration(
     b_bounds: Tuple[float, float] = (-1.5, 1.5),
     group_dro_eta: float = 2.0,
     fold_agg: str = "auto",
+    eb_shrink_b: bool = False,
 ) -> Tuple[Dict[str, float], dict]:
     """Fit decoupled factorized LOTO calibration (T_nn, b_nn, T_sign) strictly on G_0 OOF logits.
 
@@ -896,13 +897,26 @@ def fit_decoupled_loto_calibration(
         when `group_dro_eta > 0`, else pooled tissue-balanced objective.
       - `fold_agg="median"`: independently fits `(log_T_nn^(f), b_nn^(f))` per held-out tissue
         fold `f` (when >= 2 folds) and aggregates via coordinate-wise median for outlier immunity.
+      - `eb_shrink_b=True` (when `fold_agg="median"` and >= 2 folds): applies positive-part
+        James-Stein / Empirical-Bayes shrinkage to `b_nn` toward `0.0` using inter-fold variance
+        (full variance on sign disagreement across tissues, standard error squared otherwise),
+        followed by a strict G_0 LOTO OOF non-degradation gate reverting to identity if OOF
+        objective does not improve.
     Optimizes T_sign independently on non-null LOTO OOF sign NLL within t_sign_bounds.
     """
     if fold_agg not in ("auto", "median"):
         raise ValueError(f"Unsupported fold_agg={fold_agg!r}; expected 'auto' or 'median'")
     default_cal = {"T_nn": 1.0, "b_nn": 0.0, "T_sign": 1.0}
     if len(y_idx) == 0:
-        return default_cal, {"obj_before": None, "obj_after": None, "tissue_balanced": False, "fold_agg": fold_agg}
+        return default_cal, {
+            "obj_before": None,
+            "obj_after": None,
+            "tissue_balanced": False,
+            "fold_agg": fold_agg,
+            "eb_shrink_b": bool(eb_shrink_b),
+            "eb_shrink_b_factor": None,
+            "oof_gate_reverted": False,
+        }
 
     lm = np.asarray(logits_members, dtype=np.float64)
     if lm.ndim == 2:
@@ -991,6 +1005,8 @@ def fit_decoupled_loto_calibration(
         np.array([float(np.clip(np.log(1.5), log_t_nn_lo, log_t_nn_hi)), init_b_nn], dtype=np.float64),
     )
 
+    eb_shrink_b_factor: Optional[float] = None
+    oof_gate_reverted = False
     if fold_agg == "median" and fold_masks is not None and len(fold_masks) >= 2:
         fold_log_ts: List[float] = []
         fold_bs: List[float] = []
@@ -1030,6 +1046,19 @@ def fit_decoupled_loto_calibration(
 
         best_lt_nn = float(np.clip(float(np.median(fold_log_ts)), log_t_nn_lo, log_t_nn_hi))
         best_b_nn = float(np.clip(float(np.median(fold_bs)), b_lo, b_hi))
+        if eb_shrink_b and len(fold_bs) >= 2:
+            var_b = float(np.var(fold_bs, ddof=1))
+            if min(fold_bs) < 0.0 < max(fold_bs):
+                noise_b = var_b
+            else:
+                noise_b = var_b / float(len(fold_bs))
+            shrink_b = max(0.0, 1.0 - noise_b / max(best_b_nn * best_b_nn + noise_b, 1e-8))
+            eb_shrink_b_factor = round(float(shrink_b), 6)
+            best_b_nn = float(np.clip(best_b_nn * shrink_b, b_lo, b_hi))
+            if _eval_nn_obj(best_lt_nn, best_b_nn, include_reg=False) >= obj_before:
+                best_lt_nn = init_lt_nn
+                best_b_nn = init_b_nn
+                oof_gate_reverted = True
     else:
         for x0 in init_starts:
             res_nn = minimize(
@@ -1101,6 +1130,9 @@ def fit_decoupled_loto_calibration(
         "l2_reg": eff_l2,
         "group_dro_eta": eff_group_dro_eta,
         "fold_agg": fold_agg,
+        "eb_shrink_b": bool(eb_shrink_b),
+        "eb_shrink_b_factor": eb_shrink_b_factor,
+        "oof_gate_reverted": oof_gate_reverted,
         "t_nn_bounds": [t_nn_lo, t_nn_hi],
         "t_sign_bounds": [t_sign_lo, t_sign_hi],
         "decoupled_cal": decoupled_cal,
@@ -1410,6 +1442,7 @@ def fit_loto_ensemble_outcome_temp(
     nonnull_ece_weight: Optional[float] = None,
     decoupled_calibration: Optional[bool] = None,
     decoupled_fold_agg: Optional[str] = None,
+    decoupled_eb_shrink: Optional[bool] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -1489,6 +1522,11 @@ def fit_loto_ensemble_outcome_temp(
         str(wm_cfg.get("loto_decoupled_fold_agg", "auto"))
         if decoupled_fold_agg is None
         else str(decoupled_fold_agg)
+    )
+    eff_decoupled_eb_shrink = (
+        bool(wm_cfg.get("loto_decoupled_eb_shrink", False))
+        if decoupled_eb_shrink is None
+        else bool(decoupled_eb_shrink)
     )
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
@@ -1672,6 +1710,7 @@ def fit_loto_ensemble_outcome_temp(
             l2_reg=eff_bias_l2,
             group_dro_eta=eff_group_dro_eta,
             fold_agg=eff_decoupled_fold_agg,
+            eb_shrink_b=eff_decoupled_eb_shrink,
         )
         t_opt = float(decoupled_cal["T_nn"])
         logit_bias = None
@@ -1737,6 +1776,7 @@ def fit_loto_ensemble_outcome_temp(
                 l2_reg=eff_bias_l2,
                 group_dro_eta=eff_group_dro_eta,
                 fold_agg=eff_decoupled_fold_agg,
+                eb_shrink_b=eff_decoupled_eb_shrink,
             )
             t_m16 = float(m16_decoupled_cal["T_nn"])
             m16_after = compute_3class_cal_metrics(
