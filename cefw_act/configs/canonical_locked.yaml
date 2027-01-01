@@ -63,7 +63,7 @@ world_model:
   lr: 0.0025
   weight_decay: 0.001
   epochs: 40
-  ens_epochs: 60
+  ens_epochs: 50
   ens_batch_size: 384
   ens_eval_every: 5
   ens_early_stopping_patience: 15
@@ -86,7 +86,8 @@ world_model:
   use_cosine_outcome_head: true
   decoupled_nonnull_outcome_head: true
   nonnull_head_tissue_free: false
-  nonnull_intrinsic_only: true
+  nonnull_intrinsic_only: false
+  mask_unseen_tissue_ego: true
   nonnull_zv_dropout: 0.15
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
@@ -108,12 +109,12 @@ jepa_baseline:
   hidden_dim: 128
   lr: 0.002
   ema_momentum: 0.996
-  epochs: 25
+  epochs: 20
   batch_size: 256
 
 go_cbed_baseline:
   lr: 0.003
-  epochs: 30
+  epochs: 20
   beta_kl: 0.05
 
 conformal:
@@ -133,5 +134,6 @@ acquisition:
   eps_greedy: 0.05
   temperature: 0.5
   stability_top_k: 50
-  canonical_use_tau_cal: true
+  canonical_use_tau_cal: false
   canonical_include_margin: true
+  canonical_unsigned_cross_gain: true
