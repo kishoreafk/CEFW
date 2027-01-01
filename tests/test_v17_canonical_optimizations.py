@@ -420,8 +420,8 @@ def test_v17_canonical_locked_yaml_and_runner_wiring():
 
     # Preserved epoch budgets & mask_unseen_tissue_ego
     assert ycfg["world_model"]["ens_epochs"] == 50
-    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35  # peer-review remediation restored matched budget
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30  # peer-review remediation restored matched budget
     assert ycfg["world_model"]["mask_unseen_tissue_ego"] is True
 
     # v17/v18 Target 1 config keys

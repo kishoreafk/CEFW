@@ -288,7 +288,7 @@ def test_canonical_locked_yaml_first_cli_defaults():
     eff, overrides = resolve_canonical_config(cfg, args_default)
     assert eff["loto_epochs"] == cfg["world_model"]["loto_epochs"] == 20
     assert eff["tv_gamma"] == pytest.approx(0.80)
-    assert eff["go_epochs"] == cfg["go_cbed_baseline"]["epochs"] == 15
+    assert eff["go_epochs"] == cfg["go_cbed_baseline"]["epochs"] == 30
     assert overrides == {}
 
     # Explicit flags override YAML values and are recorded in overrides

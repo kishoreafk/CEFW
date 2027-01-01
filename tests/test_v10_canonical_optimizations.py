@@ -466,4 +466,4 @@ def test_v10_canonical_locked_yaml_contract():
     assert ycfg["world_model"]["ens_early_stopping_patience"] == 15
     assert ycfg["world_model"]["loto_epochs"] == 20
     assert ycfg["world_model"]["epochs"] == 30  # v22 trimmed det baseline 40 -> 30
-    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35  # peer-review remediation restored matched budget

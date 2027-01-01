@@ -1,23 +1,51 @@
 # CEFW Results & Architecture History
 
+> **Evaluation Integrity Notice**: **Iterative T2D/AD-NS hyperparameter tuning has been halted** to prevent adaptive meta-overfitting on the locked benchmark datasets. Active engineering on `kishoreafk/CEFW` is now focused strictly on **peer-review evaluation integrity** (matched baseline epoch budgets, scale-normalized `delta_nrmse`, uncapped vs. capped diagnostics via `--disable-causal-caps`, standalone CEFW runtime reporting, and full 6-policy reporting).
+
 This document maintains a verified, chronological engineering and ML record for **`kishoreafk/CEFW`** across Stage 1/2 verification gates and the locked 15-seed cross-disease Canonical Benchmark (**Type 2 Diabetes [T2D]** and **Alzheimer's Disease / Neurodegeneration [AD-NS]**) on Kaggle Dual-T4 GPUs (`2× NVIDIA T4`).
 
 All benchmark metrics below are grounded strictly in verified repository commits/PRs (`git log`) and verified Kaggle Dual-T4 runs.
 
 ---
 
-## 1. Live Progress & Current Status
+## 1. Peer-Review Audit & Remediation
 
-- **Latest Verified Benchmark**: **v24** (`e005cd7`, PR #67) — **4 / 6 PASS** on Kaggle Dual-T4.
-  - **Conformal Coverage**: **`0.9143`** (`>= 0.90`, **PASS**; T2D `0.9543`, AD-NS `0.9143`; all-time best `0.9257` in v23).
-  - **Base Scorer Val AUROC**: **`0.7002`** (`>= 0.70`, **PASS**; T2D `0.7400`, AD-NS `0.6603`; locked since v15).
-  - **World-Model $\Delta\eta$ RMSE**: **`0.0544`** (`<= 0.08`, **PASS**; T2D `0.0673`, AD-NS `0.0416`; all-time best `0.0541` in v17/v18).
-  - **Dual-T4 Mean Runtime**: **`1110.50s`** (`<= 1200s`, **PASS**; T2D `1266.52s`, AD-NS `954.47s`; `-44.12s` vs v23).
-  - **Cross-Disease $U_0$ Outcome ECE**: `0.0575` (`<= 0.05`; `-0.0109` vs v23 `0.0684`; T2D `0.0439`, AD-NS `0.0711`; gap `+0.0075` from `<= 0.05`). **All-time best is `0.0521` in v22** (T2D `0.0366`, AD-NS `0.0676`).
-  - **Canonical AUSSC J@50**: `0.8889` (`>= 0.90`; `-0.0056` vs v23 `0.8945`; T2D `0.7927`, AD-NS `0.9850`; gap `-0.0111` from `>= 0.90`). **Post-v10 best is `0.8945` in v23** (T2D `0.8022`, AD-NS `0.9868`).
-- **Active Iteration**: **v25** (in progress) — targets **6 / 6 PASS** while strictly preserving all 4 passing metrics (`base_scorer`, `conformal`, `delta_head`, and epoch budgets untouched):
-  - **Target 1 (`U_0` Outcome ECE `0.0521 -> <= 0.05`)**: Reverts `nonnull_logit_l2: 0.02 -> 0.0` (`nonnull_logit_l2_centered: false`) to restore v22's `0.0521` raw model foundation, retains centered LOTO temperature scaling (`loto_decoupled_center_temp: true`), and adds `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) with a sharpening L-BFGS-B start (`log(0.75)`) so underconfident AD-NS predictions can sharpen (`T_nn < 1.0`) rather than pinning at the `T_nn >= 1.0` floor.
-  - **Target 2 (`AUSSC J@50 0.8945 -> >= 0.90`)**: Restores v23's `0.8945` posterior-$\tau$ E-CSC core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic diversity & temperature curve (`canonical_diversity_rho: 0.55`, `canonical_temperature: 0.22`).
+Following scientific peer review, four evaluation-integrity gaps were identified and remediated without modifying any locked CEFW hyperparameters or relaxing zero-leakage guarantees:
+
+1. **Matched Neural Baseline Epoch Budgets & Separate Standalone CEFW Runtime**:
+   - PR #65 trimmed `jepa_baseline.epochs` and `go_cbed_baseline.epochs` to `15` to reduce combined 10-policy runtime, which dropped EMA-JEPA R@10 (`0.4649 -> 0.3833` on T2D; `0.7120 -> 0.6353` on AD-NS) and artificially inflated `ΔR@10 vs. EMA-JEPA`.
+   - `cefw_act/configs/canonical_locked.yaml` now restores matched budgets (`jepa_baseline.epochs: 35`, `go_cbed_baseline.epochs: 30`, both `>= world_model.epochs: 30`).
+   - `run_canonical_locked.py` now records per-stage wall-clock timings (`base_scorer_sec`, `loto_sec`, `cefw_wm_sec`, `jepa_train_sec`, `go_cbed_train_sec`, `u0_audit_sec`, `policy_episode_sec`, `cefw_standalone_seed_sec`, `total_seed_sec`) and top-level `timing_breakdown.cefw_standalone_elapsed_sec` so standalone CEFW runtime is reported separately from total 10-policy benchmark runtime (`elapsed_sec`).
+2. **Causal-Cap Round-0 Saturation Audit, Scale-Normalized `delta_nrmse`, & `--disable-causal-caps`**:
+   - Bounding causal readouts in v15 raised Round-0 `J@50` (`0.5567 -> 0.7711` on T2D; `0.8783 -> 0.9414` on AD-NS) and contracted the scale of counterfactual shifts `std(Δη_true)`, making raw `delta_rmse` non-comparable between uncapped (v10) and capped (v15+) scorers.
+   - `evaluate_cefw_world_model` and `evaluate_cefw_ensemble` now return `delta_true_std = std(Δη_true)` and `delta_nrmse = delta_rmse / std(Δη_true)`.
+   - `run_canonical_locked.py` adds `--disable-causal-caps` (zeroing `structural_gbdt_causal_residual_cap` and `sign_mlp_causal_logit_cap`, logging the override in `[CLI OVERRIDES]`, and recording `"causal_caps_disabled"` in output JSON) for reproducible capped vs. uncapped ablations without editing YAML files.
+3. **Halting Iterative T2D/AD-NS Hyperparameter Tuning**:
+   - No further hyperparameter tuning is performed against T2D or AD-NS; `base_scorer`, `world_model`, `conformal`, and `acquisition` remain locked as-is.
+4. **Full 6-Policy & Conformal Efficiency Reporting**:
+   - `summarize_canonical_run(per_seed, policies, elapsed_sec)` now attaches top-level `"summary"` to canonical output JSONs with `round0_jaccard50_mean/std`, `wm_audit_summary` (`ens_delta_rmse`, `ens_delta_true_std`, `ens_delta_nrmse`, `ens_recall_at_10`, `jepa_recall_at_10`, `delta_r10_vs_jepa`), full 6-policy `policy_summary` (`AUSSC J@50`, `Final J@50`, `t50W`, `SL Size`, coverage), and `paired_cefw_vs_entropy` (`mean_diff`, paired `t_pvalue`, `wilcoxon_pvalue`, `wins/ties/losses`).
+
+---
+
+## 1.5 Verified 15-Seed Dual-T4 Full 6-Policy Comparison Tables
+
+### Type 2 Diabetes (T2D) — 15-Seed Dual-T4
+
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.5567` | `0.2805` | `+0.3965` | `0.5560` *(t50W `3.07`, SL `279.5`)* | `0.5675` *(t50W `5.40`, SL `284.3`)* | `0.5556` *(t50W `3.53`, SL `278.5`)* | `0.5658` *(t50W `0.67`, SL `279.1`)* | `0.5540` *(t50W `3.93`, SL `279.9`)* | **`0.6345`** / `0.7678` *(t50W `9.93`, SL `286.3`)* | **`+0.0670`**, `p=0.0011`, `13/0/2` |
+| **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.7711` | `0.0666` | `+0.4529` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7784`** / `0.8705` *(t50W `7.00`, SL `293.8`)* | **`+0.0269`**, `p=0.027`, `10/0/5` |
+| **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.7711` | `0.0671` | `+0.4553` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7963`** / `0.8557` *(t50W `3.80`, SL `293.4`)* | **`+0.0448`**, `p=0.00011`, `14/0/1` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.7711` | `0.0673` | `+0.5436` *(inflated by 15-ep JEPA cut)* | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7697` | `0.7574` | **`0.7927`** / `0.7991` *(t50W `2.13`, SL `296.7`)* | **`+0.0412`**, `p=3.1e-5`, `13/1/1` |
+
+### Alzheimer's Disease / Neurodegeneration (AD-NS) — 15-Seed Dual-T4
+
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.8783` | `0.0788` | `+0.2210` | `0.8955` *(t50W `2.07`, SL `283.0`)* | `0.9330` *(t50W `2.87`, SL `284.9`)* | `0.9231` *(t50W `2.33`, SL `284.0`)* | `0.9008` *(t50W `2.53`, SL `282.2`)* | `0.9025` *(t50W `1.27`, SL `283.1`)* | **`0.9603`** / `0.9895` *(t50W `3.07`, SL `283.6`)* | **`+0.0273`**, `p=0.0035`, `13/0/2` |
+| **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.9414` | `0.0419` | `+0.2802` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9525` | `0.9542` | **`0.9855`** / `0.9974` *(t50W `2.93`, SL `278.1`)* | **`+0.0154`**, `p=0.0026`, `11/4/0` |
+| **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.9414` | `0.0415` | `+0.2810` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9542` | **`0.9854`** / `1.0000` *(t50W `2.73`, SL `279.2`)* | **`+0.0154`**, `p=0.0104`, `10/3/2` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.9414` | `0.0416` | `+0.3575` *(inflated by 15-ep JEPA cut)* | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9531` | **`0.9850`** / `1.0000` *(t50W `2.93`, SL `278.8`)* | **`+0.0150`**, `p=0.0058`, `11/3/1` |
 
 ---
 
@@ -116,5 +144,5 @@ Every model, calibration, and acquisition step enforces **100% zero data leakage
 
 - **Multi-GPU Seed Parallelism (`--num-gpus 2`)**: All 12 canonical/benchmark runners shard seeds across dual T4 GPUs using deterministic `spawn` workers (`seed_worker_rng`, `PYTHONHASHSEED=0`, `torch.use_deterministic_algorithms(True, warn_only=True)`).
 - **Vectorized `torch.func.vmap` Training & LOTO**: Both the 5-member serving ensemble (`train_cefw_ensemble`) and per-fold LOTO ensembles (`_train_loto_fold_ensemble_vmap`) stack member parameters and execute forward/backward passes in a single `vmap(..., randomness="different")` call with FP32-safe losses (`_nonnull_logit_l2_penalty`, `beta_nll_loss`, `compute_vicreg_reg`) and AMP autocast.
-- **Runtime Budget Control (`1469s -> 1108s–1154s <= 1200s` PASS)**: Combining `vmap` LOTO with calibrated epoch budgets (`world_model.epochs: 30`, `ens_epochs: 50`, `loto_epochs: 20`) and non-canonical baseline trims (`jepa_baseline.epochs: 15`, `go_cbed_baseline.epochs: 15`, PR #65) brought mean Dual-T4 runtime comfortably below the `1200s` gate (`1108.68s` in v22; `1154.62s` in v23).
+- **Runtime Budget Control & Standalone CEFW Accounting**: Combining `vmap` LOTO with calibrated epoch budgets (`world_model.epochs: 30`, `ens_epochs: 50`, `loto_epochs: 20`) reduced total Dual-T4 runtime substantially; PR #65's subsequent baseline trims (`jepa_baseline.epochs: 15`, `go_cbed_baseline.epochs: 15`) have been **reverted** to matched budgets (`35` / `30`) in the Peer-Review Remediation PR, with `timing_breakdown.cefw_standalone_elapsed_sec` now separating standalone CEFW runtime from the combined 10-policy runtime (`elapsed_sec`).
 - **Automated CI & Kaggle Benchmarking (PR #43–#44)**: GitHub Actions runs syntax, full unit/integration tests, and `-O` leakage guards on every PR, and automatically triggers the Kaggle Dual-T4 15-seed T2D and AD-NS benchmark notebooks after `main` CI succeeds.

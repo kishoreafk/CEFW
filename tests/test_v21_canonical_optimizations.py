@@ -422,8 +422,8 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert ycfg["conformal"]["alpha"] == pytest.approx(0.10)
     assert ycfg["conformal"]["tv_gamma"] == pytest.approx(0.80)
     assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.012)
-    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35  # peer-review remediation restored matched budget
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30  # peer-review remediation restored matched budget
 
     # Target 1: world_model & calibration settings
     wm = ycfg["world_model"]
