@@ -47,10 +47,11 @@ from cefw_act.data.proxy_replay_v4 import (
 )
 from cefw_act.data.split_transforms import (
     aggregate_train_only_node_features,
+    apply_threshold,
     cap_primekg_context_edges,
-    fit_apply_quantile_threshold,
     fit_apply_zscore,
     fit_inductive_gtex_features,
+    fit_quantile_threshold,
     split_gene_indices,
 )
 from cefw_act.data.split_verifier import (
@@ -413,6 +414,25 @@ def build_ibd_masked_ego_proxy(
     return MaskedEgoCacheProxy(ego_cache, sorted(expanded))
 
 
+def _fit_nondegenerate_binary_threshold(
+    scores: np.ndarray,
+    tr_fit: np.ndarray,
+    q: float = 0.65,
+) -> Tuple[np.ndarray, float]:
+    """Fit a train-only quantile threshold on `scores[tr_fit]` with a non-degenerate zero guard.
+
+    When `>= q` of `tr_fit` genes have `scores == 0.0`, the fitted quantile threshold is `<= 0.0`,
+    which would cause `scores >= 0.0` to label 100% of non-negative genes as class `1`.
+    In that case, switch to strict `>` at `0.0` so zeros remain class `0` and positive scores
+    are class `1`.
+    """
+    arr = np.asarray(scores)
+    thr = fit_quantile_threshold(arr, tr_fit, float(q))
+    if thr <= 0.0:
+        return apply_threshold(arr, 0.0, op=">"), 0.0
+    return apply_threshold(arr, thr, op=">="), thr
+
+
 def _resolve_ibd_tissue_splits(
     eq: pl.DataFrame,
     obs_tissues: Optional[Sequence[str]],
@@ -745,12 +765,26 @@ class RealIBDv4Oracle:
         self.has_clinical_2612 = ov["has_clinical_2612"].copy()
         self.has_chembl_2612 = ov["has_chembl_2612"].copy() | self.has_clinical_2612
         self.has_gwas_cs_2612 = ov["has_gwas_cs_2612"].copy()
-        self.true_label, self.thr_2612 = fit_apply_quantile_threshold(
-            self.score_2612, self.tr_fit, 0.65, op=">="
+        self.true_label, self.thr_2612 = _fit_nondegenerate_binary_threshold(
+            self.score_2612, self.tr_fit, q=0.65
         )
-        self.label_2609, self.thr_2609 = fit_apply_quantile_threshold(
-            self.score_2609, self.tr_fit, 0.65, op=">="
+        self.label_2609, self.thr_2609 = _fit_nondegenerate_binary_threshold(
+            self.score_2609, self.tr_fit, q=0.65
         )
+        # Explicit -O-safe RuntimeError guard against degenerate constant binary labels on tr_fit
+        for _lbl_name, _lbl_arr, _sc_arr in (
+            ("label_2609", self.label_2609, self.score_2609),
+            ("true_label", self.true_label, self.score_2612),
+        ):
+            _sc_fit = np.asarray(_sc_arr)[self.tr_fit]
+            if np.unique(_sc_fit).size > 1:
+                _u_lbl = set(int(v) for v in np.unique(_lbl_arr[self.tr_fit]).tolist())
+                if _u_lbl != {0, 1}:
+                    raise RuntimeError(
+                        f"RealIBDv4Oracle degenerate binary target: {_lbl_name}[tr_fit] is constant "
+                        f"(unique labels={sorted(_u_lbl)}) despite non-constant scores "
+                        f"(min={float(_sc_fit.min()):.6g}, max={float(_sc_fit.max()):.6g})."
+                    )
 
         feat_base_z, self.feat_base_zscore_params = fit_apply_zscore(ov["feat_base_raw"], self.tr_fit)
         pkg_deg_z, self.pkg_deg_zscore_params = fit_apply_zscore(pkg["pkg_deg_feats"], self.tr_fit)
