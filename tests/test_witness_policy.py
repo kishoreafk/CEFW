@@ -487,6 +487,7 @@ class TestSelectBatchGreedyDiverse:
             "exp_shift_weight",
             "post_discrepancy_weight",
             "shortlist_agree_weight",
+            "error_directed_weight",
         ]
         sig_sel = list(inspect.signature(select_batch_greedy_diverse).parameters.keys())
         assert sig_sel == [

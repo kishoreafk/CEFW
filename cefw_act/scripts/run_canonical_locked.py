@@ -379,6 +379,9 @@ def run_locked_episode(
             canon_shortlist_agree_weight = float(
                 cfg["acquisition"].get("canonical_shortlist_agree_weight", 0.0)
             )
+            canon_error_directed_weight = float(
+                cfg["acquisition"].get("canonical_error_directed_weight", 0.0)
+            )
             raw_canon_temp = cfg["acquisition"].get("canonical_temperature")
             canon_temp = temp if raw_canon_temp is None else float(raw_canon_temp)
             raw_canon_div_rho = cfg["acquisition"].get("canonical_diversity_rho")
@@ -396,6 +399,7 @@ def run_locked_episode(
                 exp_shift_weight=canon_exp_shift_weight,
                 post_discrepancy_weight=canon_post_discrepancy_weight,
                 shortlist_agree_weight=canon_shortlist_agree_weight,
+                error_directed_weight=canon_error_directed_weight,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:
