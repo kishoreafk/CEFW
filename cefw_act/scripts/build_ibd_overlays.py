@@ -241,8 +241,12 @@ def fetch_ot_ibd_2612_graphql(
         for row in batch:
             dt = {x["id"]: float(x["score"]) for x in (row.get("datatypeScores") or [])}
             ds = {x["id"]: float(x["score"]) for x in (row.get("datasourceScores") or [])}
-            chembl_score = float(ds.get("chembl", 0.0))
+            chembl_score = max(
+                float(ds.get("chembl", 0.0)),
+                float(ds.get("clinical_precedence", 0.0)),
+            )
             clinical_prec = max(
+                float(dt.get("clinical", 0.0)),
                 float(dt.get("known_drug", 0.0)),
                 float(dt.get("clinical_precedence", 0.0)),
                 chembl_score,
@@ -319,10 +323,30 @@ def _fetch_to_bytes_curl(
     return res.stdout
 
 
-def _fetch_ot_2609_part(args: Tuple[str, str, str]) -> List[dict]:
+def _fetch_ot_2609_part(
+    args: Tuple[str, str, str],
+    max_attempts: int = 4,
+    backoff_sec: float = 1.5,
+) -> List[dict]:
     base_url, part, disease_id = args
-    raw = _fetch_to_bytes_curl(base_url + part)
-    tbl = pq.read_table(io.BytesIO(raw))
+    url = base_url + part
+    attempts = max(1, int(max_attempts))
+    tbl = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(attempts):
+        try:
+            raw = _fetch_to_bytes_curl(url)
+            tbl = pq.read_table(io.BytesIO(raw))
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt == attempts - 1:
+                raise RuntimeError(
+                    f"Failed to fetch/parse OT 26.09 part {part} after {attempts} attempts: {exc}"
+                ) from exc
+            time.sleep(float(backoff_sec) * (attempt + 1))
+    if tbl is None:
+        raise RuntimeError(f"Failed to fetch/parse OT 26.09 part {part}: {last_exc}")
     names = set(tbl.schema.names)
     s_col = "associationScore" if "associationScore" in names else "score"
     df = pl.from_arrow(tbl.select(["diseaseId", "targetId", s_col])).filter(
@@ -528,21 +552,34 @@ def _download_single_eqtl_study(
 
     df: Optional[pl.DataFrame] = None
     errors: List[str] = []
+    max_parquet_attempts = 3
     for fmt, url in candidates:
-        try:
-            raw = fetch(url, timeout=90, retries=4)
-            if fmt == "parquet":
-                df = pl.read_parquet(io.BytesIO(raw), columns=required_cols)
-            else:
-                df = pl.read_csv(
-                    io.BytesIO(gzip.decompress(raw)),
-                    separator="\t",
-                    columns=required_cols,
-                    infer_schema_length=5000,
-                )
+        parse_attempts = max_parquet_attempts if fmt == "parquet" else 1
+        for attempt in range(parse_attempts):
+            try:
+                raw = fetch(url, timeout=90, retries=4)
+            except Exception as exc:
+                errors.append(f"{url}: {exc}")
+                break
+            try:
+                if fmt == "parquet":
+                    df = pl.read_parquet(io.BytesIO(raw), columns=required_cols)
+                else:
+                    df = pl.read_csv(
+                        io.BytesIO(gzip.decompress(raw)),
+                        separator="\t",
+                        columns=required_cols,
+                        infer_schema_length=5000,
+                    )
+                break
+            except Exception as exc:
+                if attempt < parse_attempts - 1:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                errors.append(f"{url}: {exc}")
+                break
+        if df is not None:
             break
-        except Exception as exc:
-            errors.append(f"{url}: {exc}")
 
     if df is None:
         raise RuntimeError(

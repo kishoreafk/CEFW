@@ -1045,3 +1045,236 @@ def test_fetch_routes_ebi_ftp_through_ipv4_curl_with_urllib_fallback(
     monkeypatch.setattr(bio.urllib.request, "urlopen", lambda req, timeout=60, context=None: _FakeResp())
     assert bio.fetch(ebi_url, timeout=30, retries=2) == b"URLLIB_BYTES"
 
+
+# ---------------------------------------------------------------------------
+# 7. OT 26.12 clinical keys, OT 26.09/eQTL Parquet retry, & non-degenerate threshold
+# ---------------------------------------------------------------------------
+
+
+def test_fetch_ot_ibd_2612_graphql_parses_clinical_and_clinical_precedence_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fetch_ot_ibd_2612_graphql parses OT 26.12 datatypeScores='clinical' and
+    datasourceScores='clinical_precedence' into non-zero clinical_2612 and chembl_2612."""
+    def _fake_post(url: str, query: str, timeout: int = 45, retries: int = 4) -> dict:
+        if "dataVersion" in query:
+            return {"data": {"meta": {"dataVersion": {"year": "26", "month": "12"}}}}
+        return {
+            "data": {
+                "disease": {
+                    "associatedTargets": {
+                        "count": 3,
+                        "rows": [
+                            {
+                                "score": 0.91,
+                                "target": {"id": "ENSG00000096968", "approvedSymbol": "JAK2"},
+                                "datatypeScores": [
+                                    {"id": "clinical", "score": 0.9803},
+                                    {"id": "genetic_association", "score": 0.55},
+                                ],
+                                "datasourceScores": [
+                                    {"id": "clinical_precedence", "score": 0.9803},
+                                    {"id": "gwas_credible_sets", "score": 0.62},
+                                ],
+                            },
+                            {
+                                "score": 0.60,
+                                "target": {"id": "ENSG00000162594", "approvedSymbol": "IL23R"},
+                                "datatypeScores": [
+                                    {"id": "clinical", "score": 0.72},
+                                    {"id": "genetic_association", "score": 0.88},
+                                ],
+                                "datasourceScores": [
+                                    {"id": "gwas_credible_sets", "score": 0.85},
+                                ],
+                            },
+                            {
+                                "score": 0.45,
+                                "target": {"id": "ENSG00000167207", "approvedSymbol": "NOD2"},
+                                "datatypeScores": [
+                                    {"id": "known_drug", "score": 0.35},
+                                    {"id": "genetic_association", "score": 0.80},
+                                ],
+                                "datasourceScores": [
+                                    {"id": "chembl", "score": 0.35},
+                                ],
+                            },
+                        ],
+                    }
+                }
+            }
+        }
+
+    monkeypatch.setattr(bio, "_post_graphql", _fake_post)
+    df, ver = bio.fetch_ot_ibd_2612_graphql(expected_release="26.12")
+    assert ver == "26.12"
+    assert len(df) == 3
+
+    by_id = {row["targetId"]: row for row in df.iter_rows(named=True)}
+    jak2 = by_id["ENSG00000096968"]
+    assert jak2["symbol"] == "JAK2"
+    assert jak2["clinical_2612"] == pytest.approx(0.9803, abs=1e-6)
+    assert jak2["chembl_2612"] == pytest.approx(0.9803, abs=1e-6)
+    assert jak2["gwas_cs_2612"] == pytest.approx(0.62, abs=1e-6)
+
+    il23r = by_id["ENSG00000162594"]
+    assert il23r["clinical_2612"] == pytest.approx(0.72, abs=1e-6)
+    assert il23r["chembl_2612"] == pytest.approx(0.0, abs=1e-6)
+
+    nod2 = by_id["ENSG00000167207"]
+    assert nod2["clinical_2612"] == pytest.approx(0.35, abs=1e-6)
+    assert nod2["chembl_2612"] == pytest.approx(0.35, abs=1e-6)
+
+
+def test_fetch_ot_2609_part_and_eqtl_parquet_retry_on_transient_corruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _fetch_ot_2609_part retries on transient pq.read_table corruption and succeeds,
+    and _download_single_eqtl_study retries transiently truncated Parquet downloads."""
+    valid_ot_df = pl.DataFrame(
+        {
+            "diseaseId": [bio.DISEASE_ID, "MONDO_0005148"],
+            "targetId": ["ENSG00000096968", "ENSG00000167207"],
+            "score": [0.8125, 0.44],
+        }
+    )
+    ot_buf = io.BytesIO()
+    valid_ot_df.write_parquet(ot_buf)
+    valid_ot_bytes = ot_buf.getvalue()
+
+    ot_calls = {"n": 0}
+    sleeps: List[float] = []
+
+    def _flaky_curl(url: str, timeout: int = 240, retries: int = 6, ipv4_only: bool = True) -> bytes:
+        ot_calls["n"] += 1
+        if ot_calls["n"] < 3:
+            # Truncated / corrupted Parquet bytes -> triggers pq.read_table error
+            return b"PAR1_CORRUPTED_ZSTD_PAYLOAD"
+        return valid_ot_bytes
+
+    monkeypatch.setattr(bio, "_fetch_to_bytes_curl", _flaky_curl)
+    monkeypatch.setattr(bio.time, "sleep", lambda s: sleeps.append(float(s)))
+
+    rows = bio._fetch_ot_2609_part((bio.OT_2609_FTP_BASE, "part-00001.parquet", bio.DISEASE_ID))
+    assert ot_calls["n"] == 3
+    assert len(sleeps) == 2
+    assert sleeps[1] > sleeps[0] > 0.0
+    assert rows == [{"targetId": "ENSG00000096968", "score_2609": pytest.approx(0.8125, abs=1e-6)}]
+
+    # Also verify _download_single_eqtl_study retries on transiently truncated Parquet download
+    valid_eq_df = pl.DataFrame(
+        {
+            "gene_id": ["ENSG00000167207.12"],
+            "variant": ["chr16_50712015_C_T"],
+            "beta": [0.42],
+            "se": [0.09],
+            "pip": [0.88],
+            "pvalue": [1e-8],
+        }
+    )
+    eq_buf = io.BytesIO()
+    valid_eq_df.write_parquet(eq_buf)
+    valid_eq_bytes = eq_buf.getvalue()
+
+    eq_calls = {"n": 0}
+    eq_sleeps: List[float] = []
+    monkeypatch.setattr(bio.time, "sleep", lambda s: eq_sleeps.append(float(s)))
+
+    def _flaky_eqtl_fetch(url: str, timeout: int = 90, retries: int = 4) -> bytes:
+        eq_calls["n"] += 1
+        if eq_calls["n"] == 1:
+            return b"PAR1_TRUNCATED"
+        return valid_eq_bytes
+
+    monkeypatch.setattr(bio, "fetch", _flaky_eqtl_fetch)
+    eq_out = bio._download_single_eqtl_study(
+        "QTS000045",
+        "QTD001001",
+        "QTD001001_IBDverse_enterocyte",
+        "Small_Intestine_Terminal_Ileum",
+        "U_0",
+        pip_threshold=0.10,
+    )
+    assert eq_calls["n"] == 2
+    assert len(eq_sleeps) == 1
+    assert len(eq_out) == 1
+    assert eq_out["gene_id"].to_list() == ["ENSG00000167207"]
+
+
+def test_ibd_oracle_sparse_score_nondegenerate_binary_threshold_and_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When >=65% of genes have score_2609 == 0.0, thr_2609 == 0.0 must use strict '>' so
+    tr_fit and cal_genes contain both 0 and 1 classes (never all-ones), and the -O-safe
+    RuntimeError guard must reject constant labels on non-constant scores."""
+    import cefw_act.data.real_ibd_v4_oracle as ibd_mod
+
+    num_genes = 100
+    gene_ids = [f"ENSG{i:011d}" for i in range(num_genes)]
+    gene_symbols = [f"IBDGENE{i}" for i in range(num_genes)]
+
+    # 75% zeros, 25% positive scores -> 65th percentile on tr_fit is 0.0
+    s09 = np.zeros(num_genes, dtype=np.float32)
+    s09[::4] = np.linspace(0.15, 0.90, num_genes // 4, dtype=np.float32)
+    s12 = np.zeros(num_genes, dtype=np.float32)
+    s12[::4] = np.clip(s09[::4] + 0.05, 0.0, 1.0)
+    s12[1::10] = 0.25  # 65% zeros -> thr_2612 == 0.0 as well
+
+    ot_sparse = pl.DataFrame(
+        {
+            "targetId": gene_ids,
+            "symbol": gene_symbols,
+            "score_2609": s09,
+            "score_2612": s12,
+            "genetic_2612": s09,
+            "clinical_2612": (s12 > 0.5).astype(np.float32) * 0.8,
+            "gwas_cs_2612": (s09 > 0.0).astype(np.float32) * 0.6,
+            "chembl_2612": (s12 > 0.5).astype(np.float32) * 0.8,
+        }
+    )
+
+    overlay_dir, primekg_dir, gtex_path, gnomad_path, *_ = _build_ibd_fixture(
+        tmp_path / "sparse",
+        num_genes=num_genes,
+        seed=2026,
+        ot_override=ot_sparse,
+    )
+
+    oracle = RealIBDv4Oracle(
+        ibd_overlay_dir=overlay_dir,
+        primekg_dir=primekg_dir,
+        gtex_path=gtex_path,
+        gnomad_path=gnomad_path,
+        seed=42,
+        max_genes=num_genes,
+        num_candidates=20,
+        num_cal_genes=24,
+    )
+
+    assert oracle.thr_2609 == 0.0
+    assert set(np.unique(oracle.label_2609[oracle.tr_fit]).tolist()) == {0, 1}
+    assert set(np.unique(oracle.label_2609[oracle.cal_genes]).tolist()) == {0, 1}
+    assert set(np.unique(oracle.true_label[oracle.tr_fit]).tolist()) == {0, 1}
+    assert np.all(oracle.label_2609[oracle.score_2609 == 0.0] == 0)
+    assert np.all(oracle.label_2609[oracle.score_2609 > 0.0] == 1)
+
+    # Verify -O-safe RuntimeError guard rejects constant labels on non-constant scores
+    monkeypatch.setattr(
+        ibd_mod,
+        "_fit_nondegenerate_binary_threshold",
+        lambda scores, tr_fit, q=0.65: (np.ones(len(scores), dtype=np.int64), 0.0),
+    )
+    with pytest.raises(RuntimeError, match="degenerate binary target"):
+        RealIBDv4Oracle(
+            ibd_overlay_dir=overlay_dir,
+            primekg_dir=primekg_dir,
+            gtex_path=gtex_path,
+            gnomad_path=gnomad_path,
+            seed=42,
+            max_genes=num_genes,
+            num_candidates=20,
+            num_cal_genes=24,
+        )
+
+
