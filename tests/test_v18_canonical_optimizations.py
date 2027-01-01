@@ -338,8 +338,8 @@ def test_v18_canonical_locked_yaml_and_wiring():
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)  # v21 removed undirected shift dilution
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)  # v19 replaced with shortlist_agree_weight
-    assert acq["canonical_temperature"] == pytest.approx(0.18)  # v24 sharpened 0.20 -> 0.18
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.75)  # v24 adjusted 0.68 -> 0.75
+    assert acq["canonical_temperature"] == pytest.approx(0.22)  # v25 adjusted 0.18 -> 0.22
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.55)  # v25 reduced 0.75 -> 0.55
     # Shared baseline defaults remain intact
     assert acq["temperature"] == pytest.approx(0.5)
 

@@ -649,6 +649,7 @@ def _worker_canonical_seed(
     loto_decoupled_center_temp = bool(
         cfg["world_model"].get("loto_decoupled_center_temp", False)
     )
+    loto_t_nn_min = cfg["world_model"].get("loto_t_nn_min", None)
     t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
         oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
         seed=seed,
@@ -661,6 +662,7 @@ def _worker_canonical_seed(
         class_prior_bias=loto_class_prior_bias,
         decoupled_calibration=loto_decoupled_cal,
         decoupled_center_temp=loto_decoupled_center_temp,
+        decoupled_t_nn_min=float(loto_t_nn_min) if loto_t_nn_min is not None else None,
     )
 
     use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
