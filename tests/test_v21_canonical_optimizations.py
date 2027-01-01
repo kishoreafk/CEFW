@@ -443,17 +443,17 @@ def test_v21_canonical_locked_yaml_and_wiring():
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]
     assert acq["canonical_error_directed_weight"] == pytest.approx(0.0)
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(3.0)
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)  # v23 increased 3.0 -> 4.0
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
     assert acq["canonical_use_tau_cal"] is True
-    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
+    assert acq["canonical_include_margin"] is True  # v23 restored v21 foundation
     assert acq["canonical_unsigned_cross_gain"] is False
     assert acq["canonical_topk_var_reduction"] is False
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)
-    assert acq["canonical_temperature"] == pytest.approx(0.10)  # v22 tightened 0.20 -> 0.10
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.90)  # v22 increased 0.72 -> 0.90
+    assert acq["canonical_temperature"] == pytest.approx(0.20)  # v23 restored 0.10 -> 0.20
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.68)  # v23 diversified 0.90 -> 0.68
 
     # LOTO wiring
     loto_src = inspect.getsource(fit_loto_ensemble_outcome_temp)

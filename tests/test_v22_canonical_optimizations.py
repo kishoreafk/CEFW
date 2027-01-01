@@ -465,12 +465,12 @@ def test_v22_canonical_locked_yaml_and_preservation():
 
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]
-    assert acq["canonical_shortlist_agree_only"] is True
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(3.0)
+    assert acq["canonical_shortlist_agree_only"] is False  # v23 restored v21 foundation
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)  # v23 increased 3.0 -> 4.0
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
-    assert acq["canonical_include_margin"] is False
-    assert acq["canonical_temperature"] == pytest.approx(0.10)
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.90)
+    assert acq["canonical_include_margin"] is True  # v23 restored v21 foundation
+    assert acq["canonical_temperature"] == pytest.approx(0.20)  # v23 restored 0.10 -> 0.20
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.68)  # v23 diversified 0.90 -> 0.68
     assert acq["canonical_use_tau_cal"] is True
     assert acq["canonical_error_directed_weight"] == pytest.approx(0.0)
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)

@@ -91,6 +91,8 @@ world_model:
   nonnull_intrinsic_only: false
   mask_unseen_tissue_ego: true
   nonnull_zv_dropout: 0.20
+  nonnull_s_dropout: 0.30
+  nonnull_logit_l2: 0.02
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
@@ -104,7 +106,7 @@ world_model:
   lambda_nll: 0.75
   lambda_ce: 1.5
   lambda_var: 1.0
-  outcome_label_smoothing: 0.02
+  outcome_label_smoothing: 0.05
   tissue_context_dropout: 0.0
   vicreg_var_coeff: 2.0
   vicreg_cov_coeff: 0.08
@@ -143,15 +145,16 @@ acquisition:
   temperature: 0.5
   stability_top_k: 50
   canonical_use_tau_cal: true
-  canonical_include_margin: false
+  canonical_include_margin: true
   canonical_unsigned_cross_gain: false
   canonical_topk_var_reduction: false
   canonical_lucb_balance: false
   canonical_exp_shift_weight: 0.0
   canonical_post_discrepancy_weight: 0.0
-  canonical_shortlist_agree_weight: 3.0
+  canonical_shortlist_agree_weight: 4.0
   canonical_shortlist_agree_misclass_focus: true
-  canonical_shortlist_agree_only: true
+  canonical_shortlist_agree_only: false
+  canonical_shortlist_agree_post_tau: true
   canonical_error_directed_weight: 0.0
-  canonical_temperature: 0.10
-  canonical_diversity_rho: 0.90
+  canonical_temperature: 0.20
+  canonical_diversity_rho: 0.68

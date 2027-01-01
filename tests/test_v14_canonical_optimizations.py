@@ -391,7 +391,7 @@ def test_cefw_canonical_uses_tau_cal_and_margin_from_yaml():
 
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
     assert ycfg["acquisition"]["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
-    assert ycfg["acquisition"]["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
+    assert ycfg["acquisition"]["canonical_include_margin"] is True  # v23 restored v21 foundation
     assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
 
@@ -436,6 +436,6 @@ def test_v14_canonical_locked_yaml_contract():
 
     acq = ycfg["acquisition"]
     assert acq["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
-    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
+    assert acq["canonical_include_margin"] is True  # v23 restored v21 foundation
     assert acq["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert acq["canonical_topk_var_reduction"] is False

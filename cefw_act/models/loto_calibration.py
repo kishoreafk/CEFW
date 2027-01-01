@@ -1183,6 +1183,7 @@ def _train_loto_fold_ensemble_vmap(
     tissue_coral_weight = float(fold_cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(fold_cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(fold_cfg.get("nonnull_tissue_std_weight", 0.5))
+    nonnull_logit_l2 = float(fold_cfg.get("nonnull_logit_l2", 0.0))
     outcome_unweighted_ce = bool(fold_cfg.get("outcome_unweighted_ce", False))
     faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
@@ -1283,6 +1284,7 @@ def _train_loto_fold_ensemble_vmap(
         "tissue_coral_weight": tissue_coral_weight,
         "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
         "nonnull_tissue_std_weight": nonnull_tissue_std_weight,
+        "nonnull_logit_l2": nonnull_logit_l2,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
@@ -1548,6 +1550,7 @@ def fit_loto_ensemble_outcome_temp(
     decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
     nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
+    nonnull_s_drop = float(wm_cfg.get("nonnull_s_dropout", 0.0))
     nonnull_intrinsic = bool(wm_cfg.get("nonnull_intrinsic_only", False))
     mask_unseen_tissue_ego = bool(wm_cfg.get("mask_unseen_tissue_ego", False))
 
@@ -1596,6 +1599,7 @@ def fit_loto_ensemble_outcome_temp(
             decoupled_nonnull_outcome_head=decoupled_nonnull,
             nonnull_head_tissue_free=nonnull_tissue_free,
             nonnull_zv_dropout=nonnull_zv_drop,
+            nonnull_s_dropout=nonnull_s_drop,
             nonnull_intrinsic_only=nonnull_intrinsic,
             mask_unseen_tissue_ego=mask_unseen_tissue_ego,
         )

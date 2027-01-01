@@ -385,6 +385,9 @@ def run_locked_episode(
             canon_shortlist_agree_only = bool(
                 cfg["acquisition"].get("canonical_shortlist_agree_only", False)
             )
+            canon_shortlist_agree_post_tau = bool(
+                cfg["acquisition"].get("canonical_shortlist_agree_post_tau", False)
+            )
             canon_error_directed_weight = float(
                 cfg["acquisition"].get("canonical_error_directed_weight", 0.0)
             )
@@ -408,6 +411,7 @@ def run_locked_episode(
                 error_directed_weight=canon_error_directed_weight,
                 shortlist_agree_misclass_focus=canon_shortlist_agree_misclass_focus,
                 shortlist_agree_only=canon_shortlist_agree_only,
+                shortlist_agree_post_tau=canon_shortlist_agree_post_tau,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:
@@ -659,6 +663,7 @@ def _worker_canonical_seed(
     decoupled_nonnull = bool(cfg["world_model"].get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(cfg["world_model"].get("nonnull_head_tissue_free", False))
     nonnull_zv_drop = float(cfg["world_model"].get("nonnull_zv_dropout", 0.0))
+    nonnull_s_drop = float(cfg["world_model"].get("nonnull_s_dropout", 0.0))
     nonnull_intrinsic = bool(cfg["world_model"].get("nonnull_intrinsic_only", False))
     mask_unseen_tissue_ego = bool(cfg["world_model"].get("mask_unseen_tissue_ego", False))
 
@@ -670,6 +675,7 @@ def _worker_canonical_seed(
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
         nonnull_zv_dropout=nonnull_zv_drop,
+        nonnull_s_dropout=nonnull_s_drop,
         nonnull_intrinsic_only=nonnull_intrinsic,
         mask_unseen_tissue_ego=mask_unseen_tissue_ego,
     )
@@ -684,6 +690,7 @@ def _worker_canonical_seed(
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
         nonnull_zv_dropout=nonnull_zv_drop,
+        nonnull_s_dropout=nonnull_s_drop,
         nonnull_intrinsic_only=nonnull_intrinsic,
         mask_unseen_tissue_ego=mask_unseen_tissue_ego,
     )
