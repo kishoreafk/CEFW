@@ -392,7 +392,8 @@ def test_cefw_canonical_uses_tau_cal_and_margin_from_yaml():
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
     assert ycfg["acquisition"]["canonical_use_tau_cal"] is False  # v15 reverted tau_cal
     assert ycfg["acquisition"]["canonical_include_margin"] is True
-    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is True  # v15 unsigned cross gain
+    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v16 replaced with topk_var_reduction
+    assert ycfg["acquisition"]["canonical_topk_var_reduction"] is True
 
     # Verify source wiring inside run_locked_episode reads these YAML toggles
     import inspect
@@ -436,4 +437,5 @@ def test_v14_canonical_locked_yaml_contract():
     acq = ycfg["acquisition"]
     assert acq["canonical_use_tau_cal"] is False  # v15 reverted tau_cal
     assert acq["canonical_include_margin"] is True
-    assert acq["canonical_unsigned_cross_gain"] is True
+    assert acq["canonical_unsigned_cross_gain"] is False
+    assert acq["canonical_topk_var_reduction"] is True

@@ -93,6 +93,7 @@ world_model:
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
   tissue_coral_weight: 0.0
+  nonnull_tissue_moment_weight: 0.5
   outcome_zu_dropout: 0.35
   outcome_zu_mixup_alpha: 0.3
   lambda_delta: 8.0
@@ -128,6 +129,9 @@ conformal:
   pac_delta: 0.012
   top_k_pool: 400
 
+calibration:
+  loto_decoupled_calibration: true
+
 acquisition:
   rounds: 5
   batch_size: 30
@@ -136,4 +140,5 @@ acquisition:
   stability_top_k: 50
   canonical_use_tau_cal: false
   canonical_include_margin: true
-  canonical_unsigned_cross_gain: true
+  canonical_unsigned_cross_gain: false
+  canonical_topk_var_reduction: true

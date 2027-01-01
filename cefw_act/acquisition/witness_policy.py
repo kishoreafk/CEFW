@@ -25,7 +25,7 @@ from cefw_act.data.split_verifier import verify_disjoint_splits, verify_query_ta
 from cefw_act.data.synthetic_oracle import QueryPoolMetadata
 from cefw_act.models.amp_utils import amp_autocast
 from cefw_act.models.baselines_wm import EMAGraphJEPA, VariationalEIGProxy
-from cefw_act.models.edit_world_model import CEFWWorldModel
+from cefw_act.models.edit_world_model import CEFWWorldModel, _decoupled_cal_probs_torch
 
 
 def _normal_cdf(x: np.ndarray) -> np.ndarray:
@@ -648,6 +648,8 @@ def score_ecsc_queries(
     use_amp: bool = True,
     outcome_logit_bias: Optional[Sequence[float]] = None,
     unsigned_cross_gain: bool = False,
+    topk_var_reduction: bool = False,
+    decoupled_cal: Optional[Dict[str, float]] = None,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -737,6 +739,7 @@ def score_ecsc_queries(
 
         if use_ens_latents:
             skip_kw = {"xv": ego_x_t[vi], "xu": ego_x_t[ui]} if (has_raw_skip or has_intr_nn or has_mask_u_ego) else {}
+            dcal_kw = {"decoupled_cal": decoupled_cal} if decoupled_cal is not None else {}
             if bias_t is not None:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
                     z_all_ens[:, vi],
@@ -746,12 +749,14 @@ def score_ecsc_queries(
                     outcome_temp=t_out,
                     outcome_logit_bias=bias_t,
                     **skip_kw,
+                    **dcal_kw,
                 )
             else:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
-                    z_all_ens[:, vi], z_all_ens[:, ui], rt, at, outcome_temp=t_out, **skip_kw
+                    z_all_ens[:, vi], z_all_ens[:, ui], rt, at, outcome_temp=t_out, **skip_kw, **dcal_kw
                 )
         elif is_ensemble:
+            dcal_kw = {"decoupled_cal": decoupled_cal} if decoupled_cal is not None else {}
             if bias_t is not None:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch(
                     ego_x_t[vi],
@@ -760,10 +765,11 @@ def score_ecsc_queries(
                     at,
                     outcome_temp=t_out,
                     outcome_logit_bias=bias_t,
+                    **dcal_kw,
                 )
             else:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch(
-                    ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out
+                    ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=t_out, **dcal_kw
                 )
         else:
             zv = z_all_single[vi]
@@ -804,8 +810,11 @@ def score_ecsc_queries(
                     ok_02,
                     **raw_ro_kw,
                 )
-            logits_adj = o_logits + bias_t if bias_t is not None else o_logits
-            p_b = F.softmax(logits_adj / t_out if t_out != 1.0 else logits_adj, dim=-1)
+            if decoupled_cal is not None:
+                p_b = _decoupled_cal_probs_torch(o_logits, decoupled_cal)
+            else:
+                logits_adj = o_logits + bias_t if bias_t is not None else o_logits
+                p_b = F.softmax(logits_adj / t_out if t_out != 1.0 else logits_adj, dim=-1)
             d_0, d_2 = d_02.chunk(2, dim=0)
             mu_b = torch.stack([d_0, torch.zeros_like(d_0), d_2], dim=-1)
             sig_b = torch.full((bsz, 3), max(float(fallback_sigma), 0.05), device=device, dtype=torch.float32)
@@ -831,7 +840,7 @@ def score_ecsc_queries(
     var_tau = 0.0
     rem_mu = torch.zeros(m, device=device, dtype=torch.float32)
     rem_var = torch.zeros(m, device=device, dtype=torch.float32)
-    if use_tau_cal or use_rem_rollout or use_rem_var_only:
+    if topk_var_reduction or use_tau_cal or use_rem_rollout or use_rem_var_only:
         # Per-edge marginal mean & variance over o in {-1, 0, +1}
         e_mu = (pred_probs_t * pred_mu_t).sum(dim=-1)
         e_var = (pred_probs_t * (pred_sigma_t.pow(2) + (pred_mu_t - e_mu.unsqueeze(-1)).pow(2))).sum(dim=-1)
@@ -842,48 +851,79 @@ def score_ecsc_queries(
         val_f = valid_t.float()
         sum_mu.index_add_(0, dst_pos_t, e_mu * val_f)
         sum_var.index_add_(0, dst_pos_t, e_var * val_f)
-        if use_rem_rollout:
+        if topk_var_reduction:
             rem_mu = (sum_mu[dst_pos_t] - e_mu) * val_f
             rem_var = (sum_var[dst_pos_t] - e_var).clamp(min=0.0) * val_f
-        elif use_rem_var_only:
-            rem_var = (sum_var[dst_pos_t] - e_var).clamp(min=0.0) * val_f
-        if use_tau_cal:
-            eta_full_mu = cand_logits_t + sum_mu
-            eta_full_sd = torch.sqrt(sum_var.clamp(min=0.0))
-            gen_seed = 0 if tau_seed is None else int(tau_seed)
-            gen = torch.Generator(device=device).manual_seed(gen_seed)
-            eps = torch.randn((mc_tau_samples, n_c), generator=gen, device=device, dtype=torch.float32)
-            samples = eta_full_mu.unsqueeze(0) + eta_full_sd.unsqueeze(0) * eps
-            kth_vals = torch.topk(samples, k_ref, dim=1).values[:, -1]
-            mu_tau = float(kth_vals.mean().item())
-            var_tau = float(kth_vals.var(unbiased=False).item())
+            eta_post_mu = cand_logits_t + sum_mu
+            mu_tau = float(torch.topk(eta_post_mu, k_ref).values[-1].item()) if k_ref > 0 else 0.0
+            var_tau = 0.0
+        else:
+            if use_rem_rollout:
+                rem_mu = (sum_mu[dst_pos_t] - e_mu) * val_f
+                rem_var = (sum_var[dst_pos_t] - e_var).clamp(min=0.0) * val_f
+            elif use_rem_var_only:
+                rem_var = (sum_var[dst_pos_t] - e_var).clamp(min=0.0) * val_f
+            if use_tau_cal:
+                eta_full_mu = cand_logits_t + sum_mu
+                eta_full_sd = torch.sqrt(sum_var.clamp(min=0.0))
+                gen_seed = 0 if tau_seed is None else int(tau_seed)
+                gen = torch.Generator(device=device).manual_seed(gen_seed)
+                eps = torch.randn((mc_tau_samples, n_c), generator=gen, device=device, dtype=torch.float32)
+                samples = eta_full_mu.unsqueeze(0) + eta_full_sd.unsqueeze(0) * eps
+                kth_vals = torch.topk(samples, k_ref, dim=1).values[:, -1]
+                mu_tau = float(kth_vals.mean().item())
+                var_tau = float(kth_vals.var(unbiased=False).item())
 
-    # Pass 2: exact closed-form baseline-subtracted E-CSC score
+    # Pass 2: exact closed-form baseline-subtracted E-CSC score or posterior-drift-aligned Top-K variance reduction
     eta_v = cand_logits_t[dst_pos_t]
     q_v = q_node_t[dst_pos_t]
-    # Current Top-K membership sign anchored strictly to observed tau_k
-    sgn_dir = torch.where(eta_v < tau_k, torch.ones_like(eta_v), -torch.ones_like(eta_v))
 
     p0 = torch.sigmoid(eta_v)
     m_amb_0 = F.relu(q_v - torch.maximum(p0, 1.0 - p0))
 
-    exp_p_cross_gain = torch.zeros(m, device=device, dtype=torch.float32)
     exp_d_margin = torch.zeros(m, device=device, dtype=torch.float32)
-    for k_idx in (0, 1, 2):
-        mu_k = pred_mu_t[:, k_idx] + rem_mu
-        var_k = pred_sigma_t[:, k_idx].clamp(min=0.05).pow(2) + rem_var + var_tau
-        sig_k = torch.sqrt(var_k.clamp(min=1e-4))
-        z_arg = (sgn_dir * (eta_v + mu_k - mu_tau)) / sig_k
-        z_base = (sgn_dir * (eta_v + rem_mu - mu_tau)) / sig_k
-        p_cross = torch.special.ndtr(z_arg)
-        p_cross_base = torch.special.ndtr(z_base)
-        delta_p_cross = (p_cross - p_cross_base).abs() if unsigned_cross_gain else (p_cross - p_cross_base)
-        exp_p_cross_gain = exp_p_cross_gain + pred_probs_t[:, k_idx] * delta_p_cross
+    if topk_var_reduction:
+        p_in_cols = []
+        for k_idx in (0, 1, 2):
+            var_k = pred_sigma_t[:, k_idx].clamp(min=0.05).pow(2) + rem_var
+            sig_k = torch.sqrt(var_k.clamp(min=1e-4))
+            p_in_k = torch.special.ndtr((eta_v + pred_mu_t[:, k_idx] + rem_mu - mu_tau) / sig_k)
+            p_in_cols.append(p_in_k)
+            if include_margin:
+                p_after = torch.sigmoid(eta_v + pred_mu_t[:, k_idx])
+                m_amb_after = F.relu(q_v - torch.maximum(p_after, 1.0 - p_after))
+                exp_d_margin = exp_d_margin + pred_probs_t[:, k_idx] * (m_amb_0 - m_amb_after)
+        p_in_all = torch.stack(p_in_cols, dim=-1)  # [m, 3]
+        p_norm = pred_probs_t / pred_probs_t.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        mean_p_in = (p_norm * p_in_all).sum(dim=-1)
+        var_red_raw = (p_norm * (p_in_all - mean_p_in.unsqueeze(-1)).pow(2)).sum(dim=-1).clamp(min=0.0)
+        has_spread = (p_in_all.max(dim=-1).values - p_in_all.min(dim=-1).values) > 0.0
+        var_red = torch.where(has_spread, var_red_raw, torch.zeros_like(var_red_raw))
+        eps_sd = 1e-12
+        exp_p_cross_gain = torch.where(
+            has_spread,
+            torch.sqrt(var_red + eps_sd) - float(np.sqrt(eps_sd)),
+            torch.zeros_like(var_red),
+        )
+    else:
+        # Current Top-K membership sign anchored strictly to observed tau_k
+        sgn_dir = torch.where(eta_v < tau_k, torch.ones_like(eta_v), -torch.ones_like(eta_v))
+        exp_p_cross_gain = torch.zeros(m, device=device, dtype=torch.float32)
+        for k_idx in (0, 1, 2):
+            mu_k = pred_mu_t[:, k_idx] + rem_mu
+            var_k = pred_sigma_t[:, k_idx].clamp(min=0.05).pow(2) + rem_var + var_tau
+            sig_k = torch.sqrt(var_k.clamp(min=1e-4))
+            z_arg = (sgn_dir * (eta_v + mu_k - mu_tau)) / sig_k
+            z_base = (sgn_dir * (eta_v + rem_mu - mu_tau)) / sig_k
+            p_cross = torch.special.ndtr(z_arg)
+            p_cross_base = torch.special.ndtr(z_base)
+            delta_p_cross = (p_cross - p_cross_base).abs() if unsigned_cross_gain else (p_cross - p_cross_base)
+            exp_p_cross_gain = exp_p_cross_gain + pred_probs_t[:, k_idx] * delta_p_cross
 
-        if include_margin:
-            p_after = torch.sigmoid(eta_v + pred_mu_t[:, k_idx])
-            m_amb_after = F.relu(q_v - torch.maximum(p_after, 1.0 - p_after))
-            exp_d_margin = exp_d_margin + pred_probs_t[:, k_idx] * (m_amb_0 - m_amb_after)
+            if include_margin:
+                p_after = torch.sigmoid(eta_v + pred_mu_t[:, k_idx])
+                m_amb_after = F.relu(q_v - torch.maximum(p_after, 1.0 - p_after))
+                exp_d_margin = exp_d_margin + pred_probs_t[:, k_idx] * (m_amb_0 - m_amb_after)
 
     ecsc = F.relu(exp_p_cross_gain)
     if include_margin:
