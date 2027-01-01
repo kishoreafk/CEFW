@@ -578,4 +578,4 @@ def test_v12_canonical_locked_yaml_contract():
     assert cf["alpha"] == pytest.approx(0.10)
     assert cf["adaptive_density_ratio"] is True
     assert cf["use_mondrian_tv"] is True
-    assert cf["pac_delta"] == pytest.approx(0.015)
+    assert cf["pac_delta"] == pytest.approx(0.012)

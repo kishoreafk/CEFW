@@ -316,4 +316,4 @@ def test_canonical_locked_yaml_has_gap_closing_settings():
     assert cfg["world_model"]["loto_tissue_variance_shrinkage"] is True
     assert cfg["conformal"]["alpha"] == pytest.approx(0.10)
     assert cfg["conformal"]["adaptive_density_ratio"] is True
-    assert cfg["conformal"]["pac_delta"] == pytest.approx(0.015)
+    assert cfg["conformal"]["pac_delta"] == pytest.approx(0.012)

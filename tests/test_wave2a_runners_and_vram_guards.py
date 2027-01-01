@@ -280,13 +280,13 @@ def test_canonical_locked_yaml_first_cli_defaults():
     assert 'add_argument("--loto-epochs", type=int, default=None)' in main_src
     assert 'add_argument("--go-epochs", type=int, default=None)' in main_src
 
-    # Without explicit flags, YAML values (loto_epochs=25, tv_gamma=0.80) must be active
+    # Without explicit flags, YAML values (loto_epochs=20, tv_gamma=0.80) must be active
     args_default = argparse.Namespace(
         primary_gamma=None, loto_epochs=None, go_epochs=None,
         use_mvcp=None, use_mondrian_tv=None, go_lr=None, go_beta_kl=None,
     )
     eff, overrides = resolve_canonical_config(cfg, args_default)
-    assert eff["loto_epochs"] == cfg["world_model"]["loto_epochs"] == 25
+    assert eff["loto_epochs"] == cfg["world_model"]["loto_epochs"] == 20
     assert eff["tv_gamma"] == pytest.approx(0.80)
     assert eff["go_epochs"] == 30
     assert overrides == {}

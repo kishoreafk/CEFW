@@ -301,6 +301,7 @@ def score_cefw_act_queries(
     top50_bdry_logit = float(np.sort(cand_logits)[-k_ref]) if k_ref > 0 else 0.0
 
     has_raw_skip = bool(getattr(wm, "delta_raw_feature_skip", False))
+    has_intr_nn = bool(getattr(wm, "nonnull_intrinsic_only", False))
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
         vi = torch.from_numpy(v_idx_all[start:end]).to(device)
@@ -311,7 +312,10 @@ def score_cefw_act_queries(
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
         with amp_autocast(device, use_amp=use_amp):
-            o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+            if has_intr_nn:
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at, x_v=ego_x_t[vi], x_u=ego_x_t[ui])
+            else:
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
         pred_probs_t[start:end] = F.softmax(o_logits.float(), dim=-1)
 
         for k_idx in (0, 2):
@@ -719,6 +723,7 @@ def score_ecsc_queries(
     pred_sigma_t = torch.zeros((m, 3), device=device, dtype=torch.float32)
 
     has_raw_skip = bool(getattr(wm, "delta_raw_feature_skip", False))
+    has_intr_nn = bool(getattr(wm, "nonnull_intrinsic_only", False))
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
         bsz = end - start
@@ -728,7 +733,7 @@ def score_ecsc_queries(
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
         if use_ens_latents:
-            skip_kw = {"xv": ego_x_t[vi], "xu": ego_x_t[ui]} if has_raw_skip else {}
+            skip_kw = {"xv": ego_x_t[vi], "xu": ego_x_t[ui]} if (has_raw_skip or has_intr_nn) else {}
             if bias_t is not None:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
                     z_all_ens[:, vi],
@@ -765,9 +770,10 @@ def score_ecsc_queries(
                 if has_raw_skip
                 else {}
             )
+            intr_kw = {"x_v": ego_x_t[vi], "x_u": ego_x_t[ui]} if has_intr_nn else {}
             if hasattr(wm, "_compat_features"):
                 b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
-                o_logits = wm.predict_outcome_logits(zv, zu, rt, at, compat_feats=(b_prod, s_feats))
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at, compat_feats=(b_prod, s_feats), **intr_kw)
                 ok_02 = torch.cat([
                     torch.zeros(bsz, dtype=torch.long, device=device),
                     torch.full((bsz,), 2, dtype=torch.long, device=device),
@@ -782,7 +788,7 @@ def score_ecsc_queries(
                     **raw_ro_kw,
                 )
             else:
-                o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
+                o_logits = wm.predict_outcome_logits(zv, zu, rt, at, **intr_kw)
                 ok_02 = torch.cat([
                     torch.zeros(bsz, dtype=torch.long, device=device),
                     torch.full((bsz,), 2, dtype=torch.long, device=device),

@@ -506,22 +506,22 @@ def test_loto_soft_binned_nonnull_ece_penalty():
 
 
 def test_v13_canonical_locked_yaml_contract():
-    """Verify canonical_locked.yaml enables all v13 flags while preserving pac_delta=0.015."""
+    """Verify canonical_locked.yaml retains v13 flags updated for v14."""
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
 
     bs = ycfg["base_scorer"]
     assert bs["use_sign_mlp_ensemble"] is True
-    assert bs["sign_mlp_causal_logit_cap"] == pytest.approx(0.75)
+    assert bs["sign_mlp_causal_logit_cap"] == pytest.approx(1.10)
     assert bs["use_structural_gbdt_scorer"] is True
     assert bs["structural_gbdt_causal_residual_cap"] == pytest.approx(0.85)
 
     wm = ycfg["world_model"]
     assert wm["decoupled_nonnull_outcome_head"] is True
     assert wm["nonnull_head_tissue_free"] is False
-    assert wm["nonnull_zv_dropout"] == pytest.approx(0.25)
-    assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.5)
-    assert wm["loto_nonnull_ece_weight"] == pytest.approx(1.0)
+    assert wm["nonnull_zv_dropout"] == pytest.approx(0.15)
+    assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.0)
+    assert wm["loto_nonnull_ece_weight"] == pytest.approx(0.75)
     assert wm["loto_group_dro_eta"] == pytest.approx(2.0)
 
     cf = ycfg["conformal"]
-    assert cf["pac_delta"] == pytest.approx(0.015)
+    assert cf["pac_delta"] == pytest.approx(0.012)

@@ -195,23 +195,23 @@ def test_canonical_config_resolution_respects_yaml_and_cli_overrides() -> None:
     assert eff_canon["tv_gamma"] == 0.80
     assert eff_canon["use_mvcp"] is False
     assert eff_canon["use_mondrian_tv"] is True
-    assert eff_canon["loto_epochs"] == canon_cfg["world_model"]["loto_epochs"] == 25
+    assert eff_canon["loto_epochs"] == canon_cfg["world_model"]["loto_epochs"] == 20
     assert eff_canon["go_epochs"] == 30
 
     with_cli = argparse.Namespace(
-        primary_gamma=0.85, use_mvcp=True, use_mondrian_tv=False, loto_epochs=20, go_epochs=15
+        primary_gamma=0.85, use_mvcp=True, use_mondrian_tv=False, loto_epochs=15, go_epochs=15
     )
     eff_ov, ov = resolve_canonical_config(canon_cfg, with_cli)
     assert eff_ov["tv_gamma"] == 0.85
     assert eff_ov["use_mvcp"] is True
     assert eff_ov["use_mondrian_tv"] is False
-    assert eff_ov["loto_epochs"] == 20
+    assert eff_ov["loto_epochs"] == 15
     assert eff_ov["go_epochs"] == 15
     assert ov == {
         "primary_gamma": 0.85,
         "use_mvcp": True,
         "use_mondrian_tv": False,
-        "loto_epochs": 20,
+        "loto_epochs": 15,
         "go_epochs": 15,
     }
 

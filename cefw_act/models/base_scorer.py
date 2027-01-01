@@ -1970,6 +1970,7 @@ class StructuralGBDTScorer(nn.Module):
         causal_residual_cap: float = 0.0,
         causal_residual_l2: float = 1.0,
         causal_gamma_grid: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
+        linear_c_grid: Tuple[float, ...] = (0.01, 0.05, 0.2, 0.8),
     ):
         super().__init__()
         self.in_dim = int(in_dim)
@@ -1983,6 +1984,7 @@ class StructuralGBDTScorer(nn.Module):
         self.gbdt_min_samples_leaf = int(gbdt_min_samples_leaf)
         self.gbdt_l2_regularization = float(gbdt_l2_regularization)
         self.linear_c = float(linear_c)
+        self.linear_c_grid = tuple(float(c) for c in linear_c_grid)
         self.hgb_weight_grid = tuple(float(w) for w in hgb_weight_grid)
         self.causal_residual_cap = max(0.0, float(causal_residual_cap))
         self.causal_residual_l2 = max(1e-6, float(causal_residual_l2))
@@ -2007,8 +2009,10 @@ class StructuralGBDTScorer(nn.Module):
             p.requires_grad = False
 
         self._gbdt = None
+        self._gbdts: List[object] = []
         self._scaler = None
         self._logreg = None
+        self._selected_linear_c: float = float(linear_c)
         self._const_logit: Optional[float] = None
         self._is_fitted: bool = False
         self._struct_logit_cache: OrderedDict[Tuple[object, ...], torch.Tensor] = OrderedDict()
@@ -2259,6 +2263,7 @@ class StructuralGBDTScorer(nn.Module):
             p_bar = float(np.clip(np.mean(y_tr) if len(y_tr) > 0 else 0.5, 1e-4, 1.0 - 1e-4))
             self._const_logit = float(np.log(p_bar / (1.0 - p_bar)))
             self._gbdt = None
+            self._gbdts = []
             self._scaler = None
             self._logreg = None
             self._is_fitted = True
@@ -2274,30 +2279,60 @@ class StructuralGBDTScorer(nn.Module):
             )
             return {"val_auroc": 0.5, "hgb_blend_weight": 0.5, "causal_gamma": 0.0}, val_logits
 
-        eff_min_leaf = min(self.gbdt_min_samples_leaf, max(2, len(y_tr) // 6))
-        gbdt = HistGradientBoostingClassifier(
-            max_depth=self.gbdt_max_depth,
-            max_iter=self.gbdt_max_iter,
-            learning_rate=self.gbdt_learning_rate,
-            min_samples_leaf=eff_min_leaf,
-            l2_regularization=self.gbdt_l2_regularization,
-            early_stopping=False,
-            random_state=int(seed),
+        max_leaf_cap = max(2, len(y_tr) // 6)
+        hgb_configs = (
+            (3, 5.0, min(25, max_leaf_cap), int(seed)),
+            (5, 2.0, min(15, max_leaf_cap), int(seed) + 17),
         )
-        gbdt.fit(X_tr, y_tr)
+        gbdts: List[object] = []
+        for depth, l2_reg, min_leaf, hgb_seed in hgb_configs:
+            gbdt_m = HistGradientBoostingClassifier(
+                max_depth=depth,
+                max_iter=self.gbdt_max_iter,
+                learning_rate=self.gbdt_learning_rate,
+                min_samples_leaf=min_leaf,
+                l2_regularization=l2_reg,
+                early_stopping=False,
+                random_state=hgb_seed,
+            )
+            gbdt_m.fit(X_tr, y_tr)
+            gbdts.append(gbdt_m)
 
         scaler = StandardScaler()
         X_tr_scaled = scaler.fit_transform(X_tr)
-        logreg = LogisticRegression(
-            C=self.linear_c,
-            max_iter=500,
-            random_state=int(seed),
-        )
-        logreg.fit(X_tr_scaled, y_tr)
 
-        self._gbdt = gbdt
+        best_c = self.linear_c
+        if X_val is not None and y_val is not None and len(np.unique(y_val)) == 2 and len(self.linear_c_grid) > 0:
+            X_val_scaled = scaler.transform(X_val)
+            best_lr_auc = -1.0
+            logreg = None
+            for c_cand in self.linear_c_grid:
+                lr_cand = LogisticRegression(
+                    C=float(c_cand),
+                    max_iter=500,
+                    random_state=int(seed),
+                )
+                lr_cand.fit(X_tr_scaled, y_tr)
+                p_lr_cand = np.asarray(lr_cand.predict_proba(X_val_scaled)[:, 1], dtype=np.float64).ravel()
+                auc_lr = float(roc_auc_score(y_val, p_lr_cand))
+                if auc_lr > best_lr_auc + 1e-12:
+                    best_lr_auc = auc_lr
+                    best_c = float(c_cand)
+                    logreg = lr_cand
+            assert logreg is not None
+        else:
+            logreg = LogisticRegression(
+                C=self.linear_c,
+                max_iter=500,
+                random_state=int(seed),
+            )
+            logreg.fit(X_tr_scaled, y_tr)
+
+        self._gbdts = gbdts
+        self._gbdt = gbdts[0]
         self._scaler = scaler
         self._logreg = logreg
+        self._selected_linear_c = float(best_c)
         self._const_logit = None
         self._is_fitted = True
 
@@ -2305,7 +2340,7 @@ class StructuralGBDTScorer(nn.Module):
         val_logits_out: Optional[np.ndarray] = None
         val_auc = 0.5
         if X_val is not None and y_val is not None:
-            p_gbdt = np.asarray(gbdt.predict_proba(X_val)[:, 1], dtype=np.float64).ravel()
+            p_gbdt = self._predict_gbdt_proba(X_val)
             p_lr = np.asarray(logreg.predict_proba(scaler.transform(X_val))[:, 1], dtype=np.float64).ravel()
             if len(np.unique(y_val)) == 2:
                 p_default = 0.5 * p_gbdt + 0.5 * p_lr
@@ -2336,7 +2371,7 @@ class StructuralGBDTScorer(nn.Module):
             and "db_ek" in tr_feats
         )
         if has_tr_causal:
-            p_gbdt_tr = np.asarray(gbdt.predict_proba(X_tr)[:, 1], dtype=np.float64).ravel()
+            p_gbdt_tr = self._predict_gbdt_proba(X_tr)
             p_lr_tr = np.asarray(logreg.predict_proba(X_tr_scaled)[:, 1], dtype=np.float64).ravel()
             p_blend_tr = np.clip(best_w * p_gbdt_tr + (1.0 - best_w) * p_lr_tr, 1e-6, 1.0 - 1e-6)
             s_logit_tr_np = np.log(p_blend_tr / (1.0 - p_blend_tr)).astype(np.float32)
@@ -2428,7 +2463,15 @@ class StructuralGBDTScorer(nn.Module):
             "val_auroc": round(val_auc, 4),
             "hgb_blend_weight": round(float(best_w), 4),
             "causal_gamma": round(float(best_gamma), 4),
+            "linear_c": round(float(best_c), 4),
         }, val_logits_out
+
+    def _predict_gbdt_proba(self, X_mat: np.ndarray) -> np.ndarray:
+        if self._gbdts:
+            probs = [np.asarray(m.predict_proba(X_mat)[:, 1], dtype=np.float64).ravel() for m in self._gbdts]
+            return np.mean(probs, axis=0)
+        assert self._gbdt is not None
+        return np.asarray(self._gbdt.predict_proba(X_mat)[:, 1], dtype=np.float64).ravel()
 
     def _predict_logits_from_matrix(self, X_mat: np.ndarray, device: torch.device) -> torch.Tensor:
         n = int(X_mat.shape[0])
@@ -2436,11 +2479,11 @@ class StructuralGBDTScorer(nn.Module):
             return torch.zeros(0, dtype=torch.float32, device=device)
         if not self._is_fitted:
             return torch.zeros(n, dtype=torch.float32, device=device)
-        if self._const_logit is not None or self._gbdt is None or self._logreg is None or self._scaler is None:
+        if self._const_logit is not None or (not self._gbdts and self._gbdt is None) or self._logreg is None or self._scaler is None:
             val = 0.0 if self._const_logit is None else float(self._const_logit)
             return torch.full((n,), val, dtype=torch.float32, device=device)
         w = float(self.hgb_blend_weight.item())
-        p_gbdt = np.asarray(self._gbdt.predict_proba(X_mat)[:, 1], dtype=np.float64).ravel()
+        p_gbdt = self._predict_gbdt_proba(X_mat)
         p_lr = np.asarray(self._logreg.predict_proba(self._scaler.transform(X_mat))[:, 1], dtype=np.float64).ravel()
         p_blend = np.clip(w * p_gbdt + (1.0 - w) * p_lr, 1e-6, 1.0 - 1e-6)
         logits_np = np.log(p_blend / (1.0 - p_blend)).astype(np.float32)

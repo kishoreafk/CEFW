@@ -436,7 +436,7 @@ def test_v9_canonical_locked_yaml_contract():
     assert ycfg["base_scorer"]["num_ensemble_members"] == 3
     assert ycfg["base_scorer"]["use_sign_mlp_ensemble"] is True
     assert ycfg["base_scorer"]["sign_mlp_num_members"] == 3
-    assert ycfg["base_scorer"]["sign_mlp_epochs"] == 40
+    assert ycfg["base_scorer"]["sign_mlp_epochs"] == 35
     # v10 reverted regressing v9 world-model flags to opt-in off while preserving NNLS stacking
     assert ycfg["world_model"]["tissue_balanced_outcome_ce"] is False
     assert ycfg["world_model"]["tissue_cal_reg_weight"] == pytest.approx(0.0)
