@@ -499,15 +499,15 @@ def test_v16_canonical_locked_yaml_and_runner_wiring():
 
     # Preserved epoch budgets & mask_unseen_tissue_ego
     assert ycfg["world_model"]["ens_epochs"] == 50
-    assert ycfg["jepa_baseline"]["epochs"] == 20
-    assert ycfg["go_cbed_baseline"]["epochs"] == 20
+    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
     assert ycfg["world_model"]["mask_unseen_tissue_ego"] is True
 
     # v16/v17 Gap 1 & Gap 2 config keys
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
     assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v21 tuned 2.0 -> 2.5 with std_weight=0.20
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v22 reverted 2.5 -> 2.0 with std_weight=0.25
 
     # Runner wiring
     ep_src = inspect.getsource(rcl.run_locked_episode)

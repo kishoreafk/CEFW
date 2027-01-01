@@ -688,6 +688,7 @@ def score_ecsc_queries(
     shortlist_agree_weight: float = 0.0,
     error_directed_weight: float = 0.0,
     shortlist_agree_misclass_focus: bool = False,
+    shortlist_agree_only: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -1012,7 +1013,10 @@ def score_ecsc_queries(
                     i_curr = (eta_v >= tau_k).float()
                     misclass_w = 0.25 + 0.75 * (p_in_post - i_curr).abs()
                     agree_gain = misclass_w * agree_gain
-                ecsc = ecsc + eff_agree_w * agree_gain
+                if shortlist_agree_only:
+                    ecsc = eff_agree_w * agree_gain
+                else:
+                    ecsc = ecsc + eff_agree_w * agree_gain
             if eff_err_dir_w > 0.0:
                 err_dir = p_in_post - (eta_v >= tau_k).float()
                 e_mu_edge = (pred_probs_t * pred_mu_t).sum(dim=-1)

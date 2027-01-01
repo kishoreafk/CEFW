@@ -467,7 +467,7 @@ def test_v15_canonical_locked_yaml_and_runner_wiring():
 
     # 1. AUSSC J@50
     assert ycfg["acquisition"]["canonical_use_tau_cal"] is True  # v19 restored tau_cal with shortlist_agree_weight
-    assert ycfg["acquisition"]["canonical_include_margin"] is True
+    assert ycfg["acquisition"]["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
 
@@ -477,8 +477,8 @@ def test_v15_canonical_locked_yaml_and_runner_wiring():
 
     # 4. Dual-T4 15-Seed Runtime
     assert ycfg["world_model"]["ens_epochs"] == 50
-    assert ycfg["jepa_baseline"]["epochs"] == 20
-    assert ycfg["go_cbed_baseline"]["epochs"] == 20
+    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
 
     # Runner wiring
     ep_src = inspect.getsource(rcl.run_locked_episode)

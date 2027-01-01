@@ -326,26 +326,26 @@ def test_v18_canonical_locked_yaml_and_wiring():
     assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.012)
     assert ycfg["world_model"]["ens_epochs"] == 50
     assert ycfg["world_model"]["loto_epochs"] == 20
-    assert ycfg["jepa_baseline"]["epochs"] == 20
-    assert ycfg["go_cbed_baseline"]["epochs"] == 20
+    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
     assert ycfg["world_model"]["mask_unseen_tissue_ego"] is True
 
     # v18 Target 1 config keys
     acq = ycfg["acquisition"]
     assert acq["canonical_unsigned_cross_gain"] is False  # v20 uses error_directed_weight
-    assert acq["canonical_include_margin"] is True
+    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert acq["canonical_topk_var_reduction"] is False
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)  # v21 removed undirected shift dilution
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)  # v19 replaced with shortlist_agree_weight
-    assert acq["canonical_temperature"] == pytest.approx(0.20)  # v21 tuned 0.18 -> 0.20
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.72)  # v21 tuned 0.80 -> 0.72
+    assert acq["canonical_temperature"] == pytest.approx(0.10)  # v22 tightened 0.20 -> 0.10
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.90)  # v22 increased 0.72 -> 0.90
     # Shared baseline defaults remain intact
     assert acq["temperature"] == pytest.approx(0.5)
 
-    # v18/v19/v20/v21 Target 2 config keys
+    # v18/v19/v20/v21/v22 Target 2 config keys
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v21 tuned 2.0 -> 2.5 with std_weight=0.20
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v22 reverted 2.5 -> 2.0 with std_weight=0.25
     assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(0.0)
     assert ycfg["world_model"]["loto_decoupled_fold_agg"] == "median"
 

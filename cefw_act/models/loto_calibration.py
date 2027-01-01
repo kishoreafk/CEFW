@@ -898,10 +898,10 @@ def fit_decoupled_loto_calibration(
       - `fold_agg="median"`: independently fits `(log_T_nn^(f), b_nn^(f))` per held-out tissue
         fold `f` (when >= 2 folds) and aggregates via coordinate-wise median for outlier immunity.
       - `eb_shrink_b=True` (when `fold_agg="median"` and >= 2 folds): applies positive-part
-        James-Stein / Empirical-Bayes shrinkage to `b_nn` toward `0.0` using inter-fold variance
-        (full variance on sign disagreement across tissues, standard error squared otherwise),
-        followed by a strict G_0 LOTO OOF non-degradation gate reverting to identity if OOF
-        objective does not improve.
+        James-Stein / Empirical-Bayes shrinkage to both `b_nn` and `log_T_nn` toward `0.0`
+        (`T_nn = 1.0`) using inter-fold variance (full variance on sign disagreement across
+        tissues, standard error squared otherwise), followed by a strict G_0 LOTO OOF
+        non-degradation gate reverting to identity if OOF objective does not improve.
     Optimizes T_sign independently on non-null LOTO OOF sign NLL within t_sign_bounds.
     """
     if fold_agg not in ("auto", "median"):
@@ -915,6 +915,7 @@ def fit_decoupled_loto_calibration(
             "fold_agg": fold_agg,
             "eb_shrink_b": bool(eb_shrink_b),
             "eb_shrink_b_factor": None,
+            "eb_shrink_factor_lt": None,
             "oof_gate_reverted": False,
         }
 
@@ -1006,6 +1007,7 @@ def fit_decoupled_loto_calibration(
     )
 
     eb_shrink_b_factor: Optional[float] = None
+    eb_shrink_factor_lt: Optional[float] = None
     oof_gate_reverted = False
     if fold_agg == "median" and fold_masks is not None and len(fold_masks) >= 2:
         fold_log_ts: List[float] = []
@@ -1055,6 +1057,15 @@ def fit_decoupled_loto_calibration(
             shrink_b = max(0.0, 1.0 - noise_b / max(best_b_nn * best_b_nn + noise_b, 1e-8))
             eb_shrink_b_factor = round(float(shrink_b), 6)
             best_b_nn = float(np.clip(best_b_nn * shrink_b, b_lo, b_hi))
+            if len(fold_log_ts) >= 2:
+                var_lt = float(np.var(fold_log_ts, ddof=1))
+                if min(fold_log_ts) < 0.0 < max(fold_log_ts):
+                    noise_lt = var_lt
+                else:
+                    noise_lt = var_lt / float(len(fold_log_ts))
+                shrink_lt = max(0.0, 1.0 - noise_lt / max(best_lt_nn * best_lt_nn + noise_lt, 1e-8))
+                eb_shrink_factor_lt = round(float(shrink_lt), 6)
+                best_lt_nn = float(np.clip(best_lt_nn * shrink_lt, log_t_nn_lo, log_t_nn_hi))
             if _eval_nn_obj(best_lt_nn, best_b_nn, include_reg=False) >= obj_before:
                 best_lt_nn = init_lt_nn
                 best_b_nn = init_b_nn
@@ -1132,6 +1143,7 @@ def fit_decoupled_loto_calibration(
         "fold_agg": fold_agg,
         "eb_shrink_b": bool(eb_shrink_b),
         "eb_shrink_b_factor": eb_shrink_b_factor,
+        "eb_shrink_factor_lt": eb_shrink_factor_lt,
         "oof_gate_reverted": oof_gate_reverted,
         "t_nn_bounds": [t_nn_lo, t_nn_hi],
         "t_sign_bounds": [t_sign_lo, t_sign_hi],

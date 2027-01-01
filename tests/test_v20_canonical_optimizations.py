@@ -445,12 +445,12 @@ def test_v20_canonical_locked_yaml_and_runner_wiring():
 
     # Target 1: world_model settings
     wm = ycfg["world_model"]
-    assert wm["epochs"] == 40
+    assert wm["epochs"] == 30  # v22 trimmed det baseline 40 -> 30
     assert wm["ens_epochs"] == 50
     assert wm["loto_epochs"] == 20
     assert wm["outcome_unweighted_ce"] is True
-    assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v21 tuned 2.0 -> 2.5
-    assert wm["nonnull_tissue_std_weight"] == pytest.approx(0.20)  # v21 tuned 0.25 -> 0.20
+    assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.0)  # v22 reverted 2.5 -> 2.0
+    assert wm["nonnull_tissue_std_weight"] == pytest.approx(0.25)  # v22 reverted 0.20 -> 0.25
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
     assert wm["loto_decoupled_fold_agg"] == "median"
     assert wm["loto_group_dro_eta"] == pytest.approx(0.0)
@@ -465,13 +465,13 @@ def test_v20_canonical_locked_yaml_and_runner_wiring():
     assert acq["canonical_shortlist_agree_weight"] == pytest.approx(3.0)  # v21 misclass-focused agree_gain
     assert acq["canonical_unsigned_cross_gain"] is False
     assert acq["canonical_use_tau_cal"] is True
-    assert acq["canonical_include_margin"] is True
+    assert acq["canonical_include_margin"] is False  # v22 uses shortlist_agree_only
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)  # v21 removed undirected shift dilution
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)
     assert acq["canonical_topk_var_reduction"] is False
     assert acq["canonical_lucb_balance"] is False
-    assert acq["canonical_temperature"] == pytest.approx(0.20)  # v21 tuned 0.18 -> 0.20
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.72)  # v21 tuned 0.80 -> 0.72
+    assert acq["canonical_temperature"] == pytest.approx(0.10)  # v22 tightened 0.20 -> 0.10
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.90)  # v22 increased 0.72 -> 0.90
 
     # Runner wiring strictly inside cefw_canonical (baselines untouched)
     ep_src = inspect.getsource(rcl.run_locked_episode)

@@ -518,7 +518,7 @@ def test_v13_canonical_locked_yaml_contract():
     wm = ycfg["world_model"]
     assert wm["decoupled_nonnull_outcome_head"] is True
     assert wm["nonnull_head_tissue_free"] is False
-    assert wm["nonnull_zv_dropout"] == pytest.approx(0.15)
+    assert wm["nonnull_zv_dropout"] == pytest.approx(0.20)  # v22 increased 0.15 -> 0.20
     assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.0)
     assert wm["loto_nonnull_ece_weight"] == pytest.approx(0.75)
     assert wm["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
