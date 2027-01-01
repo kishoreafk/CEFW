@@ -480,11 +480,17 @@ def _nonnull_tissue_moment_penalty(
         return torch.where(n_present >= 2.0, pen, o_f.new_tensor(0.0))
 
 
-def _nonnull_logit_l2_penalty(o_logits: torch.Tensor) -> torch.Tensor:
-    """vmap-safe FP32 L2 regularization on non-null log-odds logit_nn = logaddexp(o_0, o_2) - o_1."""
+def _nonnull_logit_l2_penalty(o_logits: torch.Tensor, centered: bool = False) -> torch.Tensor:
+    """vmap-safe FP32 L2 regularization on non-null log-odds logit_nn = logaddexp(o_0, o_2) - o_1.
+
+    When centered=True, penalizes variance (logit_nn - logit_nn.mean())^2 so logit spread is
+    regularized without biasing the batch mean away from the empirical non-null prior.
+    """
     with fp32_autocast(o_logits.device):
         o_f = o_logits.float()
         logit_nn = torch.logaddexp(o_f[:, 0], o_f[:, 2]) - o_f[:, 1]
+        if centered:
+            return (logit_nn - logit_nn.mean()).pow(2).mean()
         return logit_nn.pow(2).mean()
 
 
@@ -492,15 +498,21 @@ def _decoupled_cal_probs_torch(
     o_logits: torch.Tensor,
     decoupled_cal: Dict[str, float],
 ) -> torch.Tensor:
-    """Apply factorized (T_nn, b_nn, T_sign) calibration to 3-class logits [..., 3] -> valid simplex probs."""
+    """Apply factorized (T_nn, b_nn, T_sign[, mu_nn]) calibration to 3-class logits [..., 3] -> valid simplex probs."""
     t_nn = max(float(decoupled_cal.get("T_nn", 1.0)), 1e-4)
     b_nn = float(decoupled_cal.get("b_nn", 0.0))
     t_sign = max(float(decoupled_cal.get("T_sign", 1.0)), 1e-4)
+    mu_nn = decoupled_cal.get("mu_nn", None)
     with fp32_autocast(o_logits.device):
         l_f = o_logits.float()
         l_nn = torch.logaddexp(l_f[..., 0], l_f[..., 2]) - l_f[..., 1]
         l_sign = l_f[..., 2] - l_f[..., 0]
-        p_nn = torch.sigmoid((l_nn + b_nn) / t_nn)
+        if mu_nn is not None:
+            mu_val = float(mu_nn)
+            l_cal = mu_val + (l_nn - mu_val) / t_nn + b_nn
+        else:
+            l_cal = (l_nn + b_nn) / t_nn
+        p_nn = torch.sigmoid(l_cal)
         p_pos = torch.sigmoid(l_sign / t_sign)
         return torch.stack([p_nn * (1.0 - p_pos), 1.0 - p_nn, p_nn * p_pos], dim=-1)
 
@@ -1257,6 +1269,7 @@ def train_cefw_world_model(
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     nonnull_logit_l2 = float(cfg.get("nonnull_logit_l2", 0.0))
+    nonnull_logit_l2_centered = bool(cfg.get("nonnull_logit_l2_centered", False))
     outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
@@ -1374,7 +1387,9 @@ def train_cefw_world_model(
                         o_logits, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                     )
                 if nonnull_logit_l2 > 0.0:
-                    loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(o_logits)
+                    loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(
+                        o_logits, centered=nonnull_logit_l2_centered
+                    )
 
                 z_prime, delta_hat = model.rollout(
                     zt_v, zt_u, tr_rel[it], tr_anc[it], tr_oidx[it],
@@ -1517,7 +1532,9 @@ def train_cefw_world_model(
                             o_l, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                         )
                     if nonnull_logit_l2 > 0.0:
-                        l_ce = l_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(o_l)
+                        l_ce = l_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(
+                            o_l, centered=nonnull_logit_l2_centered
+                        )
                 if polish_scaler is not None:
                     polish_scaler.scale(l_ce).backward()
                     polish_scaler.unscale_(opt_h)
@@ -2050,6 +2067,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             nonnull_tissue_moment_weight = float(kwargs.get("nonnull_tissue_moment_weight", 0.0))
             nonnull_tissue_std_weight = float(kwargs.get("nonnull_tissue_std_weight", 0.5))
             nonnull_logit_l2 = float(kwargs.get("nonnull_logit_l2", 0.0))
+            nonnull_logit_l2_centered = bool(kwargs.get("nonnull_logit_l2_centered", False))
             cls_tid_b = kwargs.get("cls_tid", None)
             cls_tissue_w_b = kwargs.get("cls_tissue_w", None)
             num_tissues = int(kwargs.get("num_tissues", 0))
@@ -2114,7 +2132,9 @@ class CEFWProbabilisticMember(CEFWWorldModel):
                     o_logits, cls_tid_b, num_tissues, std_weight=nonnull_tissue_std_weight
                 )
             if nonnull_logit_l2 > 0.0:
-                loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(o_logits)
+                loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(
+                    o_logits, centered=nonnull_logit_l2_centered
+                )
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(
                 zt_v, zt_u, tr_rel_b, tr_anc_b, tr_oidx_b, x_v=tr_xv_b, x_u=tr_xu_b
@@ -2179,13 +2199,16 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             var_c = kwargs["var_c"]
             cov_c = kwargs["cov_c"]
             nonnull_logit_l2 = float(kwargs.get("nonnull_logit_l2", 0.0))
+            nonnull_logit_l2_centered = bool(kwargs.get("nonnull_logit_l2_centered", False))
             xu_eff = self._prepare_outcome_xu(xu_b)
             z_both = self.encode(torch.cat([xv_b, xu_eff], dim=0))
             zv, zu = z_both.chunk(2, dim=0)
             logits = self.predict_outcome_logits(zv, zu, rt_b, at_b, x_v=xv_b, x_u=xu_eff, xu_already_masked=True)
             loss_ce = F.cross_entropy(logits, yy_b, weight=ce_w)
             if nonnull_logit_l2 > 0.0:
-                loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(logits)
+                loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(
+                    logits, centered=nonnull_logit_l2_centered
+                )
             loss_vic, _, _ = compute_vicreg_reg(z_both, var_coeff=var_c, cov_coeff=cov_c)
             return loss_ce + 0.5 * loss_vic
         raise ValueError(f"Unknown CEFWProbabilisticMember.forward mode: {_mode}")
@@ -2636,6 +2659,7 @@ def _train_prob_member(
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     nonnull_logit_l2 = float(cfg.get("nonnull_logit_l2", 0.0))
+    nonnull_logit_l2_centered = bool(cfg.get("nonnull_logit_l2_centered", False))
     outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
@@ -2756,7 +2780,9 @@ def _train_prob_member(
                         o_logits, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                     )
                 if nonnull_logit_l2 > 0.0:
-                    loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(o_logits)
+                    loss_ce = loss_ce + nonnull_logit_l2 * _nonnull_logit_l2_penalty(
+                        o_logits, centered=nonnull_logit_l2_centered
+                    )
 
                 if getattr(model, "delta_raw_feature_skip", False):
                     z_prime, mu_hat, lv_hat = model.rollout_dist(
@@ -2883,6 +2909,7 @@ def train_cefw_ensemble(
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     nonnull_logit_l2 = float(cfg.get("nonnull_logit_l2", 0.0))
+    nonnull_logit_l2_centered = bool(cfg.get("nonnull_logit_l2_centered", False))
     outcome_unweighted_ce = bool(cfg.get("outcome_unweighted_ce", False))
     wm_ema_decay = float(cfg.get("wm_ema_decay", 0.0))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
@@ -2989,6 +3016,7 @@ def train_cefw_ensemble(
         "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
         "nonnull_tissue_std_weight": nonnull_tissue_std_weight,
         "nonnull_logit_l2": nonnull_logit_l2,
+        "nonnull_logit_l2_centered": nonnull_logit_l2_centered,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
@@ -3296,6 +3324,7 @@ def train_loto_outcome_folds(
     nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
     nonnull_s_drop = float(wm_cfg.get("nonnull_s_dropout", 0.0))
     nonnull_logit_l2 = float(wm_cfg.get("nonnull_logit_l2", 0.0))
+    nonnull_logit_l2_centered = bool(wm_cfg.get("nonnull_logit_l2_centered", False))
     nonnull_intrinsic = bool(wm_cfg.get("nonnull_intrinsic_only", False))
     mask_unseen_tissue_ego = bool(wm_cfg.get("mask_unseen_tissue_ego", False))
     for fi, tr_idx, _ in fold_specs:
@@ -3338,6 +3367,7 @@ def train_loto_outcome_folds(
         "var_c": var_c,
         "cov_c": cov_c,
         "nonnull_logit_l2": nonnull_logit_l2,
+        "nonnull_logit_l2_centered": nonnull_logit_l2_centered,
     }
 
     def _fold_step(p, b, idx_f, ce_w_f):

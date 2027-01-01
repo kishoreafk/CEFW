@@ -388,6 +388,9 @@ def run_locked_episode(
             canon_shortlist_agree_post_tau = bool(
                 cfg["acquisition"].get("canonical_shortlist_agree_post_tau", False)
             )
+            canon_shortlist_agree_post_tau_alpha = float(
+                cfg["acquisition"].get("canonical_shortlist_agree_post_tau_alpha", 0.5)
+            )
             canon_error_directed_weight = float(
                 cfg["acquisition"].get("canonical_error_directed_weight", 0.0)
             )
@@ -412,6 +415,7 @@ def run_locked_episode(
                 shortlist_agree_misclass_focus=canon_shortlist_agree_misclass_focus,
                 shortlist_agree_only=canon_shortlist_agree_only,
                 shortlist_agree_post_tau=canon_shortlist_agree_post_tau,
+                shortlist_agree_post_tau_alpha=canon_shortlist_agree_post_tau_alpha,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:
@@ -642,6 +646,9 @@ def _worker_canonical_seed(
             cfg["world_model"].get("loto_decoupled_calibration", False),
         )
     )
+    loto_decoupled_center_temp = bool(
+        cfg["world_model"].get("loto_decoupled_center_temp", False)
+    )
     t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
         oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
         seed=seed,
@@ -653,6 +660,7 @@ def _worker_canonical_seed(
         nll_weighting=loto_nll_weighting,
         class_prior_bias=loto_class_prior_bias,
         decoupled_calibration=loto_decoupled_cal,
+        decoupled_center_temp=loto_decoupled_center_temp,
     )
 
     use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
