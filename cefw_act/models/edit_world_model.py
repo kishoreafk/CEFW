@@ -450,10 +450,11 @@ def _nonnull_tissue_moment_penalty(
     num_tissues: int,
     min_per_tissue: int = 2,
     eps: float = 1e-4,
+    std_weight: float = 0.5,
 ) -> torch.Tensor:
     """vmap-safe 1D V-REx/CORAL moment invariance on scalar non-null log-odds across G_0 tissues.
 
-    Penalizes var_across_tissues(mean_t) + 0.5 * var_across_tissues(std_t) where
+    Penalizes var_across_tissues(mean_t) + std_weight * var_across_tissues(std_t) where
     logit_nn = logsumexp(l_0, l_2) - l_1, using fixed-shape masked sums (no .item() or torch.unique).
     """
     if cls_tid is None or num_tissues < 2:
@@ -475,7 +476,7 @@ def _nonnull_tissue_moment_penalty(
         var_mean_t = (((mean_t - grand_mean).pow(2)) * t_present).sum() / n_denom
         grand_std = (std_t * t_present).sum() / n_denom
         var_std_t = (((std_t - grand_std).pow(2)) * t_present).sum() / n_denom
-        pen = var_mean_t + 0.5 * var_std_t
+        pen = var_mean_t + float(std_weight) * var_std_t
         return torch.where(n_present >= 2.0, pen, o_f.new_tensor(0.0))
 
 
@@ -1242,6 +1243,7 @@ def train_cefw_world_model(
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
+    nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     use_amp = bool(cfg.get("use_amp", True))
@@ -1351,7 +1353,7 @@ def train_cefw_world_model(
                     and num_tissues >= 2
                 ):
                     loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
-                        o_logits, cls_tid[ic], num_tissues
+                        o_logits, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                     )
 
                 z_prime, delta_hat = model.rollout(
@@ -1492,7 +1494,7 @@ def train_cefw_world_model(
                         and num_tissues >= 2
                     ):
                         l_ce = l_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
-                            o_l, cls_tid[ic], num_tissues
+                            o_l, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                         )
                 if polish_scaler is not None:
                     polish_scaler.scale(l_ce).backward()
@@ -2022,6 +2024,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             tissue_cal_reg_weight = float(kwargs.get("tissue_cal_reg_weight", 0.0))
             tissue_coral_weight = float(kwargs.get("tissue_coral_weight", 0.0))
             nonnull_tissue_moment_weight = float(kwargs.get("nonnull_tissue_moment_weight", 0.0))
+            nonnull_tissue_std_weight = float(kwargs.get("nonnull_tissue_std_weight", 0.5))
             cls_tid_b = kwargs.get("cls_tid", None)
             cls_tissue_w_b = kwargs.get("cls_tissue_w", None)
             num_tissues = int(kwargs.get("num_tissues", 0))
@@ -2083,7 +2086,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
                 and num_tissues >= 2
             ):
                 loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
-                    o_logits, cls_tid_b, num_tissues
+                    o_logits, cls_tid_b, num_tissues, std_weight=nonnull_tissue_std_weight
                 )
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(
@@ -2598,6 +2601,7 @@ def _train_prob_member(
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
+    nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
@@ -2710,7 +2714,7 @@ def _train_prob_member(
                     and num_tissues >= 2
                 ):
                     loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
-                        o_logits, cls_tid[ic], num_tissues
+                        o_logits, cls_tid[ic], num_tissues, std_weight=nonnull_tissue_std_weight
                     )
 
                 if getattr(model, "delta_raw_feature_skip", False):
@@ -2836,6 +2840,7 @@ def train_cefw_ensemble(
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
+    nonnull_tissue_std_weight = float(cfg.get("nonnull_tissue_std_weight", 0.5))
     wm_ema_decay = float(cfg.get("wm_ema_decay", 0.0))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     calibrate_delta_scale = bool(cfg.get("calibrate_delta_scale", False))
@@ -2935,6 +2940,7 @@ def train_cefw_ensemble(
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
         "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
+        "nonnull_tissue_std_weight": nonnull_tissue_std_weight,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,

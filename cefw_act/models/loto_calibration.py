@@ -1138,6 +1138,7 @@ def _train_loto_fold_ensemble_vmap(
     tissue_cal_reg_weight = float(fold_cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(fold_cfg.get("tissue_coral_weight", 0.0))
     nonnull_tissue_moment_weight = float(fold_cfg.get("nonnull_tissue_moment_weight", 0.0))
+    nonnull_tissue_std_weight = float(fold_cfg.get("nonnull_tissue_std_weight", 0.5))
     faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
@@ -1232,6 +1233,7 @@ def _train_loto_fold_ensemble_vmap(
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
         "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
+        "nonnull_tissue_std_weight": nonnull_tissue_std_weight,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,

@@ -94,7 +94,8 @@ world_model:
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
   tissue_coral_weight: 0.0
-  nonnull_tissue_moment_weight: 1.5
+  nonnull_tissue_moment_weight: 2.5
+  nonnull_tissue_std_weight: 0.05
   outcome_zu_dropout: 0.35
   outcome_zu_mixup_alpha: 0.3
   lambda_delta: 8.0
@@ -139,12 +140,13 @@ acquisition:
   eps_greedy: 0.05
   temperature: 0.5
   stability_top_k: 50
-  canonical_use_tau_cal: false
+  canonical_use_tau_cal: true
   canonical_include_margin: true
   canonical_unsigned_cross_gain: true
   canonical_topk_var_reduction: false
   canonical_lucb_balance: false
   canonical_exp_shift_weight: 0.15
-  canonical_post_discrepancy_weight: 0.50
-  canonical_temperature: 0.15
-  canonical_diversity_rho: 0.85
+  canonical_post_discrepancy_weight: 0.0
+  canonical_shortlist_agree_weight: 1.0
+  canonical_temperature: 0.35
+  canonical_diversity_rho: 0.65

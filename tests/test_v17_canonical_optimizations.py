@@ -433,7 +433,7 @@ def test_v17_canonical_locked_yaml_and_runner_wiring():
     # v17/v18 Target 2 config keys
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
     assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(1.5)  # v18 increased 0.25 -> 1.5
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(2.5)  # v19 increased 1.5 -> 2.5 with std_weight=0.05
 
     # Runner wiring
     ep_src = inspect.getsource(rcl.run_locked_episode)
