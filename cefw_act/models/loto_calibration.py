@@ -560,6 +560,37 @@ def partition_loto_fold_replay(
     return fold_train, fold_inner_val, fold_eval
 
 
+_SOFT_ECE_BIN_CENTERS = np.linspace(0.05, 0.95, 10, dtype=np.float64)
+
+
+def _soft_binned_nonnull_ece(
+    p_nn: np.ndarray,
+    y_nn: np.ndarray,
+    sample_w: Optional[np.ndarray] = None,
+    centers: np.ndarray = _SOFT_ECE_BIN_CENTERS,
+    bandwidth: float = 0.08,
+) -> float:
+    """Differentiable smooth Gaussian-kernel soft-binned non-null ECE over [0.05, 0.95]."""
+    p = np.asarray(p_nn, dtype=np.float64)
+    y = np.asarray(y_nn, dtype=np.float64)
+    if len(p) == 0:
+        return 0.0
+    diff = (p[:, None] - centers[None, :]) / max(float(bandwidth), 1e-4)
+    kern = np.exp(-0.5 * np.clip(diff * diff, 0.0, 80.0))
+    assign = kern / np.maximum(kern.sum(axis=1, keepdims=True), 1e-12)  # [N, B]
+    if sample_w is None:
+        w = np.ones(len(p), dtype=np.float64)
+    else:
+        w = np.asarray(sample_w, dtype=np.float64)
+    w_tot = float(np.maximum(w.sum(), 1e-12))
+    wa = w[:, None] * assign  # [N, B]
+    w_bin = wa.sum(axis=0)  # [B]
+    err_bin = (wa * (p - y)[:, None]).sum(axis=0) / np.maximum(w_bin, 1e-12)
+    eps = 1e-4
+    smooth_abs = np.sqrt(err_bin * err_bin + eps * eps) - eps
+    return float(np.sum((w_bin / w_tot) * smooth_abs))
+
+
 def fit_ensemble_outcome_temperature(
     logits_members: np.ndarray,
     y_idx: np.ndarray,
@@ -571,6 +602,7 @@ def fit_ensemble_outcome_temperature(
     tissue_variance_shrinkage: bool = False,
     nonnull_brier_weight: float = 0.0,
     group_dro_eta: float = 0.0,
+    nonnull_ece_weight: float = 0.0,
 ) -> Tuple[float, Optional[np.ndarray], dict]:
     """Fit scalar T_out on per-member OOF logits [M, N, 3] using exact ensemble aggregation.
 
@@ -631,6 +663,7 @@ def fit_ensemble_outcome_temperature(
     eff_bias_l2 = max(float(bias_l2), 0.0)
     eff_nn_brier_w = max(float(nonnull_brier_weight), 0.0)
     eff_group_dro_eta = max(float(group_dro_eta), 0.0)
+    eff_nn_ece_w = max(float(nonnull_ece_weight), 0.0)
     y_nn_arr = (y_arr != 1).astype(np.float64)
     fold_masks = (
         [fold_arr == fid for fid in uniq_folds]
@@ -645,10 +678,11 @@ def fit_ensemble_outcome_temperature(
             1.0,
         )
         losses = -np.log(p[row_idx, y_arr])
+        need_p_nn = eff_nn_brier_w > 0.0 or eff_nn_ece_w > 0.0
         if eff_group_dro_eta > 0.0 and fold_masks is not None and len(fold_masks) >= 2:
             # Smooth GroupDRO / worst-tissue LogSumExp objective (Sagawa et al., ICLR 2020)
             # strictly over observed G_0 LOTO folds so opposing tissue biases cannot cancel out.
-            p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7) if eff_nn_brier_w > 0.0 else None
+            p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7) if need_p_nn else None
             fold_losses = []
             for mf in fold_masks:
                 if not np.any(mf):
@@ -661,6 +695,8 @@ def fit_ensemble_outcome_temperature(
                     brier_f = float(np.sum(sw_f * (diff_f ** 2)) / sw_f_sum)
                     mce_f = float(np.sum(sw_f * diff_f) / sw_f_sum) ** 2
                     lf += eff_nn_brier_w * (brier_f + 5.0 * mce_f)
+                if eff_nn_ece_w > 0.0 and p_nn is not None:
+                    lf += eff_nn_ece_w * _soft_binned_nonnull_ece(p_nn[mf], y_nn_arr[mf], sample_w=sw_f)
                 fold_losses.append(lf)
             fl_arr = np.asarray(fold_losses, dtype=np.float64)
             m_fl = float(np.max(fl_arr))
@@ -670,11 +706,14 @@ def fit_ensemble_outcome_temperature(
                 * np.log(float(np.mean(np.exp(np.clip(eff_group_dro_eta * (fl_arr - m_fl), -60.0, 0.0)))))
             )
         nll = float(np.sum(sample_w * losses) / w_sum)
-        if eff_nn_brier_w > 0.0:
+        if need_p_nn:
             p_nn = np.clip(p[:, 0] + p[:, 2], 1e-7, 1.0 - 1e-7)
-            brier_nn = float(np.sum(sample_w * ((p_nn - y_nn_arr) ** 2)) / w_sum)
-            mean_cal_err_nn = float(np.sum(sample_w * (p_nn - y_nn_arr)) / w_sum) ** 2
-            return nll + eff_nn_brier_w * (brier_nn + 5.0 * mean_cal_err_nn)
+            if eff_nn_brier_w > 0.0:
+                brier_nn = float(np.sum(sample_w * ((p_nn - y_nn_arr) ** 2)) / w_sum)
+                mean_cal_err_nn = float(np.sum(sample_w * (p_nn - y_nn_arr)) / w_sum) ** 2
+                nll += eff_nn_brier_w * (brier_nn + 5.0 * mean_cal_err_nn)
+            if eff_nn_ece_w > 0.0:
+                nll += eff_nn_ece_w * _soft_binned_nonnull_ece(p_nn, y_nn_arr, sample_w=sample_w)
         return nll
 
     if class_prior_bias:
@@ -727,12 +766,15 @@ def fit_ensemble_outcome_temperature(
                     bv = np.array([float(p_3[1]), float(p_3[2]), -float(p_3[1] + p_3[2])], dtype=np.float64)
                     pf = np.clip(ensemble_probs_from_member_logits_np(lm_f, temp=t_f, logit_bias=bv), 1e-7, 1.0)
                     loss_f = float(-np.mean(np.log(pf[r_f, y_f])))
-                    if eff_nn_brier_w > 0.0:
+                    if eff_nn_brier_w > 0.0 or eff_nn_ece_w > 0.0:
                         p_nn_f = np.clip(pf[:, 0] + pf[:, 2], 1e-7, 1.0 - 1e-7)
-                        loss_f += eff_nn_brier_w * (
-                            float(np.mean((p_nn_f - y_nn_f) ** 2))
-                            + 5.0 * (float(np.mean(p_nn_f - y_nn_f)) ** 2)
-                        )
+                        if eff_nn_brier_w > 0.0:
+                            loss_f += eff_nn_brier_w * (
+                                float(np.mean((p_nn_f - y_nn_f) ** 2))
+                                + 5.0 * (float(np.mean(p_nn_f - y_nn_f)) ** 2)
+                            )
+                        if eff_nn_ece_w > 0.0:
+                            loss_f += eff_nn_ece_w * _soft_binned_nonnull_ece(p_nn_f, y_nn_f)
                     return loss_f + eff_bias_l2 * float(np.sum(bv ** 2))
 
                 res_fb = minimize(
@@ -785,6 +827,7 @@ def fit_ensemble_outcome_temperature(
             "tissue_balanced": tissue_balanced,
             "bias_l2": eff_bias_l2,
             "nonnull_brier_weight": eff_nn_brier_w,
+            "nonnull_ece_weight": eff_nn_ece_w,
             "group_dro_eta": eff_group_dro_eta,
             "bias_shrinkage": bias_shrinkage,
         }
@@ -804,6 +847,7 @@ def fit_ensemble_outcome_temperature(
         "class_weights": [round(float(w), 4) for w in inv_freq_w],
         "tissue_balanced": tissue_balanced,
         "bias_l2": eff_bias_l2,
+        "nonnull_ece_weight": eff_nn_ece_w,
         "bias_shrinkage": None,
     }
 
@@ -1097,6 +1141,7 @@ def fit_loto_ensemble_outcome_temp(
     tissue_variance_shrinkage: Optional[bool] = None,
     nonnull_brier_weight: Optional[float] = None,
     group_dro_eta: Optional[float] = None,
+    nonnull_ece_weight: Optional[float] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -1162,6 +1207,11 @@ def fit_loto_ensemble_outcome_temp(
         if group_dro_eta is None
         else float(group_dro_eta)
     )
+    eff_nn_ece_w = (
+        float(wm_cfg.get("loto_nonnull_ece_weight", 0.0))
+        if nonnull_ece_weight is None
+        else float(nonnull_ece_weight)
+    )
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
     delta_raw_skip = bool(wm_cfg.get("delta_raw_feature_skip", False))
@@ -1169,6 +1219,7 @@ def fit_loto_ensemble_outcome_temp(
     outcome_zu_mix = float(wm_cfg.get("outcome_zu_mixup_alpha", 0.0))
     decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
+    nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1214,6 +1265,7 @@ def fit_loto_ensemble_outcome_temp(
             outcome_zu_mixup_alpha=outcome_zu_mix,
             decoupled_nonnull_outcome_head=decoupled_nonnull,
             nonnull_head_tissue_free=nonnull_tissue_free,
+            nonnull_zv_dropout=nonnull_zv_drop,
         )
         obs_r, obs_a = compute_train_data_support(
             fold_train,
@@ -1335,6 +1387,7 @@ def fit_loto_ensemble_outcome_temp(
         tissue_variance_shrinkage=eff_tvs,
         nonnull_brier_weight=eff_nn_brier_w,
         group_dro_eta=eff_group_dro_eta,
+        nonnull_ece_weight=eff_nn_ece_w,
     )
     before_metrics = compute_3class_cal_metrics(
         ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
@@ -1377,6 +1430,7 @@ def fit_loto_ensemble_outcome_temp(
             tissue_variance_shrinkage=eff_tvs,
             nonnull_brier_weight=eff_nn_brier_w,
             group_dro_eta=eff_group_dro_eta,
+            nonnull_ece_weight=eff_nn_ece_w,
         )
         audit["T_out_loto_masked16"] = round(t_m16, 4)
         audit["plain_before"] = before_metrics

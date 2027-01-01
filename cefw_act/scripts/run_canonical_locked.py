@@ -602,6 +602,7 @@ def _worker_canonical_seed(
     outcome_zu_mix = float(cfg["world_model"].get("outcome_zu_mixup_alpha", 0.0))
     decoupled_nonnull = bool(cfg["world_model"].get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(cfg["world_model"].get("nonnull_head_tissue_free", False))
+    nonnull_zv_drop = float(cfg["world_model"].get("nonnull_zv_dropout", 0.0))
 
     det_wm = CEFWWorldModel(
         ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
@@ -610,6 +611,7 @@ def _worker_canonical_seed(
         outcome_zu_dropout=outcome_zu_drop, outcome_zu_mixup_alpha=outcome_zu_mix,
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
+        nonnull_zv_dropout=nonnull_zv_drop,
     )
     det_wm, det_val = train_cefw_world_model(
         det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
@@ -621,6 +623,7 @@ def _worker_canonical_seed(
         outcome_zu_dropout=outcome_zu_drop, outcome_zu_mixup_alpha=outcome_zu_mix,
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
+        nonnull_zv_dropout=nonnull_zv_drop,
     )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,

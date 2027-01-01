@@ -559,7 +559,7 @@ def test_v12_canonical_locked_yaml_contract():
 
     wm = ycfg["world_model"]
     assert wm["decoupled_nonnull_outcome_head"] is True
-    assert wm["nonnull_head_tissue_free"] is True
+    assert wm["nonnull_head_tissue_free"] is False  # v13 reverted tissue-free nonnull_head in favor of nonnull_zv_dropout
     assert wm["use_cosine_outcome_head"] is True
     assert wm["vrex_outcome_weight"] == pytest.approx(2.5)
     assert wm["outcome_zu_dropout"] == pytest.approx(0.35)

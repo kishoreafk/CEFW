@@ -668,6 +668,7 @@ class CEFWWorldModel(nn.Module):
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
         nonnull_head_tissue_free: bool = False,
+        nonnull_zv_dropout: float = 0.0,
     ):
         super().__init__()
         self.ego_dim = ego_dim
@@ -681,6 +682,7 @@ class CEFWWorldModel(nn.Module):
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
         self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
         self.nonnull_head_tissue_free = bool(nonnull_head_tissue_free)
+        self.nonnull_zv_dropout = max(0.0, min(0.95, float(nonnull_zv_dropout)))
 
         # 2-hop ego encoder E_phi (low dropout preserves crisp single-edge delta_z!)
         enc_drop = 0.05
@@ -868,12 +870,17 @@ class CEFWWorldModel(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Factorized tissue-invariant non-null + sign recombination into 3-class log-probs [neg, null, pos]."""
         assert self.nonnull_head is not None and self.sign_head is not None
+        zv_nn = (
+            F.dropout(z_v, p=self.nonnull_zv_dropout, training=self.training)
+            if self.nonnull_zv_dropout > 0.0
+            else z_v
+        )
         if self.nonnull_head_tissue_free:
-            nn_feat = torch.cat([z_v, r_e, a_e], dim=-1)
+            nn_feat = torch.cat([zv_nn, r_e, a_e], dim=-1)
         else:
             assert self.nonnull_s_norm is not None
             s_norm = self.nonnull_s_norm(s_feats.to(z_v.dtype))
-            nn_feat = torch.cat([z_v, r_e, a_e, s_norm], dim=-1)
+            nn_feat = torch.cat([zv_nn, r_e, a_e, s_norm], dim=-1)
         logit_nn = self.nonnull_head(nn_feat).squeeze(-1)
 
         sign_feat = torch.cat([b_prod, b_prod.abs(), s_feats, r_e, a_e, z_v], dim=-1)
@@ -1650,6 +1657,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
         nonnull_head_tissue_free: bool = False,
+        nonnull_zv_dropout: float = 0.0,
     ):
         super().__init__(
             ego_dim=ego_dim,
@@ -1665,6 +1673,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             outcome_zu_mixup_alpha=outcome_zu_mixup_alpha,
             decoupled_nonnull_outcome_head=decoupled_nonnull_outcome_head,
             nonnull_head_tissue_free=nonnull_head_tissue_free,
+            nonnull_zv_dropout=nonnull_zv_dropout,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
@@ -1980,6 +1989,7 @@ class CEFWProbabilisticEnsemble:
         outcome_zu_mixup_alpha: float = 0.0,
         decoupled_nonnull_outcome_head: bool = False,
         nonnull_head_tissue_free: bool = False,
+        nonnull_zv_dropout: float = 0.0,
     ):
         self.ego_dim = ego_dim
         self.embed_dim = embed_dim
@@ -1993,6 +2003,7 @@ class CEFWProbabilisticEnsemble:
         self.outcome_zu_mixup_alpha = float(outcome_zu_mixup_alpha)
         self.decoupled_nonnull_outcome_head = bool(decoupled_nonnull_outcome_head)
         self.nonnull_head_tissue_free = bool(nonnull_head_tissue_free)
+        self.nonnull_zv_dropout = max(0.0, min(0.95, float(nonnull_zv_dropout)))
         self.members = [
             CEFWProbabilisticMember(
                 ego_dim=ego_dim,
@@ -2008,6 +2019,7 @@ class CEFWProbabilisticEnsemble:
                 outcome_zu_mixup_alpha=self.outcome_zu_mixup_alpha,
                 decoupled_nonnull_outcome_head=self.decoupled_nonnull_outcome_head,
                 nonnull_head_tissue_free=self.nonnull_head_tissue_free,
+                nonnull_zv_dropout=self.nonnull_zv_dropout,
             )
             for _ in range(num_members)
         ]
@@ -2974,12 +2986,14 @@ def train_loto_outcome_folds(
 
     decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
+    nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
     for fi, tr_idx, _ in fold_specs:
         torch.manual_seed(seed + 3001 + fi)
         m = CEFWProbabilisticMember(
             ego_dim=ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
             decoupled_nonnull_outcome_head=decoupled_nonnull,
             nonnull_head_tissue_free=nonnull_tissue_free,
+            nonnull_zv_dropout=nonnull_zv_drop,
         ).to(device)
         obs_r_f, obs_a_f = compute_observed_support(
             all_rel[tr_idx], all_anc[tr_idx], num_rel_types=m.num_rel_types, num_ancestries=m.num_ancestries
