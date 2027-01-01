@@ -6,22 +6,52 @@ All benchmark metrics below are grounded strictly in verified repository commits
 
 ---
 
-## 1. Live Progress & Current Status
+## 1. Peer-Review Audit & Remediation Status
 
-- **Latest Verified Benchmark**: **v24** (`e005cd7`, PR #67) — **4 / 6 PASS** on Kaggle Dual-T4.
-  - **Conformal Coverage**: **`0.9143`** (`>= 0.90`, **PASS**; T2D `0.9543`, AD-NS `0.9143`; all-time best `0.9257` in v23).
-  - **Base Scorer Val AUROC**: **`0.7002`** (`>= 0.70`, **PASS**; T2D `0.7400`, AD-NS `0.6603`; locked since v15).
-  - **World-Model $\Delta\eta$ RMSE**: **`0.0544`** (`<= 0.08`, **PASS**; T2D `0.0673`, AD-NS `0.0416`; all-time best `0.0541` in v17/v18).
-  - **Dual-T4 Mean Runtime**: **`1110.50s`** (`<= 1200s`, **PASS**; T2D `1266.52s`, AD-NS `954.47s`; `-44.12s` vs v23).
-  - **Cross-Disease $U_0$ Outcome ECE**: `0.0575` (`<= 0.05`; `-0.0109` vs v23 `0.0684`; T2D `0.0439`, AD-NS `0.0711`; gap `+0.0075` from `<= 0.05`). **All-time best is `0.0521` in v22** (T2D `0.0366`, AD-NS `0.0676`).
-  - **Canonical AUSSC J@50**: `0.8889` (`>= 0.90`; `-0.0056` vs v23 `0.8945`; T2D `0.7927`, AD-NS `0.9850`; gap `-0.0111` from `>= 0.90`). **Post-v10 best is `0.8945` in v23** (T2D `0.8022`, AD-NS `0.9868`).
-- **Active Iteration**: **v25** (in progress) — targets **6 / 6 PASS** while strictly preserving all 4 passing metrics (`base_scorer`, `conformal`, `delta_head`, and epoch budgets untouched):
-  - **Target 1 (`U_0` Outcome ECE `0.0521 -> <= 0.05`)**: Reverts `nonnull_logit_l2: 0.02 -> 0.0` (`nonnull_logit_l2_centered: false`) to restore v22's `0.0521` raw model foundation, retains centered LOTO temperature scaling (`loto_decoupled_center_temp: true`), and adds `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) with a sharpening L-BFGS-B start (`log(0.75)`) so underconfident AD-NS predictions can sharpen (`T_nn < 1.0`) rather than pinning at the `T_nn >= 1.0` floor.
-  - **Target 2 (`AUSSC J@50 0.8945 -> >= 0.90`)**: Restores v23's `0.8945` posterior-$\tau$ E-CSC core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic diversity & temperature curve (`canonical_diversity_rho: 0.55`, `canonical_temperature: 0.22`).
+> **Policy Notice**: **Iterative T2D/AD-NS hyperparameter tuning has been halted after v24** (`e005cd7`, PR #67) to prevent adaptive meta-overfitting on the two primary benchmark diseases. All v25 tuning changes (`loto_t_nn_min`, `diversity_rho: 0.55`, `canonical_temperature: 0.22`, etc.) have been reverted.
+
+Following internal peer review, four mandatory scientific-integrity and evaluation remediations have been implemented:
+
+1. **Matched Baseline Epoch Budgets Restored (`35 / 30`) + Standalone CEFW Runtime Separated**:
+   - Restored `jepa_baseline.epochs: 35` and `go_cbed_baseline.epochs: 30` in `cefw_act/configs/canonical_locked.yaml`, undoing PR #65's cut to `15/15` (which had dropped EMA-JEPA R@10 from `0.4649 -> 0.3833` on T2D and `0.7120 -> 0.6353` on AD-NS, inflating $\Delta\text{R@10}$ vs. EMA-JEPA in v22–v24).
+   - Instrumented `_worker_canonical_seed` in `cefw_act/scripts/run_canonical_locked.py` with per-stage wall-clock timings (`base_scorer_sec`, `cefw_wm_sec`, `loto_sec`, `jepa_train_sec`, `go_cbed_train_sec`, `u0_audit_sec`, and `policy_episode_sec[pol]`) and aggregated a top-level `timing_breakdown` dict containing **`cefw_standalone_elapsed_sec`** (GPU-pool-scaled wall-clock runtime attributable to CEFW alone) and `cefw_standalone_seed_sec`, while preserving top-level `elapsed_sec` for backward compatibility.
+2. **Causal-Cap & Round-0 Saturation Audit (`v10` Uncapped vs. `v15–v24` Capped)**:
+   - Introducing `structural_gbdt_causal_residual_cap: 0.85` and `sign_mlp_causal_logit_cap: 1.10` in v15 bounded counterfactual $\Delta\eta$ magnitudes (lifting Round-0 `j50_0` from `0.5567 -> 0.7711` on T2D and `0.8783 -> 0.9414` on AD-NS, while lowering raw `ens_rmse` from `0.2805 -> 0.0666` on T2D and `0.0788 -> 0.0419` on AD-NS).
+   - To ensure scale-invariant counterfactual accuracy reporting and clean capped vs. uncapped ablations, `evaluate_cefw_world_model` and `evaluate_cefw_ensemble` now report both `delta_true_std` ($\text{std}(\Delta\eta_{\text{true}})$) and `delta_nrmse` ($\text{RMSE} / \max(\text{std}(\Delta\eta_{\text{true}}), 10^{-8})$), and `run_canonical_locked.py` now supports `--disable-causal-caps` (zeroing both caps without editing configs and recording `"causal_caps_disabled"` in output JSON metadata).
+3. **Iterative T2D/AD-NS Tuning Halted**:
+   - Hyperparameter iteration on T2D and AD-NS is frozen after v24 to prevent adaptive meta-overfitting.
+4. **Full 6-Policy + `t50W` + `SL Size` + Paired Stats Reporting Standard Adopted**:
+   - `run_canonical_locked.py` now writes a top-level `summary` block containing `round0_jaccard50_mean`, `wm_audit_summary` (`ens_delta_rmse`, `ens_delta_true_std`, `ens_delta_nrmse`, `ens_recall_at_10`, `jepa_recall_at_10`, `delta_r10_vs_jepa`), `policy_summary` across all evaluated policies (including `cum_top50_witnesses` [`t50W`] and `mean_shortlist_size` [`SL Size`]), and `paired_cefw_vs_entropy` (`mean_diff`, paired `ttest_rel` p-value, Wilcoxon signed-rank p-value, and `wins/ties/losses`).
 
 ---
 
-## 2. Stage 1 & Stage 2 Verification Summary
+## 2. Verified 15-Seed Dual-T4 Full 6-Policy Comparison Tables
+
+The tables below replace CEFW-only headline summaries with full 6-policy comparisons (`Random`, `Entropy`, `BALD`, `GO-CBED`, `EMA-JEPA`, `CEFW`) across key architectural milestones: **v10** (uncapped), **v15** (first capped), **v21** (pre-PR #65), and **v24** (latest pre-remediation, explicitly flagged for PR #65's mismatched `15/15` baseline epoch budget). *(Note: v23's cross-disease CEFW headline metrics are preserved in Section 4 below; its full 6-policy breakdown shared the same `15/15` baseline epoch budget as v24.)*
+
+### 2.1 Type 2 Diabetes (T2D, 15 Seeds)
+
+| Version (Baseline Epochs / Regime) | `j50_0` | `ens_rmse` | $\Delta\text{R@10}$ vs. JEPA | Random | Entropy (`t50W` / `SL`) | BALD | GO-CBED | EMA-JEPA | **CEFW** (`t50W` / `SL`) | Paired `CEFW − Entropy` (`p`, `W/T/L`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **v10** (`25/30 ep`, Uncapped) | `0.5567` | `0.2805` | `+0.3965` | `0.5560` | `0.5675` (`5.40` / `284.3`) | `0.5556` | `0.5658` | `0.5540` | **`0.6345`** (`9.93` / `286.3`) | **`+0.0670`** (`p=0.0011`, `13/0/2`) |
+| **v15** (`20/20 ep`, First Capped) | `0.7711` | `0.0666` | `+0.4529` | `0.7716` | `0.7515` (`5.60` / `292.2`) | `0.7616` | `0.7664` | `0.7549` | **`0.7784`** (`7.00` / `293.8`) | **`+0.0269`** (`p=0.027`, `10/0/5`) |
+| **v21** (`20/20 ep`, Pre-PR #65) | `0.7711` | `0.0671` | `+0.4553` | `0.7716` | `0.7515` (`5.60` / `292.2`) | `0.7616` | `0.7664` | `0.7549` | **`0.7963`** (`3.80` / `293.4`) | **`+0.0448`** (`p=0.00011`, `14/0/1`) |
+| **v24** (`15/15 ep`*, Pre-Remediation) | `0.7711` | `0.0673` | `+0.5436`* | `0.7716` | `0.7515` (`5.60` / `292.2`) | `0.7616` | `0.7697` | `0.7574` | **`0.7927`** (`2.13` / `296.7`) | **`+0.0412`** (`p=3.1e-5`, `13/1/1`) |
+
+### 2.2 Alzheimer's Disease / Neurodegeneration (AD-NS, 15 Seeds)
+
+| Version (Baseline Epochs / Regime) | `j50_0` | `ens_rmse` | $\Delta\text{R@10}$ vs. JEPA | Random | Entropy (`t50W` / `SL`) | BALD | GO-CBED | EMA-JEPA | **CEFW** (`t50W` / `SL`) | Paired `CEFW − Entropy` (`p`, `W/T/L`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **v10** (`25/30 ep`, Uncapped) | `0.8783` | `0.0788` | `+0.2210` | `0.8955` | `0.9330` (`2.87` / `284.9`) | `0.9231` | `0.9008` | `0.9025` | **`0.9603`** (`3.07` / `283.6`) | **`+0.0273`** (`p=0.0035`, `13/0/2`) |
+| **v15** (`20/20 ep`, First Capped) | `0.9414` | `0.0419` | `+0.2802` | `0.9534` | `0.9701` (`3.60` / `279.9`) | `0.9647` | `0.9525` | `0.9542` | **`0.9855`** (`2.93` / `278.1`) | **`+0.0154`** (`p=0.0026`, `11/4/0`) |
+| **v21** (`20/20 ep`, Pre-PR #65) | `0.9414` | `0.0415` | `+0.2810` | `0.9534` | `0.9701` (`3.60` / `279.9`) | `0.9647` | `0.9521` | `0.9542` | **`0.9854`** (`2.73` / `279.2`) | **`+0.0154`** (`p=0.0104`, `10/3/2`) |
+| **v24** (`15/15 ep`*, Pre-Remediation) | `0.9414` | `0.0416` | `+0.3575`* | `0.9534` | `0.9701` (`3.60` / `279.9`) | `0.9647` | `0.9521` | `0.9531` | **`0.9850`** (`2.93` / `278.8`) | **`+0.0150`** (`p=0.0058`, `11/3/1`) |
+
+*\*Flagged as mismatched baseline budget: PR #65 cut `jepa_baseline.epochs` and `go_cbed_baseline.epochs` to `15`, which dropped EMA-JEPA R@10 (`0.4649 -> 0.3833` on T2D; `0.7120 -> 0.6353` on AD-NS) and inflated $\Delta\text{R@10}$. Matched budgets (`35/30`) are restored for the upcoming clean verification run.*
+
+---
+
+## 3. Stage 1 & Stage 2 Verification Summary
 
 Before launching the full 15-seed Canonical Dual-T4 trajectory, PR #47 (`fba323c`) and PR #48 (`c3f2d7d`) established and verified the synthetic and zero-leakage gates on Kaggle Dual-T4 in **`149.7s`**:
 
@@ -37,84 +67,70 @@ Before launching the full 15-seed Canonical Dual-T4 trajectory, PR #47 (`fba323c
 
 ---
 
-## 3. Complete Canonical 15-Seed Dual-T4 Trajectory (v1–v24)
+## 4. Historical Canonical 15-Seed Dual-T4 Trajectory (v1–v24, Pre-Remediation)
 
-Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` | $U_0$ ECE `<= 0.05` | AUSSC J@50 `>= 0.90` | Runtime `<= 1200s`.
+Targets (internal engineering gates): Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` | $U_0$ ECE `<= 0.05` | AUSSC J@50 `>= 0.90` | Harness Runtime `<= 1200s`.
+Note that v22–v24 ran with PR #65's mismatched `15/15` baseline epoch budget (now reverted to `35/30`).
 
-| Version | Commit | PR | Coverage (`>= 0.90`) | Val AUROC (`>= 0.70`) | $\Delta\eta$ RMSE (`<= 0.08`) | $U_0$ ECE (`<= 0.05`) | AUSSC J@50 (`>= 0.90`) | Runtime (`<= 1200s`) | Pass Count & Notes |
+| Version | Commit | PR | Coverage (`>= 0.90`) | Val AUROC (`>= 0.70`) | $\Delta\eta$ RMSE (`<= 0.08`) | $U_0$ ECE (`<= 0.05`) | CEFW AUSSC J@50 | Harness Runtime | Notes |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
-| **v1** | `e6c5393` | #46 | `0.8457` | `0.6568` | `0.1489` | `0.0951` | `0.8174` | *CPU* | 0/6 (CPU baseline) |
-| **v4** | `c3f2d7d` | #48 | `0.8714` | `0.6553` | `0.1329` | `0.0936` | `0.8139` | **`891.13s`** | 1/6 (first Dual-T4 run) |
-| **v5** | `f814c59` | #49 | `0.8914` | `0.6611` | `0.1301` | `0.1007` | `0.8391` | `1406.67s` | 0/6 (4-gap initial tuning) |
-| **v7** | `4f566f5` | #50 | `0.8829` | `0.6767` | `0.1107` | `0.0987` | `0.8681` | **`1195.07s`** | 1/6 (faithful delta, scorer ens) |
-| **v8** | `58d2916` | #51 | **`0.9143`** | `0.6807` | `0.0982` | `0.0803` | **`0.9083`** | `1469.08s` | 2/6 (first Cov + AUSSC PASS) |
-| **v9** | `15de76e` | #52 | `0.8971` | `0.6881` | `0.1198` | `0.0913` | `0.8759` | `1402.58s` | 0/6 (HGT+SIGN-MLP hybrid) |
-| **v10** | `4d3851d` | #53 | **`0.9114`** | **`0.7040`** | `0.1796` | `0.0819` | `0.7974` | `1331.51s` | 2/6 (first AUROC PASS; RMSE regressed) |
-| **v11** | `c8ba82c` | #54 | `0.8971` | `0.6920` | `0.0826` | `0.0657` | `0.8251` | **`1181.76s`** | 1/6 (decoupled non-null head) |
-| **v12** | `bada0a5` | #55 | **`0.9086`** | `0.6901` | `0.0887` | `0.0727` | `0.8872` | `1290.18s` | 1/6 (StructuralGBDT scorer) |
-| **v13** | `606aea5` | #56 | **`0.9000`** | `0.6955` | **`0.0629`** | `0.0704` | `0.8828` | `1207.34s` | 2/6 (first RMSE PASS; bounded readouts) |
-| **v14** | `6043464` | #57 | **`0.9114`** | `0.6964` | **`0.0632`** | `0.1034` | `0.8843` | `1246.57s` | 2/6 (margin + `tau_cal` AUSSC) |
-| **v15** | `f0ea180` | #58 | **`0.9200`** | **`0.7002`** | **`0.0542`** | `0.0722` | `0.8819` | **`1124.88s`** | **4/6 (first 4/6 PASS)**; AUROC locked (`T2D 0.7400 / AD-NS 0.6603`); AD-NS AUSSC `0.9855` |
-| **v16** | `d457e86` | #59 | **`0.9143`** | **`0.7002`** | **`0.0542`** | `0.0747` | `0.8761` | **`1181.12s`** | 4/6 (T2D $U_0$ ECE `0.0499` PASS; decoupled LOTO) |
-| **v17** | `86cf0d3` | #60 | **`0.9171`** | **`0.7002`** | **`0.0541`** | `0.0729` | `0.8778` | **`1156.90s`** | 4/6 (LUCB + GroupDRO LOTO) |
-| **v18** | `a6aedcc` | #61 | **`0.9171`** | **`0.7002`** | **`0.0541`** | `0.0554` | `0.8727` | **`1154.84s`** | 4/6 (median LOTO: T2D `0.0386`, AD-NS `0.0722`; AD-NS AUSSC `0.9881` **ALL-TIME BEST**) |
-| **v19** | `e336d1f` | #62 | **`0.9200`** | **`0.7002`** | **`0.0543`** | `0.0584` | `0.8890` | **`1174.72s`** | 4/6 (shortlist agreement E-CSC: T2D `0.7920`, AD-NS `0.9859`; $U_0$ ECE T2D `0.0466`, AD-NS `0.0701`) |
-| **v20** | `6da6fbb` | #63 | **`0.9086`** | **`0.7002`** | **`0.0543`** | `0.0586` | `0.8675` | **`1149.10s`** | 4/6 (unweighted CE: T2D $U_0$ ECE `0.0363` **ALL-TIME BEST**; AD-NS raw `0.0663` / cal `0.0809`) |
-| **v21** | `cac6a9b` | #64 | **`0.9200`** | **`0.7002`** | **`0.0543`** | `0.0524` | `0.8909` | `1209.91s` | 3/6 (EB LOTO `b_nn` shrinkage + OOF gate: T2D `0.0366`, AD-NS `0.0682`; misclass-focused E-CSC: T2D `0.7964`, AD-NS `0.9854`) |
-| **v22** | `60a7b73` | #65 | **`0.9114`** | **`0.7002`** | **`0.0544`** | **`0.0521`** | `0.8739` | **`1108.68s`** | 4/6 (**$U_0$ ECE `0.0521` ALL-TIME BEST**: T2D `0.0366`, AD-NS `0.0676` **BEST**; AD-NS runtime `933.78s` **BEST**; T2D Cov `0.9543`, AD-NS `0.9114`; RMSE T2D `0.0674`, AD-NS `0.0414`; AUSSC T2D `0.7843`, AD-NS `0.9635`) |
-| **v23** | `da94e02` | #66 | **`0.9257`** | **`0.7002`** | **`0.0542`** | `0.0684` | **`0.8945`** | **`1154.62s`** | 4/6 (**Cov `0.9257` ALL-TIME BEST**: T2D `0.9543`, AD-NS `0.9257`; **AD-NS RMSE `0.0411` BEST**; **AUSSC `0.8945` POST-v10 BEST**: T2D `0.8022`, AD-NS `0.9868`; runtime T2D `1323.80s`, AD-NS `985.45s`; $U_0$ ECE regressed T2D `0.0550`, AD-NS `0.0817`) |
-| **v24** | `e005cd7` | #67 | **`0.9143`** | **`0.7002`** | **`0.0544`** | `0.0575` | `0.8889` | **`1110.50s`** | 4/6 (Cov T2D `0.9543`, AD-NS `0.9143`; RMSE T2D `0.0673`, AD-NS `0.0416`; runtime `-44.12s` vs v23: T2D `1266.52s`, AD-NS `954.47s`; $U_0$ ECE `-0.0109` vs v23: T2D `0.0439`, AD-NS `0.0711`; AUSSC T2D `0.7927`, AD-NS `0.9850`) |
+| **v1** | `e6c5393` | #46 | `0.8457` | `0.6568` | `0.1489` | `0.0951` | `0.8174` | *CPU* | CPU baseline (`jepa/go=35/30 ep`) |
+| **v4** | `c3f2d7d` | #48 | `0.8714` | `0.6553` | `0.1329` | `0.0936` | `0.8139` | **`891.13s`** | First Dual-T4 run |
+| **v5** | `f814c59` | #49 | `0.8914` | `0.6611` | `0.1301` | `0.1007` | `0.8391` | `1406.67s` | 4-gap initial tuning |
+| **v7** | `4f566f5` | #50 | `0.8829` | `0.6767` | `0.1107` | `0.0987` | `0.8681` | **`1195.07s`** | Faithful delta, scorer ens |
+| **v8** | `58d2916` | #51 | **`0.9143`** | `0.6807` | `0.0982` | `0.0803` | **`0.9083`** | `1469.08s` | First Cov + AUSSC PASS |
+| **v9** | `15de76e` | #52 | `0.8971` | `0.6881` | `0.1198` | `0.0913` | `0.8759` | `1402.58s` | HGT+SIGN-MLP hybrid |
+| **v10** | `4d3851d` | #53 | **`0.9114`** | **`0.7040`** | `0.1796` | `0.0819` | `0.7974` | `1331.51s` | Uncapped (`25/30 ep`); strong CEFW−Entropy (`+0.0670` T2D, `+0.0273` AD-NS) |
+| **v11** | `c8ba82c` | #54 | `0.8971` | `0.6920` | `0.0826` | `0.0657` | `0.8251` | **`1181.76s`** | Decoupled non-null head |
+| **v12** | `bada0a5` | #55 | **`0.9086`** | `0.6901` | `0.0887` | `0.0727` | `0.8872` | `1290.18s` | StructuralGBDT scorer |
+| **v13** | `606aea5` | #56 | **`0.9000`** | `0.6955` | **`0.0629`** | `0.0704` | `0.8828` | `1207.34s` | Bounded readouts |
+| **v14** | `6043464` | #57 | **`0.9114`** | `0.6964` | **`0.0632`** | `0.1034` | `0.8843` | `1246.57s` | Margin + `tau_cal` AUSSC |
+| **v15** | `f0ea180` | #58 | **`0.9200`** | **`0.7002`** | **`0.0542`** | `0.0722` | `0.8819` | **`1124.88s`** | First capped (`20/20 ep`); AUROC locked (`T2D 0.7400 / AD-NS 0.6603`); `j50_0` jumped to `0.7711 / 0.9414` |
+| **v16** | `d457e86` | #59 | **`0.9143`** | **`0.7002`** | **`0.0542`** | `0.0747` | `0.8761` | **`1181.12s`** | Decoupled LOTO |
+| **v17** | `86cf0d3` | #60 | **`0.9171`** | **`0.7002`** | **`0.0541`** | `0.0729` | `0.8778` | **`1156.90s`** | LUCB + GroupDRO LOTO |
+| **v18** | `a6aedcc` | #61 | **`0.9171`** | **`0.7002`** | **`0.0541`** | `0.0554` | `0.8727` | **`1154.84s`** | Median LOTO (T2D `0.0386`, AD-NS `0.0722`) |
+| **v19** | `e336d1f` | #62 | **`0.9200`** | **`0.7002`** | **`0.0543`** | `0.0584` | `0.8890` | **`1174.72s`** | Shortlist agreement E-CSC |
+| **v20** | `6da6fbb` | #63 | **`0.9086`** | **`0.7002`** | **`0.0543`** | `0.0586` | `0.8675` | **`1149.10s`** | Unweighted outcome CE |
+| **v21** | `cac6a9b` | #64 | **`0.9200`** | **`0.7002`** | **`0.0543`** | `0.0524` | `0.8909` | `1209.91s` | Pre-PR #65 (`20/20 ep`); EB LOTO `b_nn` shrinkage + misclass-focused E-CSC |
+| **v22** | `60a7b73` | #65 | **`0.9114`** | **`0.7002`** | **`0.0544`** | **`0.0521`** | `0.8739` | **`1108.68s`** | *Mismatched `15/15` baseline epochs*; EB LOTO `log_T_nn` shrinkage |
+| **v23** | `da94e02` | #66 | **`0.9257`** | **`0.7002`** | **`0.0542`** | `0.0684` | **`0.8945`** | **`1154.62s`** | *Mismatched `15/15` baseline epochs*; Cov `0.9257` (T2D `0.9543`, AD-NS `0.9257`); CEFW AUSSC T2D `0.8022`, AD-NS `0.9868` |
+| **v24** | `e005cd7` | #67 | **`0.9143`** | **`0.7002`** | **`0.0544`** | `0.0575` | `0.8889` | **`1110.50s`** | *Mismatched `15/15` baseline epochs*; latest pre-remediation run (tuning halted after v24) |
 
 ---
 
-## 4. Architectural Evolution & ML/Statistical Rationale (PR #43–#68 / v1–v25)
+## 5. Architectural Evolution & ML/Statistical Rationale (PR #43–#67 / v1–v24)
 
-### 4.1 Base Scorer Evolution (`0.6568 -> 0.7002` PASS, Locked at v15)
+### 5.1 Base Scorer Evolution & Causal-Cap Audit
 - **HGT $\to$ Feature-Skip HGT Ensemble (v4–v8, PR #48–#51)**: Added AUC-pair loss, feature dropout, EMA, and 3-member bootstrap ensembles to stabilize ranking on sparse disease graphs (`0.6553 -> 0.6807`).
-- **HGT + SIGN-MLP Hybrid $\to$ GBDT-SIGN $\to$ SmoothLinearSIGN (v9–v11, PR #52–#54)**: Adding multi-hop SIGN diffusion features pushed val AUROC over the threshold in v10 (`0.7040` PASS), but unconstrained tree residuals inflated counterfactual $\Delta\eta$ variance (`RMSE 0.1796`).
-- **StructuralGBDT + Bounded Causal Readouts + Family Temperature Calibration (v12–v15, PR #55–#58)**: Introduced `StructuralGBDTScorer` with bounded causal residual caps (`structural_gbdt_causal_residual_cap: 0.85`, `sign_mlp_causal_logit_cap: 1.10`) and per-family temperature calibration (`calibrate_family_temperatures: true`). This locked cross-disease val AUROC at **`0.7002` PASS** (T2D `0.7400`, AD-NS `0.6603`) while enabling ultra-low counterfactual $\Delta\eta$ RMSE (`0.0542`). Untouched since v15.
+- **HGT + SIGN-MLP Hybrid $\to$ GBDT-SIGN $\to$ SmoothLinearSIGN (v9–v11, PR #52–#54)**: Adding multi-hop SIGN diffusion features pushed val AUROC to `0.7040` in v10, with uncapped counterfactual shifts (`ens_rmse = 0.2805` T2D, `0.0788` AD-NS) and large active-learning headroom (`j50_0 = 0.5567` T2D, `0.8783` AD-NS; `CEFW − Entropy = +0.0670` T2D, `+0.0273` AD-NS).
+- **StructuralGBDT + Bounded Causal Readouts (v12–v15, PR #55–#58)**: Introduced `StructuralGBDTScorer` with `structural_gbdt_causal_residual_cap: 0.85`, `sign_mlp_causal_logit_cap: 1.10`, and per-family temperature calibration (`calibrate_family_temperatures: true`), locking val AUROC at `0.7002`. Peer review highlighted that capping causal residuals shrinks $\text{std}(\Delta\eta_{\text{true}})$ and raises Round-0 `j50_0` (`0.7711` T2D, `0.9414` AD-NS); accordingly, `delta_nrmse` and `--disable-causal-caps` are now built into the runner for transparent capped vs. uncapped evaluation.
 
-### 4.2 Counterfactual World Model & `delta_head` Evolution (`RMSE 0.1489 -> 0.0542` PASS)
+### 5.2 Counterfactual World Model & `delta_head` Evolution
 - **State-Conditioned Delta Head & Faithful Heteroscedastic $\beta$-NLL (PR #47, v7–v8)**: Replaced unconstrained latent-only shift regression with a wide state-conditioned `delta_head`, faithful heteroscedastic variance decoupling (`mu_hat.detach()` in NLL), and ridge-affine validation scale calibration (`calibrate_delta_scale: true`).
-- **Decoupled Non-Null Outcome Head & V-REx/Moment Invariance (v11–v15, PR #54–#58)**: Separated binary non-null detection ($P(o \neq 0)$) from conditional sign prediction ($P(o = +1 \mid o \neq 0)$) with cosine outcome head, `mask_unseen_tissue_ego: true`, `nonnull_zv_dropout: 0.20`, and V-REx tissue-invariance (`vrex_outcome_weight: 2.5`). Combined with bounded scorer readouts, mean $\Delta\eta$ RMSE dropped from `0.1489` (v1) to **`0.0542` PASS** (v15–v23, AD-NS `0.0411` all-time best).
+- **Decoupled Non-Null Outcome Head & V-REx/Moment Invariance (v11–v15, PR #54–#58)**: Separated binary non-null detection ($P(o \neq 0)$) from conditional sign prediction ($P(o = +1 \mid o \neq 0)$) with cosine outcome head, `mask_unseen_tissue_ego: true`, `nonnull_zv_dropout: 0.20`, and V-REx tissue-invariance (`vrex_outcome_weight: 2.5`).
 
-### 4.3 Out-of-Tissue ($U_0$) Calibration & LOTO Evolution (`0.0951 -> 0.0521` Best $\to$ v25)
-- **Tissue-Balanced CLOvE/CORAL $\to$ Decoupled LOTO Calibration (v9, v16–v18, PR #52, #59–#61)**: Early global temperature scaling coupled non-null probability calibration with 3-class sign logits. Switching to factorized decoupled LOTO calibration (`T_nn, b_nn, T_sign`) with **coordinate-wise median fold aggregation** (`loto_decoupled_fold_agg: "median"`, v18) prevented outlier observed tissues from distorting held-out $U_0$ calibration, slashing $U_0$ ECE from `0.0729` (v17) to `0.0554` (v18).
-- **Unweighted Outcome CE + Moment Invariance (v19–v20, PR #62–#63)**: Switching from inverse-frequency CE to `outcome_unweighted_ce: true` eliminated the artificial prior shift between training CE and empirical base rates, achieving T2D's all-time best $U_0$ ECE of **`0.0363`** (v20), while `nonnull_tissue_moment_weight: 2.0` + `nonnull_tissue_std_weight: 0.25` aligned cross-tissue non-null logit moments.
-- **Empirical-Bayes Shrinkage + OOF Non-Degradation Gate (v21–v22, PR #64–#65)**: Positive-part James-Stein / Empirical-Bayes shrinkage on both `b_nn` (v21) and `log_T_nn` (v22) with a strict $G_0$ LOTO OOF non-degradation gate reduced cross-disease $U_0$ ECE to an all-time best **`0.0521`** (T2D `0.0366`, AD-NS `0.0676`).
-- **v23 Regression Diagnosis (`0.0521 -> 0.0684`)**: In v23, uncentered `nonnull_logit_l2: 0.02` (`logit_nn.pow(2).mean()`) penalized `logit_nn` toward `0.0` ($p_{\text{nn}} = 0.50$) instead of the empirical base rate ($p_{\text{nn}} \approx 0.70$, $\text{logit} \approx +0.85$), dragging AD-NS `obs_val_pnn` down `0.7017 -> 0.6710` and `u0_all_pnn` down `0.6693 -> 0.6395` (`u0_ece 0.0676 -> 0.0817`) and T2D `0.0366 -> 0.0550`. Meanwhile, in v22, AD-NS had exact mean calibration (`0.7017` vs `0.7005`) yet `u0_all_raw ece_nn = 0.0673` because uncentered $\sigma((l_{\text{nn}} + b_{\text{nn}}) / T_{\text{nn}})$ couples $T_{\text{nn}} > 1$ with a downward mean shift ($\bar{l}_{\text{nn}} / T_{\text{nn}}$), forcing $b_{\text{nn}}$ to grow against `loto_bias_l2 = 0.05` and pinning $T_{\text{nn}} = 1.0000$ on all 15 AD-NS seeds.
-- **v24 Prior-Preserving Attempt (`0.0684 -> 0.0575`) & Root-Cause Audit**:
-  1. **Centered Non-Null Logit Variance Regularization** (`nonnull_logit_l2: 0.02`, `nonnull_logit_l2_centered: true`) improved over v23 (`0.0684 -> 0.0575`), but still **regressed vs v22 (`0.0521 -> 0.0575`)** by compressing logit spread on BOTH diseases: `obs_val raw_ece` worsened `0.0659 -> 0.0770` (T2D) and `0.0834 -> 0.0970` (AD-NS), and `u0_all raw_ece` worsened `0.0357 -> 0.0430` (T2D) and `0.0673 -> 0.0702` (AD-NS).
-  2. **Why $T_{\text{nn}}$ was pinned at `1.000` on ALL 15 AD-NS seeds in BOTH v22 and v24**: On AD-NS, `nonnull_auc = 0.811` is high, and `mean_pred_pmax = 0.5979 < acc_3c = 0.6393` (`u0_all_raw`) and `0.5552 < 0.5601` (`obs_val_raw`) — the non-null head is **underconfident**, not overconfident. Hardcoding `t_nn_bounds = (1.0, 4.0)` in `fit_decoupled_loto_calibration` made it mathematically impossible for LOTO temperature scaling to sharpen ($T_{\text{nn}} < 1.0$) underconfident AD-NS predictions.
-- **v25 Solution (Zero-Leakage Centered LOTO Sharpening)**:
-  1. Restores v22's `0.0521` raw model foundation by setting `nonnull_logit_l2: 0.0` and `nonnull_logit_l2_centered: false` (keeping `nonnull_s_dropout: 0.0`, `outcome_label_smoothing: 0.02`, and `loto_decoupled_center_temp: true`).
-  2. Adds opt-in `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) and a third L-BFGS-B sharpening start (`log(0.75)`) in `fit_decoupled_loto_calibration` when `t_nn_lo < 1.0`, unlocking centered sharpening ($T_{\text{nn}} < 1.0$) on underconfident AD-NS while preserving softening ($T_{\text{nn}} > 1.0$) on T2D — strictly fit on $G_0$ LOTO OOF logits and protected by median fold aggregation, EB shrinkage, and the OOF non-degradation gate.
+### 5.3 Out-of-Tissue ($U_0$) Calibration & LOTO Evolution
+- **Decoupled LOTO Calibration + Median Fold Aggregation + EB Shrinkage (v16–v24, PR #59–#67)**: Factorized decoupled LOTO calibration (`T_nn, b_nn, T_sign`) with coordinate-wise median fold aggregation (`loto_decoupled_fold_agg: "median"`), unweighted outcome CE, and Empirical-Bayes shrinkage with a $G_0$ OOF non-degradation gate reduced cross-disease $U_0$ ECE from `0.0951` (v1) to `0.0521–0.0575` (v22–v24).
 
-### 4.4 Active Acquisition (E-CSC) Evolution (`AUSSC 0.8174 -> 0.8945` $\to$ v25)
-- **Analytical E-CSC + Conformal Margin + `tau_cal` (PR #47–#48, v14–v17)**: Replaced heuristic entropy/BALD with closed-form Expected Conformal-Shortlist Crossing (`score_ecsc_queries`), posterior Top-$K$ threshold rollout (`use_tau_cal: true`), and conformal ambiguity margin reduction (`include_margin: true`). Explored Top-$K$ membership variance reduction (v16) and LUCB boundary balance (v17).
-- **Posterior Shortlist Agreement & Misclassification Focus (v19–v21, PR #62–#64)**: Introduced posterior shortlist agreement (`shortlist_agree_weight`), weighting edges by alignment with posterior Top-$K$ membership `(2 * p_in_post - 1) * E[Delta I]`, and focused budget on likely misclassified genes (`shortlist_agree_misclass_focus: true`), lifting AUSSC to `0.8909` (v21).
-- **v22 Over-Concentration Diagnosis (`0.8909 -> 0.8739`)**: Setting `shortlist_agree_only: true` with `temperature: 0.10` and `diversity_rho: 0.90` over-concentrated queries on a narrow set of genes and dropped margin/crossing fallback terms.
-- **v23 Posterior-$\tau$ Anchoring (`0.8739 -> 0.8945` NEW POST-v10 BEST)**: Restored the v21 foundation (`shortlist_agree_only: false`, `include_margin: true`) and anchored agreement crossings to `tau_agree = 0.5 * (tau_k + mu_tau_post)` (`shortlist_agree_post_tau: true`) with sharper misclassification weighting (`0.10 + 0.90 * |p_in_post - I_curr|`), lifting AUSSC by `+0.0206` to **`0.8945`** (T2D `0.8022`, AD-NS `0.9868`).
-- **v24 Audit (`0.8945 -> 0.8889`) & v25 Monotonic Diversity Continuation**: Increasing `canonical_diversity_rho: 0.68 -> 0.75`, `alpha: 0.5 -> 0.75`, `weight: 4.0 -> 5.0`, and `temperature: 0.20 -> 0.18` in v24 regressed AUSSC to `0.8889` (T2D `0.7927`, AD-NS `0.9850`). Across v22 $\to$ v24 $\to$ v21 $\to$ v23, AUSSC improved monotonically as `canonical_diversity_rho` decreased (`0.90 -> 0.75 -> 0.70 -> 0.68` yielding `0.8739 -> 0.8889 -> 0.8909 -> 0.8945`), spreading queries across more distinct boundary genes rather than over-concentrating on a few genes. v25 restores v23's exact `0.8945` core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic curve to `canonical_diversity_rho: 0.55` and `canonical_temperature: 0.22`.
-
-### 4.5 Conformal Prediction & PAC Guarantees (`0.8457 -> 0.9257` ALL-TIME BEST PASS)
-- **ESS-Aware & Per-Stratum PAC Mondrian Conformal Coverage (PR #45, #50, #51, #55, #57)**: Replaced unweighted split conformal quantiles with Mondrian TV-aware density-ratio calibration (`use_mondrian_tv: true`, `adaptive_density_ratio: true`, `tv_gamma: 0.80`) and tightened finite-sample PAC bounds (`pac_delta: 0.012`), lifting worst-case cross-disease coverage from `0.8457` (v1) to **`0.9257` ALL-TIME BEST PASS** (v23: T2D `0.9543`, AD-NS `0.9257`). Locked since v15.
+### 5.4 Active Acquisition (E-CSC) & Conformal Shortlist Guarantees
+- **Analytical E-CSC + Posterior Shortlist Agreement (v14–v24)**: Replaced heuristic entropy/BALD with closed-form Expected Conformal-Shortlist Crossing (`score_ecsc_queries`), posterior Top-$K$ threshold rollout (`use_tau_cal: true`), conformal ambiguity margin reduction (`include_margin: true`), and posterior shortlist agreement (`shortlist_agree_post_tau: true`).
+- **ESS-Aware & Per-Stratum PAC Mondrian Conformal Coverage (PR #45, #50, #51, #55, #57)**: Mondrian TV-aware density-ratio calibration (`use_mondrian_tv: true`, `adaptive_density_ratio: true`, `tv_gamma: 0.80`) with finite-sample PAC bounds (`pac_delta: 0.012`) maintained worst-case cross-disease coverage above `0.90` (`0.9143–0.9257`) while keeping mean shortlist sizes (`SL Size`) tightly matched to baselines (`~278–297` genes).
 
 ---
 
-## 5. Zero Data Leakage & Split-Integrity Architecture
+## 6. Zero Data Leakage & Split-Integrity Architecture
 
 Every model, calibration, and acquisition step enforces **100% zero data leakage** by construction and is guarded by automated AST and runtime tests (including under `python3 -O` where `assert` statements are stripped):
 
 - **Disjoint Gene Splits**: Every seed strictly partitions genes via `split_train_genes_three_way` into `tr_fit` (base scorer training), `tr_val` (early stopping / stacking / temperature scaling), `cal_genes` (conformal calibration), and `cand_genes` (unlabeled active acquisition pool). `oracle.train_genes[:...]` slicing is prohibited.
-- **Strict $G_0$ vs. $U_0$ Isolation**: All world-model replay pools (`tr_wm`, `va_sel_wm`, `va_cal_wm`) and LOTO calibration folds (`build_loto_replay_pool`, `partition_loto_fold_replay`, `fit_decoupled_loto_calibration`) operate **strictly on observed tissues in $G_0$**. Held-out tissues ($U_0$), `cand_genes`, and oracle labels (`_oracle_outcome`, `_oracle_beta`) are never read during training, LOTO calibration (including v24's `mu_nn`), or E-CSC acquisition.
+- **Strict $G_0$ vs. $U_0$ Isolation**: All world-model replay pools (`tr_wm`, `va_sel_wm`, `va_cal_wm`) and LOTO calibration folds (`build_loto_replay_pool`, `partition_loto_fold_replay`, `fit_decoupled_loto_calibration`) operate **strictly on observed tissues in $G_0$**. Held-out tissues ($U_0$), `cand_genes`, and oracle labels (`_oracle_outcome`, `_oracle_beta`) are never read during training, LOTO calibration, or E-CSC acquisition.
 - **Shortcut & Cache Safety**: `AD_LEAK_COLS` are masked strictly on world-model ego lookups via `MaskedEgoCacheProxy` while preserving unmasked frozen-scorer targets; `_FULL_GRAPH_CACHE` guards against `id()`-reuse stale hits (PR #46); and `verify_oracle_integrity` / `verify_query_targets_in_candidates` enforce runtime boundary checks even under `-O` mode.
 
 ---
 
-## 6. Dual-T4 GPU Parallelization, Vectorized `vmap` LOTO, & CI/Kaggle Automation
+## 7. Dual-T4 GPU Parallelization, Vectorized `vmap` LOTO, & Runtime Attribution
 
 - **Multi-GPU Seed Parallelism (`--num-gpus 2`)**: All 12 canonical/benchmark runners shard seeds across dual T4 GPUs using deterministic `spawn` workers (`seed_worker_rng`, `PYTHONHASHSEED=0`, `torch.use_deterministic_algorithms(True, warn_only=True)`).
-- **Vectorized `torch.func.vmap` Training & LOTO**: Both the 5-member serving ensemble (`train_cefw_ensemble`) and per-fold LOTO ensembles (`_train_loto_fold_ensemble_vmap`) stack member parameters and execute forward/backward passes in a single `vmap(..., randomness="different")` call with FP32-safe losses (`_nonnull_logit_l2_penalty`, `beta_nll_loss`, `compute_vicreg_reg`) and AMP autocast.
-- **Runtime Budget Control (`1469s -> 1108s–1154s <= 1200s` PASS)**: Combining `vmap` LOTO with calibrated epoch budgets (`world_model.epochs: 30`, `ens_epochs: 50`, `loto_epochs: 20`) and non-canonical baseline trims (`jepa_baseline.epochs: 15`, `go_cbed_baseline.epochs: 15`, PR #65) brought mean Dual-T4 runtime comfortably below the `1200s` gate (`1108.68s` in v22; `1154.62s` in v23).
+- **Vectorized `torch.func.vmap` Training & LOTO**: Both the 5-member serving ensemble (`train_cefw_ensemble`) and per-fold LOTO ensembles (`_train_loto_fold_ensemble_vmap`) stack member parameters and execute forward/backward passes in a single `vmap(..., randomness="different")` call with FP32-safe losses and AMP autocast.
+- **Separated Standalone CEFW Runtime vs. Multi-Policy Harness**: Rather than trimming neural baseline epochs (which was reverted from `15/15` back to `35/30`), `run_canonical_locked.py` now records per-stage wall-clock timings and reports `timing_breakdown.cefw_standalone_elapsed_sec` (base scorer + CEFW world model + LOTO + `cefw_canonical` episode, scaled by `num_devices_used`) alongside full harness `elapsed_sec`.
 - **Automated CI & Kaggle Benchmarking (PR #43–#44)**: GitHub Actions runs syntax, full unit/integration tests, and `-O` leakage guards on every PR, and automatically triggers the Kaggle Dual-T4 15-seed T2D and AD-NS benchmark notebooks after `main` CI succeeds.

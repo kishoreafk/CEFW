@@ -462,7 +462,7 @@ def test_v20_canonical_locked_yaml_and_runner_wiring():
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]
     assert acq["canonical_error_directed_weight"] == pytest.approx(0.0)  # v21 reverted to misclass-focused agree_gain
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)  # v25 restored 5.0 -> 4.0
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(5.0)  # v24 increased 4.0 -> 5.0
     assert acq["canonical_unsigned_cross_gain"] is False
     assert acq["canonical_use_tau_cal"] is True
     assert acq["canonical_include_margin"] is True  # v23 restored v21 foundation
@@ -470,8 +470,8 @@ def test_v20_canonical_locked_yaml_and_runner_wiring():
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)
     assert acq["canonical_topk_var_reduction"] is False
     assert acq["canonical_lucb_balance"] is False
-    assert acq["canonical_temperature"] == pytest.approx(0.22)  # v25 adjusted 0.18 -> 0.22
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.55)  # v25 reduced 0.75 -> 0.55
+    assert acq["canonical_temperature"] == pytest.approx(0.18)  # v24 sharpened 0.20 -> 0.18
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.75)  # v24 adjusted 0.68 -> 0.75
 
     # Runner wiring strictly inside cefw_canonical (baselines untouched)
     ep_src = inspect.getsource(rcl.run_locked_episode)

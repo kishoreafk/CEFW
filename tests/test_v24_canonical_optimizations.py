@@ -387,8 +387,8 @@ def test_v24_canonical_locked_yaml_and_wiring():
     assert conf["use_mondrian_tv"] is True
     assert conf["pac_delta"] == pytest.approx(0.012)
 
-    assert ycfg["jepa_baseline"]["epochs"] == 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30
 
     # Target 1: v24 world_model settings + preserved v22 settings
     wm = ycfg["world_model"]
@@ -397,8 +397,8 @@ def test_v24_canonical_locked_yaml_and_wiring():
     assert wm["loto_epochs"] == 20
     assert wm["nonnull_s_dropout"] == pytest.approx(0.0)
     assert wm["outcome_label_smoothing"] == pytest.approx(0.02)
-    assert wm["nonnull_logit_l2"] == pytest.approx(0.0)  # v25 reverted 0.02 -> 0.0
-    assert wm["nonnull_logit_l2_centered"] is False  # v25 reverted true -> false
+    assert wm["nonnull_logit_l2"] == pytest.approx(0.02)
+    assert wm["nonnull_logit_l2_centered"] is True
     assert wm["loto_decoupled_center_temp"] is True
     assert wm["outcome_unweighted_ce"] is True
     assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.0)
@@ -418,10 +418,10 @@ def test_v24_canonical_locked_yaml_and_wiring():
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
     assert acq["canonical_use_tau_cal"] is True
     assert acq["canonical_shortlist_agree_post_tau"] is True
-    assert acq["canonical_shortlist_agree_post_tau_alpha"] == pytest.approx(0.5)  # v25 restored 0.75 -> 0.5
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)  # v25 restored 5.0 -> 4.0
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.55)  # v25 reduced 0.75 -> 0.55
-    assert acq["canonical_temperature"] == pytest.approx(0.22)  # v25 adjusted 0.18 -> 0.22
+    assert acq["canonical_shortlist_agree_post_tau_alpha"] == pytest.approx(0.75)
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(5.0)
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.75)
+    assert acq["canonical_temperature"] == pytest.approx(0.18)
 
     # Runner wiring strictly inside cefw_canonical + LOTO center_temp
     ep_src = inspect.getsource(rcl.run_locked_episode)

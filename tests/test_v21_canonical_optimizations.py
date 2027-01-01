@@ -422,8 +422,8 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert ycfg["conformal"]["alpha"] == pytest.approx(0.10)
     assert ycfg["conformal"]["tv_gamma"] == pytest.approx(0.80)
     assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.012)
-    assert ycfg["jepa_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15  # v22 trimmed baseline 20 -> 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35  # peer-review remediation restored matched budget
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30  # peer-review remediation restored matched budget
 
     # Target 1: world_model & calibration settings
     wm = ycfg["world_model"]
@@ -443,7 +443,7 @@ def test_v21_canonical_locked_yaml_and_wiring():
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]
     assert acq["canonical_error_directed_weight"] == pytest.approx(0.0)
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)  # v25 restored 5.0 -> 4.0
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(5.0)  # v24 increased 4.0 -> 5.0
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
     assert acq["canonical_use_tau_cal"] is True
     assert acq["canonical_include_margin"] is True  # v23 restored v21 foundation
@@ -452,8 +452,8 @@ def test_v21_canonical_locked_yaml_and_wiring():
     assert acq["canonical_lucb_balance"] is False
     assert acq["canonical_post_discrepancy_weight"] == pytest.approx(0.0)
     assert acq["canonical_exp_shift_weight"] == pytest.approx(0.0)
-    assert acq["canonical_temperature"] == pytest.approx(0.22)  # v25 adjusted 0.18 -> 0.22
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.55)  # v25 reduced 0.75 -> 0.55
+    assert acq["canonical_temperature"] == pytest.approx(0.18)  # v24 sharpened 0.20 -> 0.18
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.75)  # v24 adjusted 0.68 -> 0.75
 
     # LOTO wiring
     loto_src = inspect.getsource(fit_loto_ensemble_outcome_temp)

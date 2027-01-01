@@ -1023,10 +1023,6 @@ def fit_decoupled_loto_calibration(
         np.array([init_lt_nn, init_b_nn], dtype=np.float64),
         np.array([float(np.clip(np.log(1.5), log_t_nn_lo, log_t_nn_hi)), init_b_nn], dtype=np.float64),
     )
-    if t_nn_lo < 1.0:
-        init_starts = init_starts + (
-            np.array([float(np.clip(np.log(0.75), log_t_nn_lo, log_t_nn_hi)), init_b_nn], dtype=np.float64),
-        )
 
     eb_shrink_b_factor: Optional[float] = None
     eb_shrink_factor_lt: Optional[float] = None
@@ -1490,7 +1486,6 @@ def fit_loto_ensemble_outcome_temp(
     decoupled_fold_agg: Optional[str] = None,
     decoupled_eb_shrink: Optional[bool] = None,
     decoupled_center_temp: Optional[bool] = None,
-    decoupled_t_nn_min: Optional[float] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -1580,16 +1575,6 @@ def fit_loto_ensemble_outcome_temp(
         bool(wm_cfg.get("loto_decoupled_center_temp", False))
         if decoupled_center_temp is None
         else bool(decoupled_center_temp)
-    )
-    eff_decoupled_t_nn_min = (
-        wm_cfg.get("loto_t_nn_min", None)
-        if decoupled_t_nn_min is None
-        else decoupled_t_nn_min
-    )
-    eff_t_nn_bounds = (
-        (float(eff_decoupled_t_nn_min), 4.0)
-        if eff_decoupled_t_nn_min is not None
-        else (1.0, 4.0)
     )
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
@@ -1773,7 +1758,6 @@ def fit_loto_ensemble_outcome_temp(
             brier_weight=eff_nn_brier_w if eff_nn_brier_w > 0.0 else 1.0,
             ece_weight=eff_nn_ece_w if eff_nn_ece_w > 0.0 else 0.75,
             l2_reg=eff_bias_l2,
-            t_nn_bounds=eff_t_nn_bounds,
             group_dro_eta=eff_group_dro_eta,
             fold_agg=eff_decoupled_fold_agg,
             eb_shrink_b=eff_decoupled_eb_shrink,
@@ -1841,7 +1825,6 @@ def fit_loto_ensemble_outcome_temp(
                 brier_weight=eff_nn_brier_w if eff_nn_brier_w > 0.0 else 1.0,
                 ece_weight=eff_nn_ece_w if eff_nn_ece_w > 0.0 else 0.75,
                 l2_reg=eff_bias_l2,
-                t_nn_bounds=eff_t_nn_bounds,
                 group_dro_eta=eff_group_dro_eta,
                 fold_agg=eff_decoupled_fold_agg,
                 eb_shrink_b=eff_decoupled_eb_shrink,

@@ -78,7 +78,6 @@ world_model:
   loto_decoupled_fold_agg: "median"
   loto_decoupled_eb_shrink: true
   loto_decoupled_center_temp: true
-  loto_t_nn_min: 0.5
   batch_size: 256
   beta_nll: 0.3
   faithful_heteroscedastic: true
@@ -94,8 +93,8 @@ world_model:
   mask_unseen_tissue_ego: true
   nonnull_zv_dropout: 0.20
   nonnull_s_dropout: 0.0
-  nonnull_logit_l2: 0.0
-  nonnull_logit_l2_centered: false
+  nonnull_logit_l2: 0.02
+  nonnull_logit_l2_centered: true
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
@@ -119,12 +118,12 @@ jepa_baseline:
   hidden_dim: 128
   lr: 0.002
   ema_momentum: 0.996
-  epochs: 15
+  epochs: 35
   batch_size: 256
 
 go_cbed_baseline:
   lr: 0.003
-  epochs: 15
+  epochs: 30
   beta_kl: 0.05
 
 conformal:
@@ -154,11 +153,11 @@ acquisition:
   canonical_lucb_balance: false
   canonical_exp_shift_weight: 0.0
   canonical_post_discrepancy_weight: 0.0
-  canonical_shortlist_agree_weight: 4.0
+  canonical_shortlist_agree_weight: 5.0
   canonical_shortlist_agree_misclass_focus: true
   canonical_shortlist_agree_only: false
   canonical_shortlist_agree_post_tau: true
-  canonical_shortlist_agree_post_tau_alpha: 0.5
+  canonical_shortlist_agree_post_tau_alpha: 0.75
   canonical_error_directed_weight: 0.0
-  canonical_temperature: 0.22
-  canonical_diversity_rho: 0.55
+  canonical_temperature: 0.18
+  canonical_diversity_rho: 0.75
