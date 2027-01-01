@@ -99,6 +99,29 @@ T2D_EXCLUDE_REGEX: str = r"diabetes insipidus"
 
 AD_NAME_REGEX: str = r"alzheimer|dementia|tauopath|amyloidosis|cerebral amyloid"
 
+# Curated unpadded MONDO IDs for Inflammatory Bowel Disease (IBD), Crohn's disease,
+# and ulcerative colitis (as stored in PrimeKG nodes.csv MONDO / MONDO_grouped rows).
+IBD_MONDO_IDS: Set[str] = {
+    "5265",   # inflammatory bowel disease (MONDO:0005265)
+    "5011",   # Crohn disease (MONDO:0005011)
+    "5101",   # ulcerative colitis (MONDO:0005101)
+    "5102",   # indeterminate colitis (MONDO:0005102)
+    "5266",   # inflammatory bowel disease, susceptibility to (MONDO:0005266)
+    "5292",   # colitis (MONDO:0005292)
+    "5010",   # Crohn ileitis / regional enteritis family
+    "5002",   # chronic ulcerative colitis family
+    "15473",  # very early onset / pediatric inflammatory bowel disease
+    "18499",  # pediatric Crohn disease
+    "18500",  # pediatric ulcerative colitis
+}
+
+IBD_NAME_REGEX: str = (
+    r"inflammatory bowel|\bibd\b|crohn|ulcerative colitis|colitis ulcerosa|"
+    r"regional enteritis|enteritis regionalis|granulomatous colitis|"
+    r"ileocolitis|pancolitis|proctocolitis"
+)
+IBD_EXCLUDE_REGEX: str = r"irritable bowel"
+
 
 def extract_mondo_tokens(node_id: Optional[str]) -> Set[str]:
     """Split a MONDO or MONDO_grouped node_id on '_' into normalized numeric tokens."""
@@ -218,8 +241,9 @@ def strip_disease_and_2hop_drugs(
     rem = edges_clean.filter(
         pl.col(x_col).is_in(stripped_all_list) | pl.col(y_col).is_in(stripped_all_list)
     )
-    assert len(rem) == 0, (
-        f"LEAKAGE: {len(rem)} stripped {disease_label} disease/drug edges remained in PrimeKG!"
-    )
+    if len(rem) != 0:
+        raise RuntimeError(
+            f"LEAKAGE: {len(rem)} stripped {disease_label} disease/drug edges remained in PrimeKG!"
+        )
 
     return edges_clean, stripped_drug_idx, n_stripped_total, n_stripped_drug_edges

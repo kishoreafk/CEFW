@@ -70,6 +70,7 @@ from cefw_act.data.proxy_replay_v4 import (
     RealT2Dv4Oracle,
     load_esm2_lookup,
 )
+from cefw_act.data.real_ibd_v4_oracle import RealIBDv4Oracle
 from cefw_act.models.base_scorer import (
     ChannelDecoupledSignedHGT,
     SignedHGTScorer,
@@ -131,6 +132,13 @@ def strata_names_for(disease: str) -> dict:
             2: "CSA_covered_high_deg",
             3: "CSA_covered_low_deg",
         }
+    if disease == "ibd":
+        return {
+            0: "ibd_cov_high_deg",
+            1: "ibd_cov_low_deg",
+            2: "ibd_scarce_high_deg",
+            3: "ibd_scarce_low_deg",
+        }
     return {
         0: "cov_high_deg",
         1: "cov_low_deg",
@@ -153,6 +161,27 @@ def make_oracle(
             overlay_dir=os.environ["CEFW_OVERLAY_DIR"],
             primekg_dir=os.environ["CEFW_PRIMEKG_DIR"],
             gtex_path=os.environ["CEFW_GTEX_PATH"],
+            esm2_map=esm2_map,
+            esm2_pca_dim=esm2_pca_dim,
+            seed=seed,
+            max_genes=3600,
+            num_candidates=350,
+            num_cal_genes=500,
+            primekg_cache=pkg_cache,
+            gtex_cache=gtex_cache,
+            overlay_cache=overlay_cache,
+        )
+    if disease == "ibd":
+        gnomad_path = os.environ.get("CEFW_GNOMAD_PATH")
+        if not gnomad_path and os.environ.get("CEFW_OVERLAY_DIR"):
+            cand_gn = Path(os.environ["CEFW_OVERLAY_DIR"]) / "gnomad_v41_primekg_genes.parquet"
+            if cand_gn.exists():
+                gnomad_path = str(cand_gn)
+        return RealIBDv4Oracle(
+            ibd_overlay_dir=os.environ["CEFW_IBD_OVERLAY_DIR"],
+            primekg_dir=os.environ["CEFW_PRIMEKG_DIR"],
+            gtex_path=os.environ["CEFW_GTEX_PATH"],
+            gnomad_path=gnomad_path,
             esm2_map=esm2_map,
             esm2_pca_dim=esm2_pca_dim,
             seed=seed,
@@ -962,7 +991,7 @@ def run_g2(args, cfg: dict, device: Optional[torch.device] = None) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["g0", "g1", "g2"], required=True)
-    ap.add_argument("--disease", choices=["t2d", "ad"], default="t2d")
+    ap.add_argument("--disease", choices=["t2d", "ad", "ibd"], default="t2d")
     ap.add_argument("--g1-diseases", type=str, default="t2d,ad")
     ap.add_argument("--seeds", type=str, default="42,123,2026")
     ap.add_argument("--betas", type=str, default="0.5,0.3")
