@@ -114,6 +114,25 @@ from cefw_act.scripts.run_v4_gates import (
 )
 
 
+def _resolve_witness_source_name(src_nid: int, oracle) -> str:
+    """Resolve a query source node ID to a human-readable tissue/panel name (read-only)."""
+    csa_id = getattr(oracle, "csa_panel_id", None)
+    if csa_id is not None and src_nid == int(csa_id):
+        return "Pan_UKBB_CSA"
+    eur_id = getattr(oracle, "eur_panel_id", None)
+    if eur_id is not None and src_nid == int(eur_id):
+        return "Pan_UKBB_EUR"
+    t_offset = getattr(oracle, "tissue_offset", None)
+    all_tissues = getattr(oracle, "all_tissues", None)
+    if t_offset is not None:
+        t_idx = src_nid - int(t_offset)
+        if all_tissues is not None and 0 <= t_idx < len(all_tissues):
+            return str(all_tissues[t_idx])
+        if t_idx >= 0:
+            return f"tissue_{t_idx}"
+    return f"node_{src_nid}"
+
+
 def run_locked_episode(
     policy_name: str,
     oracle,
@@ -197,6 +216,9 @@ def run_locked_episode(
     stab_k = int(cfg["acquisition"]["stability_top_k"])
     tot_wit = int(oracle._oracle_is_witness.sum())
     top50_full_set = set(oracle.cand_genes[np.argsort(-cand_logits_full)[:stab_k]].tolist())
+    cand_gene_to_pos = {int(g): i for i, g in enumerate(oracle.cand_genes)}
+    oracle_gene_ids = getattr(oracle, "gene_ids", None)
+    oracle_gene_symbols = getattr(oracle, "gene_symbols", None)
 
     y_2612 = oracle.true_label[oracle.cand_genes]
     s_2612 = oracle.score_2612[oracle.cand_genes]
@@ -247,7 +269,7 @@ def run_locked_episode(
     cum_q, cum_nn, cum_wit, cum_t50_wit = 0, 0, 0, 0
     logs = []
 
-    def log_r(r_i: int, snap_cur, cl: np.ndarray, surr_corr=None):
+    def log_r(r_i: int, snap_cur, cl: np.ndarray, surr_corr=None, flipped_top50_witnesses=None):
         j50 = jaccard_topk(cl, cand_logits_full, k=stab_k)
         kt50 = kendall_topk(cl, cand_logits_full, k=stab_k)
         p50 = precision_at_k(cl, y_2612, k=stab_k)
@@ -293,6 +315,7 @@ def run_locked_episode(
             "group_coverages": snap_cur.group_coverages,
             "shortlist_size": snap_cur.shortlist_size,
             "surrogate_shift_corr": surr_corr,
+            "flipped_top50_witnesses": list(flipped_top50_witnesses) if flipped_top50_witnesses is not None else [],
         })
 
     log_r(0, snap, cand_logits)
@@ -454,6 +477,9 @@ def run_locked_episode(
         pre_xu = ego_wm.get_ego_summaries(queries.src[local_sel].tolist()) if policy_name == "go_cbed" else None
 
         sel_qids = queries.query_id[local_sel]
+        sel_srcs = queries.src[local_sel]
+        sel_ancs = queries.ancestry[local_sel]
+        prev_cand_logits = cand_logits
         new_edges, info = oracle.query(sel_qids)
         ego_wm.add_edges(new_edges)
         cum_q += info["num_queried"]
@@ -489,7 +515,51 @@ def run_locked_episode(
             cand_logits, y_2612, cand_groups,
             round_idx=t, group_names=strata_names, cand_shift_weights=None,
         )
-        log_r(t, snap, cand_logits, surr_corr=surr_corr)
+        round_flipped_t50: List[dict] = []
+        t50_wit_indices = [
+            k for k, (w, d) in enumerate(zip(info["is_witness"], info["dst_genes"]))
+            if bool(w) and int(d) in top50_full_set
+        ]
+        if t50_wit_indices:
+            prev_ranks = np.empty(len(prev_cand_logits), dtype=np.int64)
+            prev_ranks[prev_order] = np.arange(1, len(prev_cand_logits) + 1)
+            curr_order = np.argsort(-cand_logits)
+            curr_ranks = np.empty(len(cand_logits), dtype=np.int64)
+            curr_ranks[curr_order] = np.arange(1, len(cand_logits) + 1)
+            for k in t50_wit_indices:
+                dst_gid = int(info["dst_genes"][k])
+                cpos = cand_gene_to_pos.get(dst_gid)
+                gene_id_val = (
+                    str(oracle_gene_ids[dst_gid])
+                    if (oracle_gene_ids is not None and 0 <= dst_gid < len(oracle_gene_ids))
+                    else str(dst_gid)
+                )
+                gene_name_val = (
+                    str(oracle_gene_symbols[dst_gid])
+                    if (oracle_gene_symbols is not None and 0 <= dst_gid < len(oracle_gene_symbols))
+                    else None
+                )
+                s_before = round(float(prev_cand_logits[cpos]), 5) if cpos is not None else None
+                s_after = round(float(cand_logits[cpos]), 5) if cpos is not None else None
+                d_score = (
+                    round(float(cand_logits[cpos] - prev_cand_logits[cpos]), 5)
+                    if cpos is not None
+                    else None
+                )
+                round_flipped_t50.append({
+                    "gene_idx": dst_gid,
+                    "gene_id": gene_id_val,
+                    "gene_name": gene_name_val,
+                    "round": int(t),
+                    "acquired_tissue": _resolve_witness_source_name(int(sel_srcs[k]), oracle),
+                    "acquired_ancestry": int(sel_ancs[k]),
+                    "rank_before": int(prev_ranks[cpos]) if cpos is not None else None,
+                    "rank_after": int(curr_ranks[cpos]) if cpos is not None else None,
+                    "score_before": s_before,
+                    "score_after": s_after,
+                    "delta_score": d_score,
+                })
+        log_r(t, snap, cand_logits, surr_corr=surr_corr, flipped_top50_witnesses=round_flipped_t50)
 
         if trace is not None:
             trace["rounds"].append({

@@ -78,7 +78,7 @@ world_model:
   loto_decoupled_fold_agg: "median"
   loto_decoupled_eb_shrink: true
   loto_decoupled_center_temp: true
-  loto_t_nn_min: 0.5
+  loto_t_nn_min: 1.0
   batch_size: 256
   beta_nll: 0.3
   faithful_heteroscedastic: true

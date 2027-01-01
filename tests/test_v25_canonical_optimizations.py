@@ -200,7 +200,7 @@ def test_v25_canonical_locked_yaml_and_wiring():
     assert wm["nonnull_s_dropout"] == pytest.approx(0.0)
     assert wm["outcome_label_smoothing"] == pytest.approx(0.02)
     assert wm["loto_decoupled_center_temp"] is True
-    assert wm["loto_t_nn_min"] == pytest.approx(0.5)
+    assert wm["loto_t_nn_min"] == pytest.approx(1.0)  # camera-ready non-sharpening OOD LOTO lock
     assert wm["outcome_unweighted_ce"] is True
     assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.0)
     assert wm["nonnull_tissue_std_weight"] == pytest.approx(0.25)
