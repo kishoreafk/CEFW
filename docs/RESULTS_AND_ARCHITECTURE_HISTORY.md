@@ -8,16 +8,16 @@ All benchmark metrics below are grounded strictly in verified repository commits
 
 ## 1. Live Progress & Current Status
 
-- **Latest Verified Benchmark**: **v23** (`da94e02`, PR #66) — **4 / 6 PASS** on Kaggle Dual-T4.
-  - **Conformal Coverage**: **`0.9257`** (`>= 0.90`, **ALL-TIME BEST PASS**; T2D `0.9543`, AD-NS `0.9257`).
+- **Latest Verified Benchmark**: **v24** (`e005cd7`, PR #67) — **4 / 6 PASS** on Kaggle Dual-T4.
+  - **Conformal Coverage**: **`0.9143`** (`>= 0.90`, **PASS**; T2D `0.9543`, AD-NS `0.9143`; all-time best `0.9257` in v23).
   - **Base Scorer Val AUROC**: **`0.7002`** (`>= 0.70`, **PASS**; T2D `0.7400`, AD-NS `0.6603`; locked since v15).
-  - **World-Model $\Delta\eta$ RMSE**: **`0.0542`** (`<= 0.08`, **PASS**; T2D `0.0674`, AD-NS `0.0411` **ALL-TIME BEST**).
-  - **Dual-T4 Mean Runtime**: **`1154.62s`** (`<= 1200s`, **PASS**; T2D `1323.80s`, AD-NS `985.45s`).
-  - **Cross-Disease $U_0$ Outcome ECE**: `0.0684` (`<= 0.05`; T2D `0.0550`, AD-NS `0.0817`). **All-time best is `0.0521` in v22** (T2D `0.0366`, AD-NS `0.0676`) — remaining gap from v22 best is **`+0.0021`**.
-  - **Canonical AUSSC J@50**: **`0.8945`** (`>= 0.90`, **NEW POST-v10 BEST**; T2D `0.8022`, AD-NS `0.9868`) — remaining gap is **`-0.0055`**.
-- **Active Iteration**: **v24** (in progress) — targets **6 / 6 PASS** while strictly preserving all 4 passing metrics (`base_scorer`, `conformal`, `delta_head`, and epoch budgets untouched):
-  - **Target 1 (`U_0` Outcome ECE `0.0521 -> <= 0.05`)**: Reverts v23's regressive uncentered settings (`nonnull_s_dropout: 0.0`, `outcome_label_smoothing: 0.02`) and introduces **prior-preserving centered non-null logit variance regularization** (`nonnull_logit_l2_centered: true`) plus **centered decoupled LOTO temperature scaling** (`loto_decoupled_center_temp: true`, $l_{\text{cal}} = \mu_{\text{nn}} + (l_{\text{nn}} - \mu_{\text{nn}})/T_{\text{nn}} + b_{\text{nn}}$).
-  - **Target 2 (`AUSSC J@50 0.8945 -> >= 0.90`)**: Refines v23's posterior-$\tau$ E-CSC shortlist agreement with `canonical_shortlist_agree_post_tau_alpha: 0.75`, `canonical_shortlist_agree_weight: 5.0`, `canonical_diversity_rho: 0.75`, and `canonical_temperature: 0.18`.
+  - **World-Model $\Delta\eta$ RMSE**: **`0.0544`** (`<= 0.08`, **PASS**; T2D `0.0673`, AD-NS `0.0416`; all-time best `0.0541` in v17/v18).
+  - **Dual-T4 Mean Runtime**: **`1110.50s`** (`<= 1200s`, **PASS**; T2D `1266.52s`, AD-NS `954.47s`; `-44.12s` vs v23).
+  - **Cross-Disease $U_0$ Outcome ECE**: `0.0575` (`<= 0.05`; `-0.0109` vs v23 `0.0684`; T2D `0.0439`, AD-NS `0.0711`; gap `+0.0075` from `<= 0.05`). **All-time best is `0.0521` in v22** (T2D `0.0366`, AD-NS `0.0676`).
+  - **Canonical AUSSC J@50**: `0.8889` (`>= 0.90`; `-0.0056` vs v23 `0.8945`; T2D `0.7927`, AD-NS `0.9850`; gap `-0.0111` from `>= 0.90`). **Post-v10 best is `0.8945` in v23** (T2D `0.8022`, AD-NS `0.9868`).
+- **Active Iteration**: **v25** (in progress) — targets **6 / 6 PASS** while strictly preserving all 4 passing metrics (`base_scorer`, `conformal`, `delta_head`, and epoch budgets untouched):
+  - **Target 1 (`U_0` Outcome ECE `0.0521 -> <= 0.05`)**: Reverts `nonnull_logit_l2: 0.02 -> 0.0` (`nonnull_logit_l2_centered: false`) to restore v22's `0.0521` raw model foundation, retains centered LOTO temperature scaling (`loto_decoupled_center_temp: true`), and adds `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) with a sharpening L-BFGS-B start (`log(0.75)`) so underconfident AD-NS predictions can sharpen (`T_nn < 1.0`) rather than pinning at the `T_nn >= 1.0` floor.
+  - **Target 2 (`AUSSC J@50 0.8945 -> >= 0.90`)**: Restores v23's `0.8945` posterior-$\tau$ E-CSC core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic diversity & temperature curve (`canonical_diversity_rho: 0.55`, `canonical_temperature: 0.22`).
 
 ---
 
@@ -37,7 +37,7 @@ Before launching the full 15-seed Canonical Dual-T4 trajectory, PR #47 (`fba323c
 
 ---
 
-## 3. Complete Canonical 15-Seed Dual-T4 Trajectory (v1–v23)
+## 3. Complete Canonical 15-Seed Dual-T4 Trajectory (v1–v24)
 
 Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` | $U_0$ ECE `<= 0.05` | AUSSC J@50 `>= 0.90` | Runtime `<= 1200s`.
 
@@ -63,10 +63,11 @@ Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` 
 | **v21** | `cac6a9b` | #64 | **`0.9200`** | **`0.7002`** | **`0.0543`** | `0.0524` | `0.8909` | `1209.91s` | 3/6 (EB LOTO `b_nn` shrinkage + OOF gate: T2D `0.0366`, AD-NS `0.0682`; misclass-focused E-CSC: T2D `0.7964`, AD-NS `0.9854`) |
 | **v22** | `60a7b73` | #65 | **`0.9114`** | **`0.7002`** | **`0.0544`** | **`0.0521`** | `0.8739` | **`1108.68s`** | 4/6 (**$U_0$ ECE `0.0521` ALL-TIME BEST**: T2D `0.0366`, AD-NS `0.0676` **BEST**; AD-NS runtime `933.78s` **BEST**; T2D Cov `0.9543`, AD-NS `0.9114`; RMSE T2D `0.0674`, AD-NS `0.0414`; AUSSC T2D `0.7843`, AD-NS `0.9635`) |
 | **v23** | `da94e02` | #66 | **`0.9257`** | **`0.7002`** | **`0.0542`** | `0.0684` | **`0.8945`** | **`1154.62s`** | 4/6 (**Cov `0.9257` ALL-TIME BEST**: T2D `0.9543`, AD-NS `0.9257`; **AD-NS RMSE `0.0411` BEST**; **AUSSC `0.8945` POST-v10 BEST**: T2D `0.8022`, AD-NS `0.9868`; runtime T2D `1323.80s`, AD-NS `985.45s`; $U_0$ ECE regressed T2D `0.0550`, AD-NS `0.0817`) |
+| **v24** | `e005cd7` | #67 | **`0.9143`** | **`0.7002`** | **`0.0544`** | `0.0575` | `0.8889` | **`1110.50s`** | 4/6 (Cov T2D `0.9543`, AD-NS `0.9143`; RMSE T2D `0.0673`, AD-NS `0.0416`; runtime `-44.12s` vs v23: T2D `1266.52s`, AD-NS `954.47s`; $U_0$ ECE `-0.0109` vs v23: T2D `0.0439`, AD-NS `0.0711`; AUSSC T2D `0.7927`, AD-NS `0.9850`) |
 
 ---
 
-## 4. Architectural Evolution & ML/Statistical Rationale (PR #43–#67 / v1–v24)
+## 4. Architectural Evolution & ML/Statistical Rationale (PR #43–#68 / v1–v25)
 
 ### 4.1 Base Scorer Evolution (`0.6568 -> 0.7002` PASS, Locked at v15)
 - **HGT $\to$ Feature-Skip HGT Ensemble (v4–v8, PR #48–#51)**: Added AUC-pair loss, feature dropout, EMA, and 3-member bootstrap ensembles to stabilize ranking on sparse disease graphs (`0.6553 -> 0.6807`).
@@ -77,22 +78,24 @@ Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` 
 - **State-Conditioned Delta Head & Faithful Heteroscedastic $\beta$-NLL (PR #47, v7–v8)**: Replaced unconstrained latent-only shift regression with a wide state-conditioned `delta_head`, faithful heteroscedastic variance decoupling (`mu_hat.detach()` in NLL), and ridge-affine validation scale calibration (`calibrate_delta_scale: true`).
 - **Decoupled Non-Null Outcome Head & V-REx/Moment Invariance (v11–v15, PR #54–#58)**: Separated binary non-null detection ($P(o \neq 0)$) from conditional sign prediction ($P(o = +1 \mid o \neq 0)$) with cosine outcome head, `mask_unseen_tissue_ego: true`, `nonnull_zv_dropout: 0.20`, and V-REx tissue-invariance (`vrex_outcome_weight: 2.5`). Combined with bounded scorer readouts, mean $\Delta\eta$ RMSE dropped from `0.1489` (v1) to **`0.0542` PASS** (v15–v23, AD-NS `0.0411` all-time best).
 
-### 4.3 Out-of-Tissue ($U_0$) Calibration & LOTO Evolution (`0.0951 -> 0.0521` Best $\to$ v24)
+### 4.3 Out-of-Tissue ($U_0$) Calibration & LOTO Evolution (`0.0951 -> 0.0521` Best $\to$ v25)
 - **Tissue-Balanced CLOvE/CORAL $\to$ Decoupled LOTO Calibration (v9, v16–v18, PR #52, #59–#61)**: Early global temperature scaling coupled non-null probability calibration with 3-class sign logits. Switching to factorized decoupled LOTO calibration (`T_nn, b_nn, T_sign`) with **coordinate-wise median fold aggregation** (`loto_decoupled_fold_agg: "median"`, v18) prevented outlier observed tissues from distorting held-out $U_0$ calibration, slashing $U_0$ ECE from `0.0729` (v17) to `0.0554` (v18).
 - **Unweighted Outcome CE + Moment Invariance (v19–v20, PR #62–#63)**: Switching from inverse-frequency CE to `outcome_unweighted_ce: true` eliminated the artificial prior shift between training CE and empirical base rates, achieving T2D's all-time best $U_0$ ECE of **`0.0363`** (v20), while `nonnull_tissue_moment_weight: 2.0` + `nonnull_tissue_std_weight: 0.25` aligned cross-tissue non-null logit moments.
 - **Empirical-Bayes Shrinkage + OOF Non-Degradation Gate (v21–v22, PR #64–#65)**: Positive-part James-Stein / Empirical-Bayes shrinkage on both `b_nn` (v21) and `log_T_nn` (v22) with a strict $G_0$ LOTO OOF non-degradation gate reduced cross-disease $U_0$ ECE to an all-time best **`0.0521`** (T2D `0.0366`, AD-NS `0.0676`).
 - **v23 Regression Diagnosis (`0.0521 -> 0.0684`)**: In v23, uncentered `nonnull_logit_l2: 0.02` (`logit_nn.pow(2).mean()`) penalized `logit_nn` toward `0.0` ($p_{\text{nn}} = 0.50$) instead of the empirical base rate ($p_{\text{nn}} \approx 0.70$, $\text{logit} \approx +0.85$), dragging AD-NS `obs_val_pnn` down `0.7017 -> 0.6710` and `u0_all_pnn` down `0.6693 -> 0.6395` (`u0_ece 0.0676 -> 0.0817`) and T2D `0.0366 -> 0.0550`. Meanwhile, in v22, AD-NS had exact mean calibration (`0.7017` vs `0.7005`) yet `u0_all_raw ece_nn = 0.0673` because uncentered $\sigma((l_{\text{nn}} + b_{\text{nn}}) / T_{\text{nn}})$ couples $T_{\text{nn}} > 1$ with a downward mean shift ($\bar{l}_{\text{nn}} / T_{\text{nn}}$), forcing $b_{\text{nn}}$ to grow against `loto_bias_l2 = 0.05` and pinning $T_{\text{nn}} = 1.0000$ on all 15 AD-NS seeds.
-- **v24 Prior-Preserving Solution**:
-  1. **Centered Non-Null Logit Variance Regularization** (`nonnull_logit_l2_centered: true`): penalizes $\operatorname{Var}(l_{\text{nn}}) = \mathbb{E}[(l_{\text{nn}} - \bar{l}_{\text{nn}})^2]$ in FP32 (`vmap`-safe), shrinking overconfident logit spread without shifting the batch mean away from the empirical prior.
-  2. **Centered Decoupled LOTO Temperature Scaling** (`loto_decoupled_center_temp: true`): computes $\mu_{\text{nn}}$ strictly on $G_0$ LOTO OOF logits and applies $l_{\text{cal}} = \mu_{\text{nn}} + (l_{\text{nn}} - \mu_{\text{nn}}) / T_{\text{nn}} + b_{\text{nn}}$, orthogonally decoupling temperature smoothing ($T_{\text{nn}} > 1$) from prior bias ($b_{\text{nn}}$).
-  3. Reverts v23's regressive `nonnull_s_dropout: 0.30 -> 0.0` and `outcome_label_smoothing: 0.05 -> 0.02`.
+- **v24 Prior-Preserving Attempt (`0.0684 -> 0.0575`) & Root-Cause Audit**:
+  1. **Centered Non-Null Logit Variance Regularization** (`nonnull_logit_l2: 0.02`, `nonnull_logit_l2_centered: true`) improved over v23 (`0.0684 -> 0.0575`), but still **regressed vs v22 (`0.0521 -> 0.0575`)** by compressing logit spread on BOTH diseases: `obs_val raw_ece` worsened `0.0659 -> 0.0770` (T2D) and `0.0834 -> 0.0970` (AD-NS), and `u0_all raw_ece` worsened `0.0357 -> 0.0430` (T2D) and `0.0673 -> 0.0702` (AD-NS).
+  2. **Why $T_{\text{nn}}$ was pinned at `1.000` on ALL 15 AD-NS seeds in BOTH v22 and v24**: On AD-NS, `nonnull_auc = 0.811` is high, and `mean_pred_pmax = 0.5979 < acc_3c = 0.6393` (`u0_all_raw`) and `0.5552 < 0.5601` (`obs_val_raw`) — the non-null head is **underconfident**, not overconfident. Hardcoding `t_nn_bounds = (1.0, 4.0)` in `fit_decoupled_loto_calibration` made it mathematically impossible for LOTO temperature scaling to sharpen ($T_{\text{nn}} < 1.0$) underconfident AD-NS predictions.
+- **v25 Solution (Zero-Leakage Centered LOTO Sharpening)**:
+  1. Restores v22's `0.0521` raw model foundation by setting `nonnull_logit_l2: 0.0` and `nonnull_logit_l2_centered: false` (keeping `nonnull_s_dropout: 0.0`, `outcome_label_smoothing: 0.02`, and `loto_decoupled_center_temp: true`).
+  2. Adds opt-in `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) and a third L-BFGS-B sharpening start (`log(0.75)`) in `fit_decoupled_loto_calibration` when `t_nn_lo < 1.0`, unlocking centered sharpening ($T_{\text{nn}} < 1.0$) on underconfident AD-NS while preserving softening ($T_{\text{nn}} > 1.0$) on T2D — strictly fit on $G_0$ LOTO OOF logits and protected by median fold aggregation, EB shrinkage, and the OOF non-degradation gate.
 
-### 4.4 Active Acquisition (E-CSC) Evolution (`AUSSC 0.8174 -> 0.8945` $\to$ v24)
+### 4.4 Active Acquisition (E-CSC) Evolution (`AUSSC 0.8174 -> 0.8945` $\to$ v25)
 - **Analytical E-CSC + Conformal Margin + `tau_cal` (PR #47–#48, v14–v17)**: Replaced heuristic entropy/BALD with closed-form Expected Conformal-Shortlist Crossing (`score_ecsc_queries`), posterior Top-$K$ threshold rollout (`use_tau_cal: true`), and conformal ambiguity margin reduction (`include_margin: true`). Explored Top-$K$ membership variance reduction (v16) and LUCB boundary balance (v17).
 - **Posterior Shortlist Agreement & Misclassification Focus (v19–v21, PR #62–#64)**: Introduced posterior shortlist agreement (`shortlist_agree_weight`), weighting edges by alignment with posterior Top-$K$ membership `(2 * p_in_post - 1) * E[Delta I]`, and focused budget on likely misclassified genes (`shortlist_agree_misclass_focus: true`), lifting AUSSC to `0.8909` (v21).
 - **v22 Over-Concentration Diagnosis (`0.8909 -> 0.8739`)**: Setting `shortlist_agree_only: true` with `temperature: 0.10` and `diversity_rho: 0.90` over-concentrated queries on a narrow set of genes and dropped margin/crossing fallback terms.
 - **v23 Posterior-$\tau$ Anchoring (`0.8739 -> 0.8945` NEW POST-v10 BEST)**: Restored the v21 foundation (`shortlist_agree_only: false`, `include_margin: true`) and anchored agreement crossings to `tau_agree = 0.5 * (tau_k + mu_tau_post)` (`shortlist_agree_post_tau: true`) with sharper misclassification weighting (`0.10 + 0.90 * |p_in_post - I_curr|`), lifting AUSSC by `+0.0206` to **`0.8945`** (T2D `0.8022`, AD-NS `0.9868`).
-- **v24 Refinement**: On T2D, Rounds 1–2 surged (`0.8044, 0.8133`) before Rounds 3–4 dipped (`0.7939, 0.7891`) and recovered (`0.8413`) because `alpha = 0.5` only moved halfway toward `mu_tau_post` and `diversity_rho: 0.68` spread queries slightly too thinly. v24 introduces `shortlist_agree_post_tau_alpha: 0.75` (`tau_agree = (1 - alpha) * tau_k + alpha * mu_tau_post`), increases `canonical_shortlist_agree_weight: 4.0 -> 5.0`, adjusts `canonical_diversity_rho: 0.68 -> 0.75`, and sharpens `canonical_temperature: 0.20 -> 0.18`.
+- **v24 Audit (`0.8945 -> 0.8889`) & v25 Monotonic Diversity Continuation**: Increasing `canonical_diversity_rho: 0.68 -> 0.75`, `alpha: 0.5 -> 0.75`, `weight: 4.0 -> 5.0`, and `temperature: 0.20 -> 0.18` in v24 regressed AUSSC to `0.8889` (T2D `0.7927`, AD-NS `0.9850`). Across v22 $\to$ v24 $\to$ v21 $\to$ v23, AUSSC improved monotonically as `canonical_diversity_rho` decreased (`0.90 -> 0.75 -> 0.70 -> 0.68` yielding `0.8739 -> 0.8889 -> 0.8909 -> 0.8945`), spreading queries across more distinct boundary genes rather than over-concentrating on a few genes. v25 restores v23's exact `0.8945` core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic curve to `canonical_diversity_rho: 0.55` and `canonical_temperature: 0.22`.
 
 ### 4.5 Conformal Prediction & PAC Guarantees (`0.8457 -> 0.9257` ALL-TIME BEST PASS)
 - **ESS-Aware & Per-Stratum PAC Mondrian Conformal Coverage (PR #45, #50, #51, #55, #57)**: Replaced unweighted split conformal quantiles with Mondrian TV-aware density-ratio calibration (`use_mondrian_tv: true`, `adaptive_density_ratio: true`, `tv_gamma: 0.80`) and tightened finite-sample PAC bounds (`pac_delta: 0.012`), lifting worst-case cross-disease coverage from `0.8457` (v1) to **`0.9257` ALL-TIME BEST PASS** (v23: T2D `0.9543`, AD-NS `0.9257`). Locked since v15.
