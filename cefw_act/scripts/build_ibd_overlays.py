@@ -29,9 +29,11 @@ import gzip
 import io
 import json
 import re
+import shutil
 import ssl
 import subprocess
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -56,6 +58,10 @@ OT_2609_FTP_BASE = (
 )
 EXPECTED_OT_RELEASE = "26.12"
 EQTL_SUSIE_FTP_BASE = "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/susie"
+EQTL_R8_SUSIE_FTP_BASE = "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/r8/susie"
+EQTL_R8_DATASET_METADATA_URL = (
+    "https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/master/data_tables/dataset_metadata_r8.tsv"
+)
 EQTL_R8_TABIX_METADATA_URL = (
     "https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/master/tabix/tabix_ftp_paths.tsv"
 )
@@ -90,10 +96,20 @@ def infer_gtex_v10_tissue(tissue_label: str) -> str:
     low = str(tissue_label).lower()
     if "sigmoid" in low:
         return "Colon_Sigmoid"
-    if "colon" in low or "rectum" in low or "rectal" in low or "gut" in low or "mucosa" in low:
+    if "colon" in low or "rectum" in low or "rectal" in low:
         return "Colon_Transverse"
-    if "ileum" in low or "small_intestine" in low or "intestin" in low or "duoden" in low or "jejun" in low:
+    if (
+        "ileum" in low
+        or "ileal" in low
+        or "small_intestine" in low
+        or "small intestine" in low
+        or "intestin" in low
+        or "duoden" in low
+        or "jejun" in low
+    ):
         return "Small_Intestine_Terminal_Ileum"
+    if "gut" in low or "mucosa" in low:
+        return "Colon_Transverse"
     if "spleen" in low:
         return "Spleen"
     if "esophag" in low:
@@ -104,7 +120,21 @@ def infer_gtex_v10_tissue(tissue_label: str) -> str:
 
 
 def fetch(url: str, timeout: int = 60, retries: int = 5) -> bytes:
-    """Fetch raw bytes from an HTTPS URL with deterministic linear backoff."""
+    """Fetch raw bytes from an HTTPS URL with deterministic linear backoff.
+
+    For `ftp.ebi.ac.uk`, prefers IPv4 `curl -4` with `--retry-all-errors` to avoid
+    intermittent IPv6 `Errno 111 Connection refused` errors, falling back to `urllib`
+    only if `curl` is unavailable.
+    """
+    hostname = (urllib.parse.urlparse(url).hostname or "").lower()
+    if hostname == "ftp.ebi.ac.uk" and shutil.which("curl") is not None:
+        return _fetch_to_bytes_curl(
+            url,
+            timeout=timeout,
+            retries=max(6, int(retries)),
+            ipv4_only=True,
+        )
+
     for i in range(retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "cefw-act/1.0"})
@@ -161,7 +191,7 @@ def verify_ot_graphql_data_version(
     url: str = OT_2612_GRAPHQL_URL,
 ) -> str:
     """Query Open Targets GraphQL meta.dataVersion and fail fast on any release mismatch."""
-    payload = _post_graphql(url, "{ meta { dataVersion { year month iteration } } }", timeout=30)
+    payload = _post_graphql(url, "{ meta { dataVersion { year month } } }", timeout=30)
     if payload.get("errors"):
         raise OpenTargetsVersionError(
             f"Open Targets GraphQL meta.dataVersion query returned errors: {payload['errors']}"
@@ -258,14 +288,30 @@ def _list_ftp_parquet_parts(base_url: str) -> List[str]:
     return sorted(set(re.findall(r'href="(part-[^"]+\.parquet)"', html)))
 
 
-def _fetch_to_bytes_curl(url: str) -> bytes:
-    res = subprocess.run(
+def _fetch_to_bytes_curl(
+    url: str,
+    timeout: int = 240,
+    retries: int = 6,
+    ipv4_only: bool = True,
+) -> bytes:
+    cmd = ["curl"]
+    if ipv4_only:
+        cmd.append("-4")
+    cmd.extend(
         [
-            "curl", "-sSL", "--fail", "--retry", "5", "--retry-delay", "2",
-            "--retry-all-errors", "--max-time", "240", url,
-        ],
-        capture_output=True,
+            "-sSL",
+            "--fail",
+            "--retry",
+            str(int(retries)),
+            "--retry-delay",
+            "2",
+            "--retry-all-errors",
+            "--max-time",
+            str(int(timeout)),
+            url,
+        ]
     )
+    res = subprocess.run(cmd, capture_output=True)
     if res.returncode != 0:
         raise RuntimeError(
             f"curl failed ({res.returncode}) for {url}: {res.stderr.decode(errors='replace')[:200]}"
@@ -347,20 +393,34 @@ def parse_ibdverse_metadata_tsv(
     study_id: str = IBDVERSE_STUDY_ID,
     max_datasets: Optional[int] = None,
 ) -> List[Tuple[str, str, str, str]]:
-    """Parse eQTL Catalogue r8 tabix_ftp_paths.tsv to discover IBDverse QTS000045 ge datasets."""
+    """Parse eQTL Catalogue r8 metadata TSV to discover IBDverse QTS000045 ge datasets."""
     df = pl.read_csv(io.BytesIO(tsv_bytes), separator="\t", infer_schema_length=5000)
     required = {"study_id", "dataset_id", "quant_method"}
     missing = required - set(df.columns)
     if missing:
         raise RuntimeError(f"eQTL Catalogue metadata TSV missing required columns: {sorted(missing)}")
 
-    sub = df.filter(
-        (pl.col("study_id") == study_id) & (pl.col("quant_method") == "ge")
-    ).sort("dataset_id")
+    sub = df.filter((pl.col("study_id") == study_id) & (pl.col("quant_method") == "ge"))
+    if "sample_size" in sub.columns:
+        sub = (
+            sub.with_columns(
+                pl.col("sample_size")
+                .cast(pl.Float64, strict=False)
+                .fill_null(-1.0)
+                .alias("_sample_size_sort")
+            )
+            .sort(["_sample_size_sort", "dataset_id"], descending=[True, False])
+            .drop("_sample_size_sort")
+        )
+    else:
+        sub = sub.sort("dataset_id")
 
-    label_col = "sample_group" if "sample_group" in sub.columns else (
-        "tissue_label" if "tissue_label" in sub.columns else None
+    label_col = (
+        "sample_group"
+        if "sample_group" in sub.columns
+        else ("tissue_label" if "tissue_label" in sub.columns else None)
     )
+    has_tissue_label = "tissue_label" in sub.columns
     out: List[Tuple[str, str, str, str]] = []
     seen_qtd: set[str] = set()
     for row in sub.iter_rows(named=True):
@@ -368,10 +428,13 @@ def parse_ibdverse_metadata_tsv(
         if not qtd or qtd in seen_qtd:
             continue
         seen_qtd.add(qtd)
-        raw_sg = str(row.get(label_col) or "gut_immune").strip() if label_col else "gut_immune"
+        raw_val = row.get(label_col) if label_col else None
+        raw_sg = str(raw_val).strip() if raw_val is not None and str(raw_val).strip() else "gut_immune"
         safe_sg = re.sub(r"[^A-Za-z0-9]+", "_", raw_sg).strip("_") or "gut_immune"
         tissue_label = f"{qtd}_IBDverse_{safe_sg}"
-        gtex_tissue = infer_gtex_v10_tissue(raw_sg)
+        raw_tl_val = row.get("tissue_label") if has_tissue_label else None
+        raw_tl = str(raw_tl_val).strip() if raw_tl_val is not None else ""
+        gtex_tissue = infer_gtex_v10_tissue(f"{raw_sg} {raw_tl}".strip())
         out.append((study_id, qtd, tissue_label, gtex_tissue))
         if max_datasets is not None and len(out) >= int(max_datasets):
             break
@@ -379,27 +442,45 @@ def parse_ibdverse_metadata_tsv(
 
 
 def discover_ibdverse_datasets(
-    metadata_url: str = EQTL_R8_TABIX_METADATA_URL,
+    metadata_url: str = EQTL_R8_DATASET_METADATA_URL,
     max_datasets: Optional[int] = 8,
+    fallback_metadata_url: Optional[str] = EQTL_R8_TABIX_METADATA_URL,
 ) -> List[Tuple[str, str, str, str]]:
-    """Fetch eQTL Catalogue r8 metadata and return IBDverse QTS000045 ge datasets."""
-    try:
-        raw = fetch(metadata_url, timeout=45, retries=3)
-        datasets = parse_ibdverse_metadata_tsv(
-            raw, study_id=IBDVERSE_STUDY_ID, max_datasets=max_datasets
-        )
+    """Fetch eQTL Catalogue r8 metadata (with tabix fallback) and return IBDverse QTS000045 ge datasets."""
+    candidate_urls = [metadata_url]
+    if fallback_metadata_url and fallback_metadata_url != metadata_url:
+        candidate_urls.append(fallback_metadata_url)
+
+    last_exc: Optional[Exception] = None
+    for url in candidate_urls:
+        try:
+            raw = fetch(url, timeout=45, retries=3)
+            datasets = parse_ibdverse_metadata_tsv(
+                raw, study_id=IBDVERSE_STUDY_ID, max_datasets=max_datasets
+            )
+            if datasets:
+                print(
+                    f"  [eQTL] Discovered {len(datasets)} IBDverse ({IBDVERSE_STUDY_ID}, PMID {IBDVERSE_PMID}) "
+                    f"ge datasets from {url}",
+                    flush=True,
+                )
+                return datasets
+            print(
+                f"  [eQTL] Note: 0 IBDverse ({IBDVERSE_STUDY_ID}) ge datasets found in {url}",
+                flush=True,
+            )
+        except Exception as exc:
+            last_exc = exc
+            print(
+                f"  [eQTL] Warning: could not discover IBDverse {IBDVERSE_STUDY_ID} from {url}: {exc}",
+                flush=True,
+            )
+    if last_exc is not None:
         print(
-            f"  [eQTL] Discovered {len(datasets)} IBDverse ({IBDVERSE_STUDY_ID}, PMID {IBDVERSE_PMID}) "
-            f"ge datasets from eQTL Catalogue r8 metadata",
+            f"  [eQTL] Warning: all metadata sources failed for IBDverse {IBDVERSE_STUDY_ID}: {last_exc}",
             flush=True,
         )
-        return datasets
-    except Exception as exc:
-        print(
-            f"  [eQTL] Warning: could not discover IBDverse {IBDVERSE_STUDY_ID} from {metadata_url}: {exc}",
-            flush=True,
-        )
-        return []
+    return []
 
 
 def validate_disjoint_tissue_partitions(
@@ -428,20 +509,51 @@ def _download_single_eqtl_study(
     split: str,
     pip_threshold: float = 0.10,
     ftp_base: str = EQTL_SUSIE_FTP_BASE,
+    r8_ftp_base: str = EQTL_R8_SUSIE_FTP_BASE,
 ) -> pl.DataFrame:
-    """Download and filter a single eQTL Catalogue r8 SuSiE credible-set file."""
-    url = f"{ftp_base}/{qts}/{qtd}/{qtd}.credible_sets.tsv.gz"
-    raw = fetch(url, timeout=90, retries=4)
-    df = pl.read_csv(
-        io.BytesIO(gzip.decompress(raw)),
-        separator="\t",
-        columns=["gene_id", "variant", "beta", "se", "pip", "pvalue"],
-        infer_schema_length=5000,
+    """Download and filter a single eQTL Catalogue r8 SuSiE credible-set file.
+
+    Supports both eQTL Catalogue r8 Parquet (`{r8_ftp_base}/{qts}/{qtd}/{qtd}.credible_sets.parquet`)
+    and legacy gzipped TSV (`{ftp_base}/{qts}/{qtd}/{qtd}.credible_sets.tsv.gz`), preferring
+    r8 Parquet for IBDverse (`QTS000045`) and falling back cleanly between formats.
+    """
+    required_cols = ["gene_id", "variant", "beta", "se", "pip", "pvalue"]
+    parquet_url = f"{r8_ftp_base}/{qts}/{qtd}/{qtd}.credible_sets.parquet"
+    tsv_url = f"{ftp_base}/{qts}/{qtd}/{qtd}.credible_sets.tsv.gz"
+    candidates = (
+        [("parquet", parquet_url), ("tsv.gz", tsv_url)]
+        if qts == IBDVERSE_STUDY_ID
+        else [("tsv.gz", tsv_url), ("parquet", parquet_url)]
     )
+
+    df: Optional[pl.DataFrame] = None
+    errors: List[str] = []
+    for fmt, url in candidates:
+        try:
+            raw = fetch(url, timeout=90, retries=4)
+            if fmt == "parquet":
+                df = pl.read_parquet(io.BytesIO(raw), columns=required_cols)
+            else:
+                df = pl.read_csv(
+                    io.BytesIO(gzip.decompress(raw)),
+                    separator="\t",
+                    columns=required_cols,
+                    infer_schema_length=5000,
+                )
+            break
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+
+    if df is None:
+        raise RuntimeError(
+            f"Failed to download eQTL credible sets for {qts}/{qtd}: {'; '.join(errors)}"
+        )
+
     return (
         df.with_columns(
             [
                 pl.col("gene_id").cast(pl.Utf8).str.split(".").list.first(),
+                pl.col("variant").cast(pl.Utf8),
                 pl.col("beta").cast(pl.Float32, strict=False),
                 pl.col("se").cast(pl.Float32, strict=False),
                 pl.col("pip").cast(pl.Float32, strict=False),
@@ -543,7 +655,7 @@ def build_eqtl_ibd_overlay(
     *,
     pip_threshold: float = 0.10,
     max_ibdverse_datasets: Optional[int] = 8,
-    metadata_url: str = EQTL_R8_TABIX_METADATA_URL,
+    metadata_url: str = EQTL_R8_DATASET_METADATA_URL,
     force: bool = False,
 ) -> pl.DataFrame:
     """Build or load cached `eqtl_ibd_highpip_edges.parquet` with disjoint G_0 / U_0 partitions."""

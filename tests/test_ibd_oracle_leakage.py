@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
+import subprocess
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -819,3 +821,227 @@ def test_build_ibd_overlays_ibdverse_metadata_ot_merge_and_cached_run(tmp_path: 
     assert (overlay_dir / "ibd_overlay_manifest.json").exists()
     loaded_m = json.loads((overlay_dir / "ibd_overlay_manifest.json").read_text(encoding="utf-8"))
     assert loaded_m["eqtl_total_edges"] > 0
+
+
+def test_verify_ot_graphql_data_version_queries_year_month_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify OT 26.12 GraphQL version check queries { meta { dataVersion { year month } } }
+    without the removed 'iteration' field and raises OpenTargetsVersionError on mismatch."""
+    captured: List[Tuple[str, str]] = []
+
+    def _fake_post(url: str, query: str, timeout: int = 45, retries: int = 4) -> dict:
+        captured.append((url, query))
+        return {"data": {"meta": {"dataVersion": {"year": "26", "month": "12"}}}}
+
+    monkeypatch.setattr(bio, "_post_graphql", _fake_post)
+    ver = bio.verify_ot_graphql_data_version(expected_release="26.12")
+    assert ver == "26.12"
+    assert len(captured) == 1
+    assert captured[0][1] == "{ meta { dataVersion { year month } } }"
+    assert "iteration" not in captured[0][1]
+
+    with pytest.raises(bio.OpenTargetsVersionError, match="mismatch"):
+        bio.verify_ot_graphql_data_version(expected_release="26.09")
+
+    def _fake_post_err(url: str, query: str, timeout: int = 45, retries: int = 4) -> dict:
+        return {"errors": [{"message": "GraphQL error"}]}
+
+    monkeypatch.setattr(bio, "_post_graphql", _fake_post_err)
+    with pytest.raises(bio.OpenTargetsVersionError, match="errors"):
+        bio.verify_ot_graphql_data_version(expected_release="26.12")
+
+
+def test_parse_ibdverse_metadata_r8_schema_sorting_and_tissue_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify parse_ibdverse_metadata_tsv with dataset_metadata_r8.tsv schema:
+    sample_size descending + dataset_id ascending deterministic sorting, tissue_label
+    GTEx v10 mapping, and discover_ibdverse_datasets primary/fallback behavior."""
+    r8_tsv = (
+        "study_id\tdataset_id\tquant_method\tsample_group\ttissue_label\tsample_size\n"
+        "QTS000045\tQTD001003\tge\tgoblet_cell\tileum\t120\n"
+        "QTS000045\tQTD001001\tge\tenterocyte\tileal mucosa\t350\n"
+        "QTS000045\tQTD001002\tge\tcrypt_cell\ttransverse colon\t350\n"
+        "QTS000045\tQTD001004\tge\tmacrophage\trectum\t90\n"
+        "QTS000045\tQTD001005\ttx\tenterocyte\tileum\t999\n"
+        "QTS000015\tQTD000201\tge\tcolon_sigmoid\tcolon\t500\n"
+    ).encode("utf-8")
+
+    # Top-3 by sample_size desc, dataset_id asc tie-breaker: QTD001001 (350), QTD001002 (350), QTD001003 (120)
+    parsed = bio.parse_ibdverse_metadata_tsv(r8_tsv, max_datasets=3)
+    assert len(parsed) == 3
+    assert parsed[0] == (
+        "QTS000045",
+        "QTD001001",
+        "QTD001001_IBDverse_enterocyte",
+        "Small_Intestine_Terminal_Ileum",
+    )
+    assert parsed[1] == (
+        "QTS000045",
+        "QTD001002",
+        "QTD001002_IBDverse_crypt_cell",
+        "Colon_Transverse",
+    )
+    assert parsed[2] == (
+        "QTS000045",
+        "QTD001003",
+        "QTD001003_IBDverse_goblet_cell",
+        "Small_Intestine_Terminal_Ileum",
+    )
+
+    # Full list includes rectum -> Colon_Transverse and excludes quant_method != 'ge' / other studies
+    parsed_all = bio.parse_ibdverse_metadata_tsv(r8_tsv, max_datasets=None)
+    assert [x[1] for x in parsed_all] == ["QTD001001", "QTD001002", "QTD001003", "QTD001004"]
+    assert parsed_all[3][3] == "Colon_Transverse"
+
+    # discover_ibdverse_datasets falls back to tabix URL if primary returns 0 QTS000045 rows
+    empty_tsv = b"study_id\tdataset_id\tquant_method\tsample_group\nQTS000015\tQTD000201\tge\tcolon\n"
+    fetched_urls: List[str] = []
+
+    def _fake_fetch(url: str, timeout: int = 60, retries: int = 5) -> bytes:
+        fetched_urls.append(url)
+        if url == bio.EQTL_R8_DATASET_METADATA_URL:
+            return empty_tsv
+        return r8_tsv
+
+    monkeypatch.setattr(bio, "fetch", _fake_fetch)
+    discovered = bio.discover_ibdverse_datasets(max_datasets=2)
+    assert fetched_urls == [bio.EQTL_R8_DATASET_METADATA_URL, bio.EQTL_R8_TABIX_METADATA_URL]
+    assert [x[1] for x in discovered] == ["QTD001001", "QTD001002"]
+
+
+def test_download_single_eqtl_study_supports_r8_parquet_and_legacy_tsv_gz(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _download_single_eqtl_study reads r8 .credible_sets.parquet (tried first for
+    QTS000045) and legacy .credible_sets.tsv.gz, and falls back cleanly between formats."""
+    sample_df = pl.DataFrame(
+        {
+            "gene_id": ["ENSG00000167207.12", "ENSG00000162594.8", "NON_ENSG_1"],
+            "variant": ["chr16_50712015_C_T", "chr1_67240275_G_A", "chr1_100_A_G"],
+            "beta": [0.45, -0.32, 0.20],
+            "se": [0.08, 0.09, 0.10],
+            "pip": [0.82, 0.05, 0.90],
+            "pvalue": [1e-8, 1e-2, 1e-9],
+        }
+    )
+    pq_buf = io.BytesIO()
+    sample_df.write_parquet(pq_buf)
+    pq_bytes = pq_buf.getvalue()
+
+    tsv_buf = io.BytesIO()
+    sample_df.write_csv(tsv_buf, separator="\t")
+    tsv_gz_bytes = gzip.compress(tsv_buf.getvalue())
+
+    requested_urls: List[str] = []
+
+    def _fake_fetch_both(url: str, timeout: int = 90, retries: int = 4) -> bytes:
+        requested_urls.append(url)
+        if url.endswith(".credible_sets.parquet"):
+            return pq_bytes
+        if url.endswith(".credible_sets.tsv.gz"):
+            return tsv_gz_bytes
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(bio, "fetch", _fake_fetch_both)
+
+    # 1. IBDverse QTS000045 prefers r8 parquet URL first
+    df_pq = bio._download_single_eqtl_study(
+        "QTS000045",
+        "QTD001001",
+        "QTD001001_IBDverse_enterocyte",
+        "Small_Intestine_Terminal_Ileum",
+        "U_0",
+        pip_threshold=0.10,
+    )
+    assert requested_urls[-1] == (
+        f"{bio.EQTL_R8_SUSIE_FTP_BASE}/QTS000045/QTD001001/QTD001001.credible_sets.parquet"
+    )
+    assert len(df_pq) == 1
+    assert df_pq["gene_id"].to_list() == ["ENSG00000167207"]
+    assert df_pq["study_id"].to_list() == ["QTS000045"]
+    assert df_pq["split"].to_list() == ["U_0"]
+
+    # 2. Legacy curated study prefers .credible_sets.tsv.gz first
+    df_tsv = bio._download_single_eqtl_study(
+        "QTS000015",
+        "QTD000206",
+        "QTD000206_GTEx_colon_transverse",
+        "Colon_Transverse",
+        "G_0",
+        pip_threshold=0.10,
+    )
+    assert requested_urls[-1] == (
+        f"{bio.EQTL_SUSIE_FTP_BASE}/QTS000015/QTD000206/QTD000206.credible_sets.tsv.gz"
+    )
+    assert len(df_tsv) == 1
+    assert df_tsv["gene_id"].to_list() == ["ENSG00000167207"]
+    assert df_tsv["split"].to_list() == ["G_0"]
+
+    # 3. Clean fallback: if legacy tsv.gz fails for a study, falls back to r8 parquet
+    fallback_urls: List[str] = []
+
+    def _fake_fetch_parquet_only(url: str, timeout: int = 90, retries: int = 4) -> bytes:
+        fallback_urls.append(url)
+        if url.endswith(".credible_sets.tsv.gz"):
+            raise RuntimeError("404 Not Found")
+        return pq_bytes
+
+    monkeypatch.setattr(bio, "fetch", _fake_fetch_parquet_only)
+    df_fb = bio._download_single_eqtl_study(
+        "QTS000038",
+        "QTD000599",
+        "QTD000599_OneK1K_CD4_NC",
+        "Whole_Blood",
+        "U_0",
+        pip_threshold=0.10,
+    )
+    assert len(fallback_urls) == 2
+    assert fallback_urls[0].endswith(".credible_sets.tsv.gz")
+    assert fallback_urls[1].endswith(".credible_sets.parquet")
+    assert len(df_fb) == 1
+
+
+def test_fetch_routes_ebi_ftp_through_ipv4_curl_with_urllib_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify fetch() uses curl -4 --retry 6 --retry-all-errors for ftp.ebi.ac.uk URLs
+    when curl is available, and falls back to urllib when curl is unavailable."""
+    ebi_url = "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/r8/susie/QTS000045/QTD001001/QTD001001.credible_sets.parquet"
+    captured_cmds: List[List[str]] = []
+
+    def _fake_run(cmd, capture_output=True):
+        captured_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"PARQUET_BYTES", stderr=b"")
+
+    monkeypatch.setattr(bio.shutil, "which", lambda name: "/usr/bin/curl" if name == "curl" else None)
+    monkeypatch.setattr(bio.subprocess, "run", _fake_run)
+
+    out = bio.fetch(ebi_url, timeout=90, retries=4)
+    assert out == b"PARQUET_BYTES"
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert cmd[0] == "curl"
+    assert "-4" in cmd
+    assert "--retry-all-errors" in cmd
+    assert cmd[cmd.index("--retry") + 1] == "6"
+    assert cmd[cmd.index("--retry-delay") + 1] == "2"
+    assert cmd[cmd.index("--max-time") + 1] == "90"
+    assert cmd[-1] == ebi_url
+
+    # When curl is unavailable, falls back to urllib cleanly
+    class _FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"URLLIB_BYTES"
+
+    monkeypatch.setattr(bio.shutil, "which", lambda name: None)
+    monkeypatch.setattr(bio.urllib.request, "urlopen", lambda req, timeout=60, context=None: _FakeResp())
+    assert bio.fetch(ebi_url, timeout=30, retries=2) == b"URLLIB_BYTES"
+
