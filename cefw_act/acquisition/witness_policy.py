@@ -302,6 +302,7 @@ def score_cefw_act_queries(
 
     has_raw_skip = bool(getattr(wm, "delta_raw_feature_skip", False))
     has_intr_nn = bool(getattr(wm, "nonnull_intrinsic_only", False))
+    has_mask_u_ego = bool(getattr(wm, "mask_unseen_tissue_ego", False))
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
         vi = torch.from_numpy(v_idx_all[start:end]).to(device)
@@ -312,7 +313,7 @@ def score_cefw_act_queries(
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
         with amp_autocast(device, use_amp=use_amp):
-            if has_intr_nn:
+            if has_intr_nn or has_mask_u_ego:
                 o_logits = wm.predict_outcome_logits(zv, zu, rt, at, x_v=ego_x_t[vi], x_u=ego_x_t[ui])
             else:
                 o_logits = wm.predict_outcome_logits(zv, zu, rt, at)
@@ -646,6 +647,7 @@ def score_ecsc_queries(
     tau_seed: Optional[int] = None,
     use_amp: bool = True,
     outcome_logit_bias: Optional[Sequence[float]] = None,
+    unsigned_cross_gain: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -724,6 +726,7 @@ def score_ecsc_queries(
 
     has_raw_skip = bool(getattr(wm, "delta_raw_feature_skip", False))
     has_intr_nn = bool(getattr(wm, "nonnull_intrinsic_only", False))
+    has_mask_u_ego = bool(getattr(wm, "mask_unseen_tissue_ego", False))
     for start in range(0, m, batch_size):
         end = min(start + batch_size, m)
         bsz = end - start
@@ -733,7 +736,7 @@ def score_ecsc_queries(
         at = torch.from_numpy(queries.ancestry[start:end]).to(device)
 
         if use_ens_latents:
-            skip_kw = {"xv": ego_x_t[vi], "xu": ego_x_t[ui]} if (has_raw_skip or has_intr_nn) else {}
+            skip_kw = {"xv": ego_x_t[vi], "xu": ego_x_t[ui]} if (has_raw_skip or has_intr_nn or has_mask_u_ego) else {}
             if bias_t is not None:
                 p_b, mu_b, sig_b, _, _ = wm.predict_batch_from_latents(
                     z_all_ens[:, vi],
@@ -770,7 +773,7 @@ def score_ecsc_queries(
                 if has_raw_skip
                 else {}
             )
-            intr_kw = {"x_v": ego_x_t[vi], "x_u": ego_x_t[ui]} if has_intr_nn else {}
+            intr_kw = {"x_v": ego_x_t[vi], "x_u": ego_x_t[ui]} if (has_intr_nn or has_mask_u_ego) else {}
             if hasattr(wm, "_compat_features"):
                 b_prod, s_feats = wm._compat_features(zv, zu, rt, at)
                 o_logits = wm.predict_outcome_logits(zv, zu, rt, at, compat_feats=(b_prod, s_feats), **intr_kw)
@@ -874,7 +877,8 @@ def score_ecsc_queries(
         z_base = (sgn_dir * (eta_v + rem_mu - mu_tau)) / sig_k
         p_cross = torch.special.ndtr(z_arg)
         p_cross_base = torch.special.ndtr(z_base)
-        exp_p_cross_gain = exp_p_cross_gain + pred_probs_t[:, k_idx] * (p_cross - p_cross_base)
+        delta_p_cross = (p_cross - p_cross_base).abs() if unsigned_cross_gain else (p_cross - p_cross_base)
+        exp_p_cross_gain = exp_p_cross_gain + pred_probs_t[:, k_idx] * delta_p_cross
 
         if include_margin:
             p_after = torch.sigmoid(eta_v + pred_mu_t[:, k_idx])

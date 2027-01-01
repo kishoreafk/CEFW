@@ -386,26 +386,29 @@ def test_structural_gbdt_c_tuning_2config_hgb_caching_and_split_isolation():
 
 
 def test_cefw_canonical_uses_tau_cal_and_margin_from_yaml():
-    """Verify cefw_canonical passes use_tau_cal=True and include_margin=True from canonical_locked.yaml."""
+    """Verify cefw_canonical reads use_tau_cal, include_margin, and unsigned_cross_gain from canonical_locked.yaml."""
     from cefw_act.scripts import run_canonical_locked as rcl
 
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
-    assert ycfg["acquisition"]["canonical_use_tau_cal"] is True
+    assert ycfg["acquisition"]["canonical_use_tau_cal"] is False  # v15 reverted tau_cal
     assert ycfg["acquisition"]["canonical_include_margin"] is True
+    assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is True  # v15 unsigned cross gain
 
     # Verify source wiring inside run_locked_episode reads these YAML toggles
     import inspect
 
     src = inspect.getsource(rcl.run_locked_episode)
-    assert 'cfg["acquisition"].get("canonical_use_tau_cal", True)' in src
+    assert 'cfg["acquisition"].get("canonical_use_tau_cal", False)' in src
     assert 'cfg["acquisition"].get("canonical_include_margin", True)' in src
+    assert 'cfg["acquisition"].get("canonical_unsigned_cross_gain", False)' in src
     assert "include_margin=canon_include_margin" in src
     assert "use_tau_cal=canon_use_tau_cal" in src
+    assert "unsigned_cross_gain=canon_unsigned_cross_gain" in src
     assert "use_rem_var_only=True" in src
 
 
 def test_v14_canonical_locked_yaml_contract():
-    """Verify canonical_locked.yaml v14 settings across all 4 optimizations."""
+    """Verify canonical_locked.yaml v14/v15 settings across all optimizations."""
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
 
     bs = ycfg["base_scorer"]
@@ -420,7 +423,8 @@ def test_v14_canonical_locked_yaml_contract():
     assert wm["loto_epochs"] == 20
     assert wm["decoupled_nonnull_outcome_head"] is True
     assert wm["nonnull_head_tissue_free"] is False
-    assert wm["nonnull_intrinsic_only"] is True
+    assert wm["nonnull_intrinsic_only"] is False  # v15 uses mask_unseen_tissue_ego instead
+    assert wm["mask_unseen_tissue_ego"] is True
     assert wm["nonnull_zv_dropout"] == pytest.approx(0.15)
     assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.0)
     assert wm["loto_nonnull_ece_weight"] == pytest.approx(0.75)
@@ -430,5 +434,6 @@ def test_v14_canonical_locked_yaml_contract():
     assert cf["pac_delta"] == pytest.approx(0.012)
 
     acq = ycfg["acquisition"]
-    assert acq["canonical_use_tau_cal"] is True
+    assert acq["canonical_use_tau_cal"] is False  # v15 reverted tau_cal
     assert acq["canonical_include_margin"] is True
+    assert acq["canonical_unsigned_cross_gain"] is True

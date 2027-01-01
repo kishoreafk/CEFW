@@ -1961,7 +1961,7 @@ class StructuralGBDTScorer(nn.Module):
         num_ancestries: int = 2,
         causal_rel_types: Tuple[int, ...] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         gbdt_max_depth: int = 4,
-        gbdt_max_iter: int = 150,
+        gbdt_max_iter: int = 100,
         gbdt_learning_rate: float = 0.05,
         gbdt_min_samples_leaf: int = 20,
         gbdt_l2_regularization: float = 2.0,
@@ -1998,6 +1998,7 @@ class StructuralGBDTScorer(nn.Module):
         self.register_buffer("observed_rels", torch.ones(self.num_rel_types, dtype=torch.bool))
         self.register_buffer("observed_ancestries", torch.ones(self.num_ancestries, dtype=torch.bool))
         self.register_buffer("hgb_blend_weight", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer("l2norm_lr_weight", torch.tensor(0.0, dtype=torch.float32))
         self.register_buffer("causal_gamma", torch.tensor(0.0, dtype=torch.float32))
 
         # GPU-resident folded causal linear layer (StandardScaler folded into weight & bias)
@@ -2012,6 +2013,7 @@ class StructuralGBDTScorer(nn.Module):
         self._gbdts: List[object] = []
         self._scaler = None
         self._logreg = None
+        self._l2norm_logreg = None
         self._selected_linear_c: float = float(linear_c)
         self._const_logit: Optional[float] = None
         self._is_fitted: bool = False
@@ -2266,8 +2268,10 @@ class StructuralGBDTScorer(nn.Module):
             self._gbdts = []
             self._scaler = None
             self._logreg = None
+            self._l2norm_logreg = None
             self._is_fitted = True
             self.hgb_blend_weight.fill_(0.5)
+            self.l2norm_lr_weight.fill_(0.0)
             self.causal_gamma.fill_(0.0)
             with torch.no_grad():
                 self.causal_linear.weight.zero_()
@@ -2280,6 +2284,8 @@ class StructuralGBDTScorer(nn.Module):
             return {"val_auroc": 0.5, "hgb_blend_weight": 0.5, "causal_gamma": 0.0}, val_logits
 
         max_leaf_cap = max(2, len(y_tr) // 6)
+        eff_max_iter = min(max(int(self.gbdt_max_iter), 1), 100)
+        use_early_stop = len(y_tr) >= 100
         hgb_configs = (
             (3, 5.0, min(25, max_leaf_cap), int(seed)),
             (5, 2.0, min(15, max_leaf_cap), int(seed) + 17),
@@ -2288,11 +2294,13 @@ class StructuralGBDTScorer(nn.Module):
         for depth, l2_reg, min_leaf, hgb_seed in hgb_configs:
             gbdt_m = HistGradientBoostingClassifier(
                 max_depth=depth,
-                max_iter=self.gbdt_max_iter,
+                max_iter=eff_max_iter,
                 learning_rate=self.gbdt_learning_rate,
                 min_samples_leaf=min_leaf,
                 l2_regularization=l2_reg,
-                early_stopping=False,
+                early_stopping=use_early_stop,
+                validation_fraction=0.15 if use_early_stop else None,
+                n_iter_no_change=10,
                 random_state=hgb_seed,
             )
             gbdt_m.fit(X_tr, y_tr)
@@ -2300,12 +2308,17 @@ class StructuralGBDTScorer(nn.Module):
 
         scaler = StandardScaler()
         X_tr_scaled = scaler.fit_transform(X_tr)
+        X_tr_l2 = self._row_l2_normalize(X_tr_scaled)
 
         best_c = self.linear_c
+        l2norm_logreg = None
+        best_l2_w = 0.0
         if X_val is not None and y_val is not None and len(np.unique(y_val)) == 2 and len(self.linear_c_grid) > 0:
             X_val_scaled = scaler.transform(X_val)
+            X_val_l2 = self._row_l2_normalize(X_val_scaled)
             best_lr_auc = -1.0
             logreg = None
+            p_lr_best = None
             for c_cand in self.linear_c_grid:
                 lr_cand = LogisticRegression(
                     C=float(c_cand),
@@ -2319,7 +2332,33 @@ class StructuralGBDTScorer(nn.Module):
                     best_lr_auc = auc_lr
                     best_c = float(c_cand)
                     logreg = lr_cand
-            assert logreg is not None
+                    p_lr_best = p_lr_cand
+            assert logreg is not None and p_lr_best is not None
+
+            # Complementary hub-norm-invariant L2-row-normalized LogisticRegression (fast CPU linear head)
+            best_l2_auc = -1.0
+            p_l2_best = None
+            for c_cand in self.linear_c_grid:
+                l2_cand = LogisticRegression(
+                    C=float(c_cand),
+                    max_iter=500,
+                    random_state=int(seed),
+                )
+                l2_cand.fit(X_tr_l2, y_tr)
+                p_l2_cand = np.asarray(l2_cand.predict_proba(X_val_l2)[:, 1], dtype=np.float64).ravel()
+                auc_l2 = float(roc_auc_score(y_val, p_l2_cand))
+                if auc_l2 > best_l2_auc + 1e-12:
+                    best_l2_auc = auc_l2
+                    l2norm_logreg = l2_cand
+                    p_l2_best = p_l2_cand
+            if p_l2_best is not None:
+                best_lin_auc = best_lr_auc
+                for w_l2 in (0.0, 0.25, 0.5, 0.75, 1.0):
+                    p_lin_cand = (1.0 - w_l2) * p_lr_best + w_l2 * p_l2_best
+                    auc_lin = float(roc_auc_score(y_val, p_lin_cand))
+                    if auc_lin > best_lin_auc + 1e-12:
+                        best_lin_auc = auc_lin
+                        best_l2_w = float(w_l2)
         else:
             logreg = LogisticRegression(
                 C=self.linear_c,
@@ -2327,21 +2366,29 @@ class StructuralGBDTScorer(nn.Module):
                 random_state=int(seed),
             )
             logreg.fit(X_tr_scaled, y_tr)
+            l2norm_logreg = LogisticRegression(
+                C=self.linear_c,
+                max_iter=500,
+                random_state=int(seed),
+            )
+            l2norm_logreg.fit(X_tr_l2, y_tr)
 
         self._gbdts = gbdts
         self._gbdt = gbdts[0]
         self._scaler = scaler
         self._logreg = logreg
+        self._l2norm_logreg = l2norm_logreg
         self._selected_linear_c = float(best_c)
         self._const_logit = None
         self._is_fitted = True
+        self.l2norm_lr_weight.fill_(float(best_l2_w))
 
         best_w = 0.5
         val_logits_out: Optional[np.ndarray] = None
         val_auc = 0.5
         if X_val is not None and y_val is not None:
             p_gbdt = self._predict_gbdt_proba(X_val)
-            p_lr = np.asarray(logreg.predict_proba(scaler.transform(X_val))[:, 1], dtype=np.float64).ravel()
+            p_lr = self._predict_linear_proba(X_val)
             if len(np.unique(y_val)) == 2:
                 p_default = 0.5 * p_gbdt + 0.5 * p_lr
                 best_auc = float(roc_auc_score(y_val, p_default))
@@ -2372,7 +2419,7 @@ class StructuralGBDTScorer(nn.Module):
         )
         if has_tr_causal:
             p_gbdt_tr = self._predict_gbdt_proba(X_tr)
-            p_lr_tr = np.asarray(logreg.predict_proba(X_tr_scaled)[:, 1], dtype=np.float64).ravel()
+            p_lr_tr = self._predict_linear_proba(X_tr)
             p_blend_tr = np.clip(best_w * p_gbdt_tr + (1.0 - best_w) * p_lr_tr, 1e-6, 1.0 - 1e-6)
             s_logit_tr_np = np.log(p_blend_tr / (1.0 - p_blend_tr)).astype(np.float32)
 
@@ -2462,9 +2509,26 @@ class StructuralGBDTScorer(nn.Module):
         return {
             "val_auroc": round(val_auc, 4),
             "hgb_blend_weight": round(float(best_w), 4),
+            "l2norm_lr_weight": round(float(best_l2_w), 4),
             "causal_gamma": round(float(best_gamma), 4),
             "linear_c": round(float(best_c), 4),
         }, val_logits_out
+
+    @staticmethod
+    def _row_l2_normalize(X_scaled: np.ndarray) -> np.ndarray:
+        norms = np.linalg.norm(X_scaled, axis=1, keepdims=True)
+        return X_scaled / np.maximum(norms, 1e-8)
+
+    def _predict_linear_proba(self, X_mat: np.ndarray) -> np.ndarray:
+        assert self._scaler is not None and self._logreg is not None
+        X_scaled = self._scaler.transform(X_mat)
+        p_lr = np.asarray(self._logreg.predict_proba(X_scaled)[:, 1], dtype=np.float64).ravel()
+        w_l2 = float(self.l2norm_lr_weight.item())
+        if w_l2 > 0.0 and self._l2norm_logreg is not None:
+            X_l2 = self._row_l2_normalize(X_scaled)
+            p_l2 = np.asarray(self._l2norm_logreg.predict_proba(X_l2)[:, 1], dtype=np.float64).ravel()
+            return (1.0 - w_l2) * p_lr + w_l2 * p_l2
+        return p_lr
 
     def _predict_gbdt_proba(self, X_mat: np.ndarray) -> np.ndarray:
         if self._gbdts:
@@ -2484,7 +2548,7 @@ class StructuralGBDTScorer(nn.Module):
             return torch.full((n,), val, dtype=torch.float32, device=device)
         w = float(self.hgb_blend_weight.item())
         p_gbdt = self._predict_gbdt_proba(X_mat)
-        p_lr = np.asarray(self._logreg.predict_proba(self._scaler.transform(X_mat))[:, 1], dtype=np.float64).ravel()
+        p_lr = self._predict_linear_proba(X_mat)
         p_blend = np.clip(w * p_gbdt + (1.0 - w) * p_lr, 1e-6, 1.0 - 1e-6)
         logits_np = np.log(p_blend / (1.0 - p_blend)).astype(np.float32)
         return torch.from_numpy(logits_np).to(device=device, dtype=torch.float32)
@@ -3339,11 +3403,14 @@ def _fit_auroc_blend_weights_simplex(
     logits_list: Sequence[np.ndarray],
     y_val: np.ndarray,
     grid_steps: int = 20,
+    l2_reg: float = 0.02,
 ) -> np.ndarray:
     """Find out-of-sample tr_val AUROC-optimal simplex-constrained convex blend weights.
 
-    Supports 2-way (reduces to `_fit_auroc_blend_alpha`) and 3-way simplex grid search
-    strictly on `tr_val` (never touches `cal_genes` or `cand_genes`).
+    Applies lightweight L2 regularization toward equal weights `1/k` to prevent overfitting
+    on finite `tr_val` splits (strictly zero leakage from `cal_genes` or `cand_genes`).
+    Supports arbitrary `k >= 1` via 1D grid (k=2), 2D simplex grid + local coordinate
+    refinement (k=3), and simplex coordinate search (k>3).
     """
     from sklearn.metrics import roc_auc_score
 
@@ -3352,36 +3419,77 @@ def _fit_auroc_blend_weights_simplex(
         return np.zeros(0, dtype=np.float64)
     if k == 1:
         return np.ones(1, dtype=np.float64)
-    if k == 2:
-        alpha = _fit_auroc_blend_alpha(logits_list[0], logits_list[1], y_val, grid_points=max(int(grid_steps) * 2 + 1, 3))
-        return np.array([1.0 - alpha, alpha], dtype=np.float64)
 
     y_f = np.asarray(y_val, dtype=np.float64)
     has_two = len(np.unique(y_f)) == 2
     arrs = [np.asarray(lg, dtype=np.float64).ravel() for lg in logits_list]
+    mat = np.stack(arrs, axis=0)  # [k, N]
+    unif = np.full(k, 1.0 / float(k), dtype=np.float64)
+    eff_l2 = max(float(l2_reg), 0.0)
     n_steps = max(int(grid_steps), 4)
-    best_w = np.full(k, 1.0 / float(k), dtype=np.float64)
-    best_score = -float("inf")
+
+    def _eval_w(w_vec: np.ndarray) -> float:
+        comb = w_vec @ mat
+        probs = 1.0 / (1.0 + np.exp(-np.clip(comb, -30.0, 30.0)))
+        p_clip = np.clip(probs, 1e-7, 1.0 - 1e-7)
+        bce = float(-np.mean(y_f * np.log(p_clip) + (1.0 - y_f) * np.log(1.0 - p_clip)))
+        auc = float(roc_auc_score(y_f, probs)) if has_two else 0.5
+        reg_pen = eff_l2 * float(np.sum((w_vec - unif) ** 2))
+        return auc - 0.05 * bce - reg_pen
+
+    if k == 2:
+        if eff_l2 <= 0.0:
+            alpha = _fit_auroc_blend_alpha(
+                logits_list[0], logits_list[1], y_val, grid_points=max(n_steps * 2 + 1, 3)
+            )
+            return np.array([1.0 - alpha, alpha], dtype=np.float64)
+        best_w = unif.copy()
+        best_score = _eval_w(best_w)
+        for alpha in np.linspace(0.0, 1.0, max(n_steps * 2 + 1, 3)):
+            w_cand = np.array([1.0 - float(alpha), float(alpha)], dtype=np.float64)
+            sc = _eval_w(w_cand)
+            if sc > best_score + 1e-9:
+                best_score = sc
+                best_w = w_cand
+        return best_w
+
+    best_w = unif.copy()
+    best_score = _eval_w(best_w)
 
     if k == 3:
-        a0, a1, a2 = arrs
         for i in range(n_steps + 1):
             w0 = i / float(n_steps)
             for j in range(n_steps + 1 - i):
                 w1 = j / float(n_steps)
-                w2 = 1.0 - w0 - w1
-                comb = w0 * a0 + w1 * a1 + w2 * a2
-                probs = 1.0 / (1.0 + np.exp(-np.clip(comb, -30.0, 30.0)))
-                p_clip = np.clip(probs, 1e-7, 1.0 - 1e-7)
-                bce = float(-np.mean(y_f * np.log(p_clip) + (1.0 - y_f) * np.log(1.0 - p_clip)))
-                auc = float(roc_auc_score(y_f, probs)) if has_two else 0.5
-                score = auc - 0.05 * bce
-                if score > best_score + 1e-9:
-                    best_score = score
-                    best_w = np.array([w0, w1, w2], dtype=np.float64)
-        return best_w
+                w2 = max(0.0, 1.0 - w0 - w1)
+                w_cand = np.array([w0, w1, w2], dtype=np.float64)
+                sc = _eval_w(w_cand)
+                if sc > best_score + 1e-9:
+                    best_score = sc
+                    best_w = w_cand
 
-    # Fallback uniform for k > 3
+    # Lightweight pairwise simplex coordinate refinement (refines k=3 and optimizes k>3)
+    for step in (0.05, 0.02, 0.01):
+        improved = True
+        iters = 0
+        while improved and iters < 20:
+            improved = False
+            iters += 1
+            for i in range(k):
+                for j in range(k):
+                    if i == j or best_w[j] < step - 1e-12:
+                        continue
+                    w_cand = best_w.copy()
+                    delta = min(step, w_cand[j])
+                    w_cand[i] += delta
+                    w_cand[j] = max(0.0, w_cand[j] - delta)
+                    w_cand /= float(w_cand.sum())
+                    sc = _eval_w(w_cand)
+                    if sc > best_score + 1e-9:
+                        best_score = sc
+                        best_w = w_cand
+                        improved = True
+
     return best_w
 
 
@@ -3645,7 +3753,7 @@ def train_base_scorer(
                     num_ancestries=num_anc_s,
                     causal_rel_types=causal_rels_s,
                     gbdt_max_depth=int(cfg.get("structural_gbdt_max_depth", 4)),
-                    gbdt_max_iter=int(cfg.get("structural_gbdt_max_iter", 150)),
+                    gbdt_max_iter=int(cfg.get("structural_gbdt_max_iter", 100)),
                     gbdt_learning_rate=float(cfg.get("structural_gbdt_learning_rate", 0.05)),
                     gbdt_min_samples_leaf=int(cfg.get("structural_gbdt_min_samples_leaf", 20)),
                     gbdt_l2_regularization=float(cfg.get("structural_gbdt_l2_regularization", 2.0)),
@@ -3687,7 +3795,8 @@ def train_base_scorer(
             else:
                 blend_logits = family_logits
 
-            fam_w = _fit_auroc_blend_weights_simplex(blend_logits, val_y_e)
+            blend_l2_reg = float(cfg.get("ensemble_blend_l2_reg", 0.02))
+            fam_w = _fit_auroc_blend_weights_simplex(blend_logits, val_y_e, l2_reg=blend_l2_reg)
             members = [m for fm in family_members for m in fm]
             member_weights_np: Optional[np.ndarray] = np.concatenate([
                 float(fw) * sw for fw, sw in zip(fam_w, family_sub_weights)

@@ -571,7 +571,7 @@ def test_v12_canonical_locked_yaml_contract():
     assert wm["calibrate_delta_scale"] is True
     assert wm["lambda_delta"] == pytest.approx(8.0)
     assert wm["loto_group_dro_eta"] == pytest.approx(2.0)
-    assert wm["ens_epochs"] == 60
+    assert wm["ens_epochs"] == 50  # v15 runtime budget
     assert wm["ens_early_stopping_patience"] == 15
 
     cf = ycfg["conformal"]

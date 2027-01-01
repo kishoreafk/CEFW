@@ -462,8 +462,8 @@ def test_v10_canonical_locked_yaml_contract():
     assert ycfg["world_model"]["outcome_zu_mixup_alpha"] == pytest.approx(0.30)
     assert ycfg["world_model"]["vrex_outcome_weight"] == pytest.approx(2.5)
     assert ycfg["world_model"]["lambda_delta"] == pytest.approx(8.0)
-    assert ycfg["world_model"]["ens_epochs"] == 60
+    assert ycfg["world_model"]["ens_epochs"] == 50  # v15 runtime budget
     assert ycfg["world_model"]["ens_early_stopping_patience"] == 15
     assert ycfg["world_model"]["loto_epochs"] == 20
     assert ycfg["world_model"]["epochs"] == 40
-    assert ycfg["jepa_baseline"]["epochs"] == 25
+    assert ycfg["jepa_baseline"]["epochs"] == 20  # v15 runtime budget

@@ -650,6 +650,23 @@ def _resolve_logit_bias(
     return torch.as_tensor(eff, device=device, dtype=dtype)
 
 
+def _mask_tissue_ego_tail(
+    x_u: torch.Tensor,
+    feat_dim: Optional[int],
+    mask_unseen_tissue_ego: bool,
+) -> torch.Tensor:
+    """Zero out graph-neighbor summary tail x_u[..., feat_dim:] on tissue nodes for outcome prediction.
+
+    vmap-safe (pure out-of-place slice + cat). Preserves intrinsic tissue features x_u[..., :feat_dim].
+    """
+    if (not mask_unseen_tissue_ego) or feat_dim is None or feat_dim >= x_u.shape[-1]:
+        return x_u
+    return torch.cat(
+        [x_u[..., :feat_dim], torch.zeros_like(x_u[..., feat_dim:])],
+        dim=-1,
+    )
+
+
 class CEFWWorldModel(nn.Module):
     """Edit-anchored counterfactual edge-flip world model with bilinear compatibility head."""
 
@@ -671,6 +688,7 @@ class CEFWWorldModel(nn.Module):
         nonnull_zv_dropout: float = 0.0,
         nonnull_intrinsic_only: bool = False,
         feat_dim: Optional[int] = None,
+        mask_unseen_tissue_ego: bool = False,
     ):
         super().__init__()
         self.ego_dim = ego_dim
@@ -686,6 +704,7 @@ class CEFWWorldModel(nn.Module):
         self.nonnull_head_tissue_free = bool(nonnull_head_tissue_free)
         self.nonnull_zv_dropout = max(0.0, min(0.95, float(nonnull_zv_dropout)))
         self.nonnull_intrinsic_only = bool(nonnull_intrinsic_only)
+        self.mask_unseen_tissue_ego = bool(mask_unseen_tissue_ego)
         inferred_feat_dim = (
             int(feat_dim)
             if feat_dim is not None
@@ -977,6 +996,9 @@ class CEFWWorldModel(nn.Module):
             )
         return logits, h_penult
 
+    def _prepare_outcome_xu(self, x_u: torch.Tensor) -> torch.Tensor:
+        return _mask_tissue_ego_tail(x_u, self.feat_dim, self.mask_unseen_tissue_ego)
+
     def predict_outcome_logits_with_hidden(
         self,
         z_v: torch.Tensor,
@@ -988,8 +1010,14 @@ class CEFWWorldModel(nn.Module):
         zu_mixup_alpha: Optional[float] = None,
         x_v: Optional[torch.Tensor] = None,
         x_u: Optional[torch.Tensor] = None,
+        xu_already_masked: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Return (outcome_logits [B, 3], penultimate_hidden [B, hidden_dim//2])."""
+        if self.mask_unseen_tissue_ego and x_u is not None and not xu_already_masked:
+            xu_eff = self._prepare_outcome_xu(x_u)
+            z_u = self.encode(xu_eff)
+            x_u = xu_eff
+            compat_feats = None
         r_e = self.rel_emb(rel_type)
         a_e = self.anc_emb(ancestry)
         eff_drop = self.outcome_zu_dropout if zu_dropout is None else float(zu_dropout)
@@ -1031,7 +1059,13 @@ class CEFWWorldModel(nn.Module):
         zu_mixup_alpha: Optional[float] = None,
         x_v: Optional[torch.Tensor] = None,
         x_u: Optional[torch.Tensor] = None,
+        xu_already_masked: bool = False,
     ) -> torch.Tensor:
+        if self.mask_unseen_tissue_ego and x_u is not None and not xu_already_masked:
+            xu_eff = self._prepare_outcome_xu(x_u)
+            z_u = self.encode(xu_eff)
+            x_u = xu_eff
+            compat_feats = None
         r_e = self.rel_emb(rel_type)
         a_e = self.anc_emb(ancestry)
         eff_drop = self.outcome_zu_dropout if zu_dropout is None else float(zu_dropout)
@@ -1210,20 +1244,22 @@ def train_cefw_world_model(
             nc = ic.shape[0]
             nt = it.shape[0]
             with amp_autocast(device, use_amp=use_amp):
-                cls_xu_in = _apply_tissue_context_dropout(cls_xu[ic], tissue_context_dropout, training=True)
+                cls_xu_in = _apply_tissue_context_dropout(
+                    model._prepare_outcome_xu(cls_xu[ic]), tissue_context_dropout, training=True
+                )
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 if tissue_coral_weight > 0.0 and cls_tid is not None and num_tissues >= 2:
                     o_logits, h_penult = model.predict_outcome_logits_with_hidden(
                         zc_v, zc_u, cls_rel[ic], cls_anc[ic],
                         zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                        x_v=cls_xv[ic], x_u=cls_xu_in,
+                        x_v=cls_xv[ic], x_u=cls_xu_in, xu_already_masked=True,
                     )
                 else:
                     o_logits = model.predict_outcome_logits(
                         zc_v, zc_u, cls_rel[ic], cls_anc[ic],
                         zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                        x_v=cls_xv[ic], x_u=cls_xu_in,
+                        x_v=cls_xv[ic], x_u=cls_xu_in, xu_already_masked=True,
                     )
                     h_penult = None
                 sw_b = cls_tissue_w[ic] if cls_tissue_w is not None else None
@@ -1319,8 +1355,9 @@ def train_cefw_world_model(
     base_val_rmse = float(best_val_metrics.get("delta_rmse", 1e9))
     best_out_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.eval()
+    cls_xu_pol = model._prepare_outcome_xu(cls_xu)
     with torch.no_grad(), amp_autocast(device, use_amp=use_amp):
-        zv_tr_all, zu_tr_all = model.encode(torch.cat([cls_xv, cls_xu], dim=0)).chunk(2, dim=0)
+        zv_tr_all, zu_tr_all = model.encode(torch.cat([cls_xv, cls_xu_pol], dim=0)).chunk(2, dim=0)
     zv_tr_all = zv_tr_all.float()
     zu_tr_all = zu_tr_all.float()
     if model.decoupled_nonnull_outcome_head:
@@ -1359,13 +1396,13 @@ def train_cefw_world_model(
                         o_l, h_p_pol = model.predict_outcome_logits_with_hidden(
                             zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic],
                             zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                            x_v=cls_xv[ic], x_u=cls_xu[ic],
+                            x_v=cls_xv[ic], x_u=cls_xu_pol[ic], xu_already_masked=True,
                         )
                     else:
                         o_l = model.predict_outcome_logits(
                             zv_tr_all[ic], zu_tr_all[ic], cls_rel[ic], cls_anc[ic],
                             zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                            x_v=cls_xv[ic], x_u=cls_xu[ic],
+                            x_v=cls_xv[ic], x_u=cls_xu_pol[ic], xu_already_masked=True,
                         )
                         h_p_pol = None
                     sw_pol = cls_tissue_w[ic] if cls_tissue_w is not None else None
@@ -1548,9 +1585,10 @@ def evaluate_cefw_world_model(
     n_c = xv.shape[0]
     n_t = txv.shape[0]
     with amp_autocast(device, use_amp=use_amp):
-        z_all = model.encode(torch.cat([xv, xu, txv, txv_full, txu], dim=0))
+        xu_cls = model._prepare_outcome_xu(xu)
+        z_all = model.encode(torch.cat([xv, xu_cls, txv, txv_full, txu], dim=0))
         z_v, z_u, zt_v, zt_full, zt_u = torch.split(z_all, [n_c, n_c, n_t, n_t, n_t], dim=0)
-        o_logits = model.predict_outcome_logits(z_v, z_u, rel, anc, x_v=xv, x_u=xu)
+        o_logits = model.predict_outcome_logits(z_v, z_u, rel, anc, x_v=xv, x_u=xu_cls, xu_already_masked=True)
         b_prod_t, s_feats_t = model._compat_features(zt_v, zt_u, trel, tanc)
         z_prime, delta_hat = model.rollout(
             zt_v, zt_u, trel, tanc, toid, s_feats=s_feats_t, x_v=txv, x_u=txu
@@ -1732,6 +1770,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         nonnull_zv_dropout: float = 0.0,
         nonnull_intrinsic_only: bool = False,
         feat_dim: Optional[int] = None,
+        mask_unseen_tissue_ego: bool = False,
     ):
         super().__init__(
             ego_dim=ego_dim,
@@ -1750,6 +1789,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             nonnull_zv_dropout=nonnull_zv_dropout,
             nonnull_intrinsic_only=nonnull_intrinsic_only,
             feat_dim=feat_dim,
+            mask_unseen_tissue_ego=mask_unseen_tissue_ego,
         )
         # Replace scalar delta_head output with (mu, logvar) head (identical LayerNorm + residual MLP structure)
         delta_in = embed_dim * 2 + 16 + 16 + 8 + 3
@@ -1880,9 +1920,10 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             return self.encode(*args)
         if _mode == "outcome_logits_raw":
             xv, xu, rel, anc = args
-            z_both = self.encode(torch.cat([xv, xu], dim=0))
+            xu_eff = self._prepare_outcome_xu(xu)
+            z_both = self.encode(torch.cat([xv, xu_eff], dim=0))
             zv, zu = z_both.chunk(2, dim=0)
-            return self.predict_outcome_logits(zv, zu, rel, anc, x_v=xv, x_u=xu)
+            return self.predict_outcome_logits(zv, zu, rel, anc, x_v=xv, x_u=xu_eff, xu_already_masked=True)
         if _mode == "predict_from_latents":
             return self.predict_from_latents(*args, **kwargs)
         if _mode == "ens_train_step":
@@ -1913,20 +1954,22 @@ class CEFWProbabilisticMember(CEFWWorldModel):
 
             nc = cls_xv_b.shape[0]
             nt = tr_xv_b.shape[0]
-            cls_xu_in = _apply_tissue_context_dropout(cls_xu_b, tissue_context_dropout, training=self.training)
+            cls_xu_in = _apply_tissue_context_dropout(
+                self._prepare_outcome_xu(cls_xu_b), tissue_context_dropout, training=self.training
+            )
             z_all = self.encode(torch.cat([cls_xv_b, cls_xu_in, tr_xv_b, tr_xu_b, tr_xv_full_b], dim=0))
             zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
             if tissue_coral_weight > 0.0 and cls_tid_b is not None and num_tissues >= 2:
                 o_logits, h_penult = self.predict_outcome_logits_with_hidden(
                     zc_v, zc_u, cls_rel_b, cls_anc_b,
                     zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                    x_v=cls_xv_b, x_u=cls_xu_in,
+                    x_v=cls_xv_b, x_u=cls_xu_in, xu_already_masked=True,
                 )
             else:
                 o_logits = self.predict_outcome_logits(
                     zc_v, zc_u, cls_rel_b, cls_anc_b,
                     zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                    x_v=cls_xv_b, x_u=cls_xu_in,
+                    x_v=cls_xv_b, x_u=cls_xu_in, xu_already_masked=True,
                 )
                 h_penult = None
             loss_ce = _vmap_cross_entropy(
@@ -1985,10 +2028,11 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             xv, xu, rel, anc, txv, txv_full, txu, trel, tanc, toid = args
             n_c = xv.shape[0]
             n_t = txv.shape[0]
-            z_all = self.encode(torch.cat([xv, xu, txv, txv_full, txu], dim=0))
+            xu_cls = self._prepare_outcome_xu(xu)
+            z_all = self.encode(torch.cat([xv, xu_cls, txv, txv_full, txu], dim=0))
             z_v, z_u, zt_v, zt_full, zt_u = torch.split(z_all, [n_c, n_c, n_t, n_t, n_t], dim=0)
             o_probs = F.softmax(
-                self.predict_outcome_logits(z_v, z_u, rel, anc, x_v=xv, x_u=xu), dim=-1
+                self.predict_outcome_logits(z_v, z_u, rel, anc, x_v=xv, x_u=xu_cls, xu_already_masked=True), dim=-1
             )
             b_prod_t, s_feats_t = self._compat_features(zt_v, zt_u, trel, tanc)
             z_prime, delta_hat, lv_hat = self.rollout_dist(
@@ -2018,9 +2062,10 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             xv_b, xu_b, rt_b, at_b, yy_b, ce_w = args
             var_c = kwargs["var_c"]
             cov_c = kwargs["cov_c"]
-            z_both = self.encode(torch.cat([xv_b, xu_b], dim=0))
+            xu_eff = self._prepare_outcome_xu(xu_b)
+            z_both = self.encode(torch.cat([xv_b, xu_eff], dim=0))
             zv, zu = z_both.chunk(2, dim=0)
-            logits = self.predict_outcome_logits(zv, zu, rt_b, at_b, x_v=xv_b, x_u=xu_b)
+            logits = self.predict_outcome_logits(zv, zu, rt_b, at_b, x_v=xv_b, x_u=xu_eff, xu_already_masked=True)
             loss_ce = F.cross_entropy(logits, yy_b, weight=ce_w)
             loss_vic, _, _ = compute_vicreg_reg(z_both, var_coeff=var_c, cov_coeff=cov_c)
             return loss_ce + 0.5 * loss_vic
@@ -2076,6 +2121,7 @@ class CEFWProbabilisticEnsemble:
         nonnull_zv_dropout: float = 0.0,
         nonnull_intrinsic_only: bool = False,
         feat_dim: Optional[int] = None,
+        mask_unseen_tissue_ego: bool = False,
     ):
         self.ego_dim = ego_dim
         self.embed_dim = embed_dim
@@ -2092,6 +2138,7 @@ class CEFWProbabilisticEnsemble:
         self.nonnull_zv_dropout = max(0.0, min(0.95, float(nonnull_zv_dropout)))
         self.nonnull_intrinsic_only = bool(nonnull_intrinsic_only)
         self.feat_dim = feat_dim
+        self.mask_unseen_tissue_ego = bool(mask_unseen_tissue_ego)
         self.members = [
             CEFWProbabilisticMember(
                 ego_dim=ego_dim,
@@ -2110,6 +2157,7 @@ class CEFWProbabilisticEnsemble:
                 nonnull_zv_dropout=self.nonnull_zv_dropout,
                 nonnull_intrinsic_only=self.nonnull_intrinsic_only,
                 feat_dim=self.feat_dim,
+                mask_unseen_tissue_ego=self.mask_unseen_tissue_ego,
             )
             for _ in range(num_members)
         ]
@@ -2512,20 +2560,22 @@ def _train_prob_member(
             nc = ic.shape[0]
             nt = it.shape[0]
             with amp_autocast(device, use_amp=use_amp):
-                cls_xu_in = _apply_tissue_context_dropout(cls_xu[ic], tissue_context_dropout, training=True)
+                cls_xu_in = _apply_tissue_context_dropout(
+                    model._prepare_outcome_xu(cls_xu[ic]), tissue_context_dropout, training=True
+                )
                 z_all = model.encode(torch.cat([cls_xv[ic], cls_xu_in, tr_xv[it], tr_xu[it], tr_xv_full[it]], dim=0))
                 zc_v, zc_u, zt_v, zt_u, zt_full = torch.split(z_all, [nc, nc, nt, nt, nt], dim=0)
                 if tissue_coral_weight > 0.0 and cls_tid is not None and num_tissues >= 2:
                     o_logits, h_penult = model.predict_outcome_logits_with_hidden(
                         zc_v, zc_u, cls_rel[ic], cls_anc[ic],
                         zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                        x_v=cls_xv[ic], x_u=cls_xu_in,
+                        x_v=cls_xv[ic], x_u=cls_xu_in, xu_already_masked=True,
                     )
                 else:
                     o_logits = model.predict_outcome_logits(
                         zc_v, zc_u, cls_rel[ic], cls_anc[ic],
                         zu_dropout=outcome_zu_dropout, zu_mixup_alpha=outcome_zu_mixup_alpha,
-                        x_v=cls_xv[ic], x_u=cls_xu_in,
+                        x_v=cls_xv[ic], x_u=cls_xu_in, xu_already_masked=True,
                     )
                     h_penult = None
                 sw_b = cls_tissue_w[ic] if cls_tissue_w is not None else None
@@ -3082,6 +3132,7 @@ def train_loto_outcome_folds(
     nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
     nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
     nonnull_intrinsic = bool(wm_cfg.get("nonnull_intrinsic_only", False))
+    mask_unseen_tissue_ego = bool(wm_cfg.get("mask_unseen_tissue_ego", False))
     for fi, tr_idx, _ in fold_specs:
         torch.manual_seed(seed + 3001 + fi)
         m = CEFWProbabilisticMember(
@@ -3090,6 +3141,7 @@ def train_loto_outcome_folds(
             nonnull_head_tissue_free=nonnull_tissue_free,
             nonnull_zv_dropout=nonnull_zv_drop,
             nonnull_intrinsic_only=nonnull_intrinsic,
+            mask_unseen_tissue_ego=mask_unseen_tissue_ego,
         ).to(device)
         obs_r_f, obs_a_f = compute_observed_support(
             all_rel[tr_idx], all_anc[tr_idx], num_rel_types=m.num_rel_types, num_ancestries=m.num_ancestries
