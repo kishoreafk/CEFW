@@ -50,9 +50,11 @@ base_scorer:
   sign_mlp_lr: 0.002
   sign_mlp_weight_decay: 0.05
   sign_mlp_dropout: 0.35
+  sign_mlp_causal_logit_cap: 0.75
   use_gbdt_sign_scorer: false
   use_smooth_linear_sign_scorer: false
   use_structural_gbdt_scorer: true
+  structural_gbdt_causal_residual_cap: 0.85
   calibrate_family_temperatures: true
 
 world_model:
@@ -70,7 +72,8 @@ world_model:
   loto_tissue_balanced: true
   loto_bias_l2: 0.01
   loto_tissue_variance_shrinkage: true
-  loto_nonnull_brier_weight: 0.5
+  loto_nonnull_brier_weight: 1.5
+  loto_nonnull_ece_weight: 1.0
   loto_group_dro_eta: 2.0
   batch_size: 256
   beta_nll: 0.3
@@ -82,7 +85,8 @@ world_model:
   weighted_ensemble_members: true
   use_cosine_outcome_head: true
   decoupled_nonnull_outcome_head: true
-  nonnull_head_tissue_free: true
+  nonnull_head_tissue_free: false
+  nonnull_zv_dropout: 0.25
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0

@@ -9,6 +9,7 @@ adding a signed edge induces a faithful logit shift.
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -837,6 +838,7 @@ class SIGNMultiHopScorer(nn.Module):
         num_ancestries: int = 2,
         causal_rel_types: Tuple[int, ...] = (REL_GENE_TISSUE, REL_GENE_DISEASE),
         dropout: float = 0.35,
+        causal_logit_cap: float = 0.0,
     ):
         super().__init__()
         self.in_dim = int(in_dim)
@@ -845,6 +847,7 @@ class SIGNMultiHopScorer(nn.Module):
         self.num_ancestries = int(num_ancestries)
         self.causal_rel_types = tuple(int(r) for r in causal_rel_types)
         self.dropout = float(dropout)
+        self.causal_logit_cap = max(0.0, float(causal_logit_cap))
 
         self.node_type_emb = nn.Embedding(int(num_node_types), self.hidden_dim)
         self.register_buffer("observed_rels", torch.ones(self.num_rel_types, dtype=torch.bool))
@@ -998,8 +1001,14 @@ class SIGNMultiHopScorer(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         h0 = self.x0_proj(x0) + self.node_type_emb(node_type.clamp(0, self.node_type_emb.num_embeddings - 1))
         hs = self.struct_proj(h_struct_raw)
-        hc = self.causal_proj(c1_signed)
-        fused = torch.cat([h0, hs, hc, causal_stats], dim=-1)
+        if self.causal_logit_cap > 0.0:
+            c1_in = torch.tanh(c1_signed / 3.0)
+            stats_in = torch.tanh(causal_stats / 3.0)
+        else:
+            c1_in = c1_signed
+            stats_in = causal_stats
+        hc = self.causal_proj(c1_in)
+        fused = torch.cat([h0, hs, hc, stats_in], dim=-1)
         h_mid = self.res_in(fused)
         h_final = F.gelu(h_mid + self.res_block(h_mid) + h0)
 
@@ -1008,7 +1017,13 @@ class SIGNMultiHopScorer(nn.Module):
         readout = self.signed_readout_rel(db_rel).squeeze(-1) + F.linear(
             db_ek, self.signed_readout_anc_res.weight * anc_flat_ro
         ).squeeze(-1)
-        logits = self.head(h_final).squeeze(-1) + readout + self.conflict_readout(causal_stats).squeeze(-1)
+        raw_causal_readout = readout + self.conflict_readout(stats_in).squeeze(-1)
+        if self.causal_logit_cap > 0.0:
+            cap = self.causal_logit_cap
+            causal_readout = cap * torch.tanh(raw_causal_readout / cap)
+        else:
+            causal_readout = raw_causal_readout
+        logits = self.head(h_final).squeeze(-1) + causal_readout
         return logits, h_final
 
     def forward_subgraph(
@@ -1927,12 +1942,14 @@ class SmoothLinearSIGNScorer(nn.Module):
 
 
 class StructuralGBDTScorer(nn.Module):
-    """Causal-Invariant Tabular GBDT + Regularized Linear Structural SIGN Scorer.
+    """Causal-Invariant (or GAM-Additive Smooth Causal Residual) Tabular GBDT + Linear SIGN Scorer.
 
-    Consumes ONLY structural SIGN features `[x0, h1_mean, h1_max, h2_mean]` computed strictly
-    on non-causal structural edges (`struct_edges`). Has zero dependence on causal features
-    (`c1_signed`, `causal_stats`, `db_rel`, `db_ek`), so its exact counterfactual logit shift
-    for ANY causal edge edit (`REL_GENE_TISSUE`, `REL_GENE_DISEASE`) is identically `0.0`.
+    Step 1 consumes ONLY structural SIGN features `[x0, h1_mean, h1_max, h2_mean]` computed strictly
+    on non-causal structural edges (`struct_edges`). When `causal_residual_cap == 0.0` (default),
+    the model has zero dependence on causal features and exact counterfactual shift `0.0`.
+    When `causal_residual_cap > 0.0`, Step 2 adds a strongly L2-regularized smooth bounded-Lipschitz
+    causal residual `gamma * cap * tanh(causal_linear(phi_c) / cap)` evaluated in O(1) on GPU while
+    caching structural logits across causal-only edits.
     """
 
     def __init__(
@@ -1950,6 +1967,9 @@ class StructuralGBDTScorer(nn.Module):
         gbdt_l2_regularization: float = 2.0,
         linear_c: float = 0.1,
         hgb_weight_grid: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
+        causal_residual_cap: float = 0.0,
+        causal_residual_l2: float = 1.0,
+        causal_gamma_grid: Tuple[float, ...] = (0.0, 0.25, 0.5, 0.75, 1.0),
     ):
         super().__init__()
         self.in_dim = int(in_dim)
@@ -1964,6 +1984,10 @@ class StructuralGBDTScorer(nn.Module):
         self.gbdt_l2_regularization = float(gbdt_l2_regularization)
         self.linear_c = float(linear_c)
         self.hgb_weight_grid = tuple(float(w) for w in hgb_weight_grid)
+        self.causal_residual_cap = max(0.0, float(causal_residual_cap))
+        self.causal_residual_l2 = max(1e-6, float(causal_residual_l2))
+        self.causal_gamma_grid = tuple(float(g) for g in causal_gamma_grid)
+        self.causal_dim = 6 + self.num_rel_types + self.num_rel_types * self.num_ancestries
 
         # Lightweight embedding metadata for full compatibility with predict_logits / EnsembleBaseScorer
         self.node_type_emb = nn.Embedding(int(num_node_types), self.hidden_dim)
@@ -1972,12 +1996,28 @@ class StructuralGBDTScorer(nn.Module):
         self.register_buffer("observed_rels", torch.ones(self.num_rel_types, dtype=torch.bool))
         self.register_buffer("observed_ancestries", torch.ones(self.num_ancestries, dtype=torch.bool))
         self.register_buffer("hgb_blend_weight", torch.tensor(0.5, dtype=torch.float32))
+        self.register_buffer("causal_gamma", torch.tensor(0.0, dtype=torch.float32))
+
+        # GPU-resident folded causal linear layer (StandardScaler folded into weight & bias)
+        self.causal_linear = nn.Linear(self.causal_dim, 1, bias=True)
+        with torch.no_grad():
+            self.causal_linear.weight.zero_()
+            self.causal_linear.bias.zero_()
+        for p in self.causal_linear.parameters():
+            p.requires_grad = False
 
         self._gbdt = None
         self._scaler = None
         self._logreg = None
         self._const_logit: Optional[float] = None
         self._is_fitted: bool = False
+        self._struct_logit_cache: OrderedDict[Tuple[object, ...], torch.Tensor] = OrderedDict()
+        self._struct_last_ref: Optional[Tuple[torch.Tensor, int, torch.Tensor, int, torch.Tensor, int, str, float, torch.Tensor]] = None
+        self._struct_cache_maxsize: int = 4
+
+    def clear_structural_cache(self) -> None:
+        self._struct_logit_cache.clear()
+        self._struct_last_ref = None
 
     def set_observed_support(
         self,
@@ -2032,6 +2072,117 @@ class StructuralGBDTScorer(nn.Module):
         arr = feat.detach().cpu().numpy().astype(np.float32, copy=False)
         return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
 
+    def _assemble_causal_tensor(
+        self,
+        causal_stats: torch.Tensor,
+        db_rel: torch.Tensor,
+        db_ek: torch.Tensor,
+    ) -> torch.Tensor:
+        anc_m = _effective_residual_mask(self.observed_ancestries, torch.float32).to(device=db_ek.device)
+        anc_flat = anc_m.repeat(self.num_rel_types).unsqueeze(0)
+        db_ek_masked = db_ek.float() * anc_flat
+        phi_c = torch.cat([causal_stats.float(), db_rel.float(), db_ek_masked], dim=-1)
+        return torch.nan_to_num(phi_c, nan=0.0, posinf=0.0, neginf=0.0)
+
+    def _compute_causal_residual(
+        self,
+        causal_stats: torch.Tensor,
+        db_rel: torch.Tensor,
+        db_ek: torch.Tensor,
+    ) -> torch.Tensor:
+        if self.causal_residual_cap <= 0.0:
+            return torch.zeros(causal_stats.shape[0], dtype=torch.float32, device=causal_stats.device)
+        gamma = float(self.causal_gamma.item())
+        if gamma == 0.0 or causal_stats.shape[0] == 0:
+            return torch.zeros(causal_stats.shape[0], dtype=torch.float32, device=causal_stats.device)
+        phi_c = self._assemble_causal_tensor(causal_stats, db_rel, db_ek)
+        cap = self.causal_residual_cap
+        with fp32_autocast(phi_c.device):
+            lin = F.linear(
+                phi_c.float(),
+                self.causal_linear.weight.float(),
+                self.causal_linear.bias.float(),
+            ).squeeze(-1)
+            return gamma * cap * torch.tanh(lin / cap)
+
+    @staticmethod
+    def _structural_cache_key(
+        x_f: torch.Tensor,
+        s_src: torch.Tensor,
+        s_dst: torch.Tensor,
+        w_val: float,
+    ) -> Tuple[object, ...]:
+        h = hashlib.blake2b(digest_size=16)
+        x_np = np.ascontiguousarray(x_f.detach().cpu().numpy(), dtype=np.float32)
+        src_np = np.ascontiguousarray(s_src.detach().cpu().numpy(), dtype=np.int64)
+        dst_np = np.ascontiguousarray(s_dst.detach().cpu().numpy(), dtype=np.int64)
+        h.update(x_np.tobytes())
+        h.update(src_np.tobytes())
+        h.update(dst_np.tobytes())
+        return (
+            tuple(x_f.shape),
+            int(s_src.numel()),
+            str(x_f.device),
+            round(w_val, 6),
+            h.digest(),
+        )
+
+    def _lookup_structural_cache(
+        self,
+        x_f: torch.Tensor,
+        s_src: torch.Tensor,
+        s_dst: torch.Tensor,
+    ) -> Tuple[Optional[torch.Tensor], Optional[Tuple[object, ...]]]:
+        if not self._is_fitted:
+            return None, None
+        dev_str = str(x_f.device)
+        w_val = float(self.hgb_blend_weight.item())
+        last = self._struct_last_ref
+        if (
+            last is not None
+            and last[0] is x_f
+            and last[1] == x_f._version
+            and last[2] is s_src
+            and last[3] == s_src._version
+            and last[4] is s_dst
+            and last[5] == s_dst._version
+            and last[6] == dev_str
+            and last[7] == w_val
+        ):
+            return last[8], None
+        key = self._structural_cache_key(x_f, s_src, s_dst, w_val)
+        cached = self._struct_logit_cache.get(key)
+        if cached is not None:
+            self._struct_logit_cache.move_to_end(key)
+            self._struct_last_ref = (
+                x_f, x_f._version, s_src, s_src._version, s_dst, s_dst._version, dev_str, w_val, cached
+            )
+            return cached, key
+        return None, key
+
+    def _get_or_compute_structural_logits(
+        self,
+        x_f: torch.Tensor,
+        s_src: torch.Tensor,
+        s_dst: torch.Tensor,
+    ) -> torch.Tensor:
+        cached, key = self._lookup_structural_cache(x_f, s_src, s_dst)
+        if cached is not None:
+            return cached
+        h_struct_raw = _compute_sign_structural_features(x_f, s_src, s_dst)
+        X_mat = self._assemble_structural_matrix(x_f, h_struct_raw)
+        struct_logits = self._predict_logits_from_matrix(X_mat, device=x_f.device)
+        if self._is_fitted and key is not None:
+            self._struct_logit_cache[key] = struct_logits
+            self._struct_logit_cache.move_to_end(key)
+            while len(self._struct_logit_cache) > self._struct_cache_maxsize:
+                self._struct_logit_cache.popitem(last=False)
+            self._struct_last_ref = (
+                x_f, x_f._version, s_src, s_src._version, s_dst, s_dst._version,
+                str(x_f.device), float(self.hgb_blend_weight.item()), struct_logits,
+            )
+        return struct_logits
+
     def precompute_graph_features(
         self,
         x: torch.Tensor,
@@ -2045,19 +2196,29 @@ class StructuralGBDTScorer(nn.Module):
         split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Dict[str, torch.Tensor]:
         if split_edges is None:
-            struct_edges, _ = self.split_graph_edges(
+            struct_edges, causal_edges = self.split_graph_edges(
                 edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
             )
         else:
-            struct_edges, _ = split_edges
+            struct_edges, causal_edges = split_edges
         s_src, s_dst, _, _, _, _ = struct_edges
         x_f = x.float()
         h_struct_raw = _compute_sign_structural_features(x_f, s_src, s_dst)
-        return {
+        out: Dict[str, torch.Tensor] = {
             "x0": x_f,
             "h_struct_raw": h_struct_raw,
             "node_type": node_type,
         }
+        if self.causal_residual_cap > 0.0:
+            c_src, c_dst, c_rel, c_anc, c_sign, c_beta = causal_edges
+            _, causal_stats, db_rel, db_ek = _aggregate_sign_causal_1hop(
+                x_f, x_f.shape[0], c_src, c_dst, c_rel, c_anc, c_sign, c_beta,
+                self.num_rel_types, self.num_ancestries,
+            )
+            out["causal_stats"] = causal_stats
+            out["db_rel"] = db_rel
+            out["db_ek"] = db_ek
+        return out
 
     def fit_from_precomputed(
         self,
@@ -2068,13 +2229,14 @@ class StructuralGBDTScorer(nn.Module):
         val_genes: Optional[np.ndarray] = None,
         seed: int = 42,
     ) -> Tuple[dict, Optional[np.ndarray]]:
-        """Fit HistGradientBoostingClassifier + standardized L2 LogisticRegression strictly on tr_genes
-        using ONLY structural SIGN features `[x0, h1_mean, h1_max, h2_mean]`."""
+        """Fit Step 1 structural GBDT+LR strictly on tr_genes, and optional Step 2 smooth bounded
+        causal residual strictly on tr_genes (with hgb_blend_weight & gamma selected on tr_val)."""
         from sklearn.ensemble import HistGradientBoostingClassifier
         from sklearn.linear_model import LogisticRegression
         from sklearn.metrics import roc_auc_score
         from sklearn.preprocessing import StandardScaler
 
+        self.clear_structural_cache()
         tr_idx = torch.as_tensor(np.asarray(tr_genes, dtype=np.int64), device=tr_feats["x0"].device)
         X_tr = self._assemble_structural_matrix(
             tr_feats["x0"][tr_idx],
@@ -2084,6 +2246,7 @@ class StructuralGBDTScorer(nn.Module):
 
         X_val: Optional[np.ndarray] = None
         y_val: Optional[np.ndarray] = None
+        va_idx: Optional[torch.Tensor] = None
         if val_feats is not None and val_genes is not None and len(val_genes) > 0:
             va_idx = torch.as_tensor(np.asarray(val_genes, dtype=np.int64), device=val_feats["x0"].device)
             X_val = self._assemble_structural_matrix(
@@ -2100,12 +2263,16 @@ class StructuralGBDTScorer(nn.Module):
             self._logreg = None
             self._is_fitted = True
             self.hgb_blend_weight.fill_(0.5)
+            self.causal_gamma.fill_(0.0)
+            with torch.no_grad():
+                self.causal_linear.weight.zero_()
+                self.causal_linear.bias.zero_()
             val_logits = (
                 np.full(len(y_val), self._const_logit, dtype=np.float32)
                 if y_val is not None
                 else None
             )
-            return {"val_auroc": 0.5, "hgb_blend_weight": 0.5}, val_logits
+            return {"val_auroc": 0.5, "hgb_blend_weight": 0.5, "causal_gamma": 0.0}, val_logits
 
         eff_min_leaf = min(self.gbdt_min_samples_leaf, max(2, len(y_tr) // 6))
         gbdt = HistGradientBoostingClassifier(
@@ -2155,9 +2322,112 @@ class StructuralGBDTScorer(nn.Module):
             val_logits_out = np.log(p_blend / (1.0 - p_blend)).astype(np.float32)
 
         self.hgb_blend_weight.fill_(float(best_w))
+        best_gamma = 0.0
+        with torch.no_grad():
+            self.causal_linear.weight.zero_()
+            self.causal_linear.bias.zero_()
+        self.causal_gamma.fill_(0.0)
+
+        # Step 2 (opt-in): Smooth bounded-Lipschitz causal residual fit strictly on tr_genes
+        has_tr_causal = (
+            self.causal_residual_cap > 0.0
+            and "causal_stats" in tr_feats
+            and "db_rel" in tr_feats
+            and "db_ek" in tr_feats
+        )
+        if has_tr_causal:
+            p_gbdt_tr = np.asarray(gbdt.predict_proba(X_tr)[:, 1], dtype=np.float64).ravel()
+            p_lr_tr = np.asarray(logreg.predict_proba(X_tr_scaled)[:, 1], dtype=np.float64).ravel()
+            p_blend_tr = np.clip(best_w * p_gbdt_tr + (1.0 - best_w) * p_lr_tr, 1e-6, 1.0 - 1e-6)
+            s_logit_tr_np = np.log(p_blend_tr / (1.0 - p_blend_tr)).astype(np.float32)
+
+            phi_c_tr_t = self._assemble_causal_tensor(
+                tr_feats["causal_stats"][tr_idx],
+                tr_feats["db_rel"][tr_idx],
+                tr_feats["db_ek"][tr_idx],
+            )
+            phi_c_tr_np = phi_c_tr_t.detach().cpu().numpy().astype(np.float64)
+            mean_c = phi_c_tr_np.mean(axis=0)
+            std_c = phi_c_tr_np.std(axis=0)
+            scale_c = np.where(std_c > 1e-6, std_c, 1.0)
+            z_c_tr_np = ((phi_c_tr_np - mean_c) / scale_c).astype(np.float32)
+
+            cap = self.causal_residual_cap
+            l2_eff = self.causal_residual_l2 / float(max(self.causal_dim, 1))
+            with torch.enable_grad():
+                z_t = torch.from_numpy(z_c_tr_np)
+                s_off_t = torch.from_numpy(s_logit_tr_np)
+                y_t = torch.from_numpy(y_tr.astype(np.float32))
+                w_param = nn.Parameter(torch.zeros(self.causal_dim, dtype=torch.float32))
+                b_param = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+                opt = torch.optim.LBFGS(
+                    [w_param, b_param],
+                    lr=1.0,
+                    max_iter=60,
+                    line_search_fn="strong_wolfe",
+                )
+
+                def _closure() -> torch.Tensor:
+                    opt.zero_grad()
+                    raw = z_t @ w_param + b_param
+                    pred = s_off_t + cap * torch.tanh(raw / cap)
+                    loss = F.binary_cross_entropy_with_logits(pred, y_t) + 0.5 * l2_eff * w_param.pow(2).sum()
+                    loss.backward()
+                    return loss
+
+                opt.step(_closure)
+                w_z_np = w_param.detach().cpu().numpy().astype(np.float64)
+                b_z_val = float(b_param.detach().cpu().item())
+
+            if np.all(np.isfinite(w_z_np)) and np.isfinite(b_z_val):
+                w_folded = (w_z_np / scale_c).astype(np.float32)
+                b_folded = float(b_z_val - np.dot(mean_c / scale_c, w_z_np))
+                dev_m = self.hgb_blend_weight.device
+                with torch.no_grad():
+                    self.causal_linear.weight.copy_(torch.from_numpy(w_folded).to(dev_m).view(1, -1))
+                    self.causal_linear.bias.fill_(b_folded)
+
+                if (
+                    val_logits_out is not None
+                    and y_val is not None
+                    and val_feats is not None
+                    and va_idx is not None
+                    and "causal_stats" in val_feats
+                    and "db_rel" in val_feats
+                    and "db_ek" in val_feats
+                ):
+                    phi_c_va_t = self._assemble_causal_tensor(
+                        val_feats["causal_stats"][va_idx],
+                        val_feats["db_rel"][va_idx],
+                        val_feats["db_ek"][va_idx],
+                    )
+                    with torch.no_grad():
+                        lin_va = F.linear(
+                            phi_c_va_t.to(dev_m).float(),
+                            self.causal_linear.weight.float(),
+                            self.causal_linear.bias.float(),
+                        ).squeeze(-1)
+                        res_va_unit = (cap * torch.tanh(lin_va / cap)).cpu().numpy().astype(np.float64)
+                    s_va_f64 = val_logits_out.astype(np.float64)
+                    if len(np.unique(y_val)) == 2:
+                        best_auc_g = float(roc_auc_score(y_val, s_va_f64))
+                        best_gamma = 0.0
+                        for g_cand in self.causal_gamma_grid:
+                            cand_logits = s_va_f64 + float(g_cand) * res_va_unit
+                            auc_g = float(roc_auc_score(y_val, cand_logits))
+                            if auc_g > best_auc_g + 1e-12:
+                                best_auc_g = auc_g
+                                best_gamma = float(g_cand)
+                        val_auc = best_auc_g
+                    val_logits_out = (s_va_f64 + best_gamma * res_va_unit).astype(np.float32)
+                else:
+                    best_gamma = 1.0
+                self.causal_gamma.fill_(float(best_gamma))
+
         return {
             "val_auroc": round(val_auc, 4),
             "hgb_blend_weight": round(float(best_w), 4),
+            "causal_gamma": round(float(best_gamma), 4),
         }, val_logits_out
 
     def _predict_logits_from_matrix(self, X_mat: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -2182,10 +2452,20 @@ class StructuralGBDTScorer(nn.Module):
         x0: torch.Tensor,
         h_struct_raw: torch.Tensor,
         node_type: Optional[torch.Tensor] = None,
+        causal_stats: Optional[torch.Tensor] = None,
+        db_rel: Optional[torch.Tensor] = None,
+        db_ek: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         del node_type
         X_mat = self._assemble_structural_matrix(x0, h_struct_raw)
         logits = self._predict_logits_from_matrix(X_mat, device=x0.device)
+        if (
+            self.causal_residual_cap > 0.0
+            and causal_stats is not None
+            and db_rel is not None
+            and db_ek is not None
+        ):
+            logits = logits + self._compute_causal_residual(causal_stats, db_rel, db_ek)
         h_zeros = torch.zeros((x0.shape[0], self.hidden_dim), dtype=torch.float32, device=x0.device)
         return logits, h_zeros
 
@@ -2203,21 +2483,43 @@ class StructuralGBDTScorer(nn.Module):
         center_idx: Optional[torch.Tensor] = None,
         split_edges: Optional[Tuple[Tuple[torch.Tensor, ...], Tuple[torch.Tensor, ...]]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        feats = self.precompute_graph_features(
-            x, node_type, edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta,
-            split_edges=split_edges,
-        )
-        if center_idx is not None:
-            return self.forward_precomputed(
-                feats["x0"][center_idx],
-                feats["h_struct_raw"][center_idx],
-                feats["node_type"][center_idx],
+        del node_type
+        if split_edges is None:
+            struct_edges, causal_edges = self.split_graph_edges(
+                edge_src, edge_dst, edge_rel, edge_anc, edge_sign, edge_beta
             )
-        return self.forward_precomputed(
-            feats["x0"],
-            feats["h_struct_raw"],
-            feats["node_type"],
-        )
+        else:
+            struct_edges, causal_edges = split_edges
+        s_src, s_dst, _, _, _, _ = struct_edges
+        x_f = x.float()
+
+        if center_idx is None:
+            logits = self._get_or_compute_structural_logits(x_f, s_src, s_dst)
+            n_out = x_f.shape[0]
+        else:
+            cached, _ = self._lookup_structural_cache(x_f, s_src, s_dst)
+            if cached is not None:
+                logits = cached[center_idx]
+            else:
+                h_struct_raw = _compute_sign_structural_features(x_f, s_src, s_dst)
+                X_mat = self._assemble_structural_matrix(x_f[center_idx], h_struct_raw[center_idx])
+                logits = self._predict_logits_from_matrix(X_mat, device=x_f.device)
+            n_out = int(center_idx.shape[0])
+
+        if self.causal_residual_cap > 0.0 and float(self.causal_gamma.item()) != 0.0:
+            c_src, c_dst, c_rel, c_anc, c_sign, c_beta = causal_edges
+            _, causal_stats, db_rel, db_ek = _aggregate_sign_causal_1hop(
+                x_f, x_f.shape[0], c_src, c_dst, c_rel, c_anc, c_sign, c_beta,
+                self.num_rel_types, self.num_ancestries,
+            )
+            if center_idx is not None:
+                causal_stats = causal_stats[center_idx]
+                db_rel = db_rel[center_idx]
+                db_ek = db_ek[center_idx]
+            logits = logits + self._compute_causal_residual(causal_stats, db_rel, db_ek)
+
+        h_zeros = torch.zeros((n_out, self.hidden_dim), dtype=torch.float32, device=x_f.device)
+        return logits, h_zeros
 
     @torch.no_grad()
     def compute_full_structural_cache(
@@ -2238,9 +2540,7 @@ class StructuralGBDTScorer(nn.Module):
         )
         s_src, s_dst, _, _, _, _ = struct_edges
         x_f = x.float()
-        h_struct_raw = _compute_sign_structural_features(x_f, s_src, s_dst)
-        X_mat = self._assemble_structural_matrix(x_f, h_struct_raw)
-        struct_logits = self._predict_logits_from_matrix(X_mat, device=x.device)
+        struct_logits = self._get_or_compute_structural_logits(x_f, s_src, s_dst)
         return x_f, struct_logits
 
     @torch.no_grad()
@@ -2258,9 +2558,17 @@ class StructuralGBDTScorer(nn.Module):
         c_beta: torch.Tensor,
         graph_has_causal: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """O(1) causal-invariant evaluation: returns cached structural logits directly."""
-        del h0, node_type, c_src_global, c_dst_local, c_rel, c_anc, c_sign, c_beta, graph_has_causal
-        return h_struct[center_idx]
+        """O(1) GPU evaluation: cached structural logits + optional smooth bounded causal residual."""
+        del node_type, graph_has_causal
+        s_logits = h_struct[center_idx]
+        if self.causal_residual_cap <= 0.0 or float(self.causal_gamma.item()) == 0.0:
+            return s_logits
+        n_centers = int(center_idx.shape[0])
+        _, causal_stats, db_rel, db_ek = _aggregate_sign_causal_1hop(
+            h0, n_centers, c_src_global, c_dst_local, c_rel, c_anc, c_sign, c_beta,
+            self.num_rel_types, self.num_ancestries,
+        )
+        return s_logits + self._compute_causal_residual(causal_stats, db_rel, db_ek)
 
     def freeze(self) -> None:
         self.eval()
@@ -3152,6 +3460,7 @@ def train_base_scorer(
             num_anc_s = int(getattr(model, "num_ancestries", 2))
             causal_rels_s = tuple(getattr(model, "causal_rel_types", (REL_GENE_TISSUE, REL_GENE_DISEASE)))
             sign_dropout = float(cfg.get("sign_mlp_dropout", 0.35))
+            sign_causal_logit_cap = float(cfg.get("sign_mlp_causal_logit_cap", 0.0))
 
             obs_r_s, obs_a_s = compute_observed_support(
                 train_edges_e.rel_type, train_edges_e.ancestry, num_rel_s, num_anc_s
@@ -3197,6 +3506,7 @@ def train_base_scorer(
                         in_dim=in_dim_s, hidden_dim=hidden_dim_s, num_node_types=num_nt_s,
                         num_rel_types=num_rel_s, num_ancestries=num_anc_s,
                         causal_rel_types=causal_rels_s, dropout=sign_dropout,
+                        causal_logit_cap=sign_causal_logit_cap,
                     )
                     sm_i.set_observed_support(obs_r_s, obs_a_s)
                     s_tr_genes = _sample_bootstrap_genes(s_seed)
@@ -3297,6 +3607,7 @@ def train_base_scorer(
                     gbdt_min_samples_leaf=int(cfg.get("structural_gbdt_min_samples_leaf", 20)),
                     gbdt_l2_regularization=float(cfg.get("structural_gbdt_l2_regularization", 2.0)),
                     linear_c=float(cfg.get("structural_gbdt_linear_c", 0.1)),
+                    causal_residual_cap=float(cfg.get("structural_gbdt_causal_residual_cap", 0.0)),
                 ).to(device)
                 struct_gbdt_scorer.set_observed_support(obs_r_s, obs_a_s)
                 struct_gbdt_metrics, l_struct_gbdt_val = struct_gbdt_scorer.fit_from_precomputed(
@@ -3964,7 +4275,10 @@ def exact_counterfactual_logit_shifts(
                 causal_indices.append(i)
 
         if causal_indices and not struct_indices:
-            if isinstance(model, StructuralGBDTScorer):
+            if isinstance(model, StructuralGBDTScorer) and (
+                float(getattr(model, "causal_residual_cap", 0.0)) <= 0.0
+                or float(model.causal_gamma.item()) == 0.0
+            ):
                 return np.zeros(n, dtype=np.float32)
             deltas_np = np.zeros(n, dtype=np.float32)
             entry = cache.get_struct_cache_entry(model, target_device)
