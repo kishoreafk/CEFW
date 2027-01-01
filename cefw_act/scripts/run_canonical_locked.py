@@ -1077,7 +1077,7 @@ def _worker_canonical_seed(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(ROOT / "cefw_act/configs/canonical_locked.yaml"))
-    ap.add_argument("--disease", choices=["t2d", "ad"], required=True)
+    ap.add_argument("--disease", choices=["t2d", "ad", "ibd"], required=True)
     ap.add_argument("--seeds", required=True)
     ap.add_argument("--out-name", required=True)
     ap.add_argument("--beta-nll", type=float, default=None)
