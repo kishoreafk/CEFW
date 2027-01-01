@@ -684,6 +684,7 @@ def score_ecsc_queries(
     topk_var_reduction: bool = False,
     decoupled_cal: Optional[Dict[str, float]] = None,
     exp_shift_weight: float = 0.0,
+    post_discrepancy_weight: float = 0.0,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -874,7 +875,10 @@ def score_ecsc_queries(
     var_tau = 0.0
     rem_mu = torch.zeros(m, device=device, dtype=torch.float32)
     rem_var = torch.zeros(m, device=device, dtype=torch.float32)
-    if topk_var_reduction or use_tau_cal or use_rem_rollout or use_rem_var_only:
+    eff_post_disc_w = float(post_discrepancy_weight)
+    sum_mu: Optional[torch.Tensor] = None
+    sum_var: Optional[torch.Tensor] = None
+    if topk_var_reduction or use_tau_cal or use_rem_rollout or use_rem_var_only or eff_post_disc_w > 0.0:
         # Per-edge marginal mean & variance over o in {-1, 0, +1}
         e_mu = (pred_probs_t * pred_mu_t).sum(dim=-1)
         e_var = (pred_probs_t * (pred_sigma_t.pow(2) + (pred_mu_t - e_mu.unsqueeze(-1)).pow(2))).sum(dim=-1)
@@ -963,11 +967,20 @@ def score_ecsc_queries(
     if include_margin:
         ecsc = ecsc + F.relu(exp_d_margin)
     eff_exp_shift_w = float(exp_shift_weight)
-    if eff_exp_shift_w > 0.0:
+    if eff_exp_shift_w > 0.0 or eff_post_disc_w > 0.0:
         sigma_ref = max(float(np.std(cand_logits)), 1e-4) if len(cand_logits) > 0 else 1.0
         exp_abs_shift = (pred_probs_t * pred_mu_t.abs()).sum(dim=-1)
-        bdry_kernel = torch.exp(-0.5 * ((eta_v - tau_k) / sigma_ref).pow(2))
-        ecsc = ecsc + eff_exp_shift_w * exp_abs_shift * bdry_kernel
+        if eff_exp_shift_w > 0.0:
+            bdry_kernel = torch.exp(-0.5 * ((eta_v - tau_k) / sigma_ref).pow(2))
+            ecsc = ecsc + eff_exp_shift_w * exp_abs_shift * bdry_kernel
+        if eff_post_disc_w > 0.0 and sum_mu is not None and sum_var is not None and len(cand_logits) > 0:
+            eta_post_mu = cand_logits_t + sum_mu
+            mu_tau_post = float(torch.topk(eta_post_mu, k_ref).values[-1].item()) if k_ref > 0 else 0.0
+            sigma_floor = max(float(fallback_sigma), 0.05)
+            denom_post = torch.sqrt(sum_var[dst_pos_t].clamp(min=0.0) + sigma_floor * sigma_floor)
+            p_in_post = torch.special.ndtr((eta_v + sum_mu[dst_pos_t] - mu_tau_post) / denom_post)
+            d_gene = ((eta_v >= tau_k).float() - p_in_post).abs()
+            ecsc = ecsc + eff_post_disc_w * d_gene * (exp_abs_shift / max(sigma_ref, 1e-4))
 
     scores = (ecsc * valid_t.float()).cpu().numpy()
     p_nn_out = (pred_probs_t[:, 0] + pred_probs_t[:, 2]).cpu().numpy()

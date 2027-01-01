@@ -424,16 +424,16 @@ def test_v17_canonical_locked_yaml_and_runner_wiring():
     assert ycfg["go_cbed_baseline"]["epochs"] == 20
     assert ycfg["world_model"]["mask_unseen_tissue_ego"] is True
 
-    # v17 Target 1 config keys
+    # v17/v18 Target 1 config keys
     assert ycfg["acquisition"]["canonical_topk_var_reduction"] is False
     assert ycfg["acquisition"]["canonical_unsigned_cross_gain"] is True
-    assert ycfg["acquisition"]["canonical_lucb_balance"] is True
+    assert ycfg["acquisition"]["canonical_lucb_balance"] is False  # v18 replaced with post_discrepancy_weight
     assert ycfg["acquisition"]["canonical_exp_shift_weight"] == pytest.approx(0.15)
 
-    # v17 Target 2 config keys
+    # v17/v18 Target 2 config keys
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
-    assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(2.0)
-    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(0.25)
+    assert ycfg["world_model"]["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
+    assert ycfg["world_model"]["nonnull_tissue_moment_weight"] == pytest.approx(1.5)  # v18 increased 0.25 -> 1.5
 
     # Runner wiring
     ep_src = inspect.getsource(rcl.run_locked_episode)

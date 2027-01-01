@@ -429,7 +429,7 @@ def test_v14_canonical_locked_yaml_contract():
     assert wm["nonnull_zv_dropout"] == pytest.approx(0.15)
     assert wm["loto_nonnull_brier_weight"] == pytest.approx(1.0)
     assert wm["loto_nonnull_ece_weight"] == pytest.approx(0.75)
-    assert wm["loto_group_dro_eta"] == pytest.approx(2.0)
+    assert wm["loto_group_dro_eta"] == pytest.approx(0.0)  # v18 uses median fold_agg
 
     cf = ycfg["conformal"]
     assert cf["pac_delta"] == pytest.approx(0.012)

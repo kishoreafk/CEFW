@@ -365,14 +365,21 @@ def run_locked_episode(
             )
         elif policy_name == "cefw_canonical":
             # SINGLE UNIFIED CANONICAL VARIANT across BOTH T2D and AD:
-            # M=5 beta-NLL + E-CSC (conformal margin + unsigned_cross_gain + exp_shift_weight)
-            # + LUCB boundary-balanced batch selection + decoupled GroupDRO LOTO cal + rho=0.5
+            # M=5 beta-NLL + E-CSC (conformal margin + unsigned_cross_gain + exp_shift_weight
+            # + post_discrepancy_weight) + decoupled median LOTO cal
             canon_use_tau_cal = bool(cfg["acquisition"].get("canonical_use_tau_cal", False))
             canon_include_margin = bool(cfg["acquisition"].get("canonical_include_margin", True))
             canon_unsigned_cross_gain = bool(cfg["acquisition"].get("canonical_unsigned_cross_gain", False))
             canon_topk_var_reduction = bool(cfg["acquisition"].get("canonical_topk_var_reduction", False))
             canon_lucb_balance = bool(cfg["acquisition"].get("canonical_lucb_balance", False))
             canon_exp_shift_weight = float(cfg["acquisition"].get("canonical_exp_shift_weight", 0.0))
+            canon_post_discrepancy_weight = float(
+                cfg["acquisition"].get("canonical_post_discrepancy_weight", 0.0)
+            )
+            raw_canon_temp = cfg["acquisition"].get("canonical_temperature")
+            canon_temp = temp if raw_canon_temp is None else float(raw_canon_temp)
+            raw_canon_div_rho = cfg["acquisition"].get("canonical_diversity_rho")
+            canon_div_rho = diversity_rho if raw_canon_div_rho is None else float(raw_canon_div_rho)
             sc, ecsc_diag = score_ecsc_queries(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
@@ -384,6 +391,7 @@ def run_locked_episode(
                 topk_var_reduction=canon_topk_var_reduction,
                 decoupled_cal=decoupled_cal,
                 exp_shift_weight=canon_exp_shift_weight,
+                post_discrepancy_weight=canon_post_discrepancy_weight,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:
@@ -394,7 +402,7 @@ def run_locked_episode(
                     dtype=bool,
                 )
             local_sel, pi_sel = select_batch_greedy_diverse(
-                sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho,
+                sc, queries.dst, batch_size, eps_g, canon_temp, rng, diversity_rho=canon_div_rho,
                 lucb_boundary_balance=canon_lucb_balance,
                 above_tau_mask=above_tau_mask,
             )
