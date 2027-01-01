@@ -365,12 +365,15 @@ def run_locked_episode(
             )
         elif policy_name == "cefw_canonical":
             # SINGLE UNIFIED CANONICAL VARIANT across BOTH T2D and AD:
-            # M=5 beta-NLL + E-CSC (conformal margin + topk_var_reduction) + decoupled LOTO cal + rho=0.5
+            # M=5 beta-NLL + E-CSC (conformal margin + unsigned_cross_gain + exp_shift_weight)
+            # + LUCB boundary-balanced batch selection + decoupled GroupDRO LOTO cal + rho=0.5
             canon_use_tau_cal = bool(cfg["acquisition"].get("canonical_use_tau_cal", False))
             canon_include_margin = bool(cfg["acquisition"].get("canonical_include_margin", True))
             canon_unsigned_cross_gain = bool(cfg["acquisition"].get("canonical_unsigned_cross_gain", False))
             canon_topk_var_reduction = bool(cfg["acquisition"].get("canonical_topk_var_reduction", False))
-            sc, _ = score_ecsc_queries(
+            canon_lucb_balance = bool(cfg["acquisition"].get("canonical_lucb_balance", False))
+            canon_exp_shift_weight = float(cfg["acquisition"].get("canonical_exp_shift_weight", 0.0))
+            sc, ecsc_diag = score_ecsc_queries(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
                 include_margin=canon_include_margin, use_tau_cal=canon_use_tau_cal,
@@ -380,9 +383,20 @@ def run_locked_episode(
                 unsigned_cross_gain=canon_unsigned_cross_gain,
                 topk_var_reduction=canon_topk_var_reduction,
                 decoupled_cal=decoupled_cal,
+                exp_shift_weight=canon_exp_shift_weight,
             )
+            above_tau_mask = None
+            if canon_lucb_balance and len(cand_logits) > 0:
+                tau_k_cur = float(ecsc_diag["tau_k_0"])
+                gene_to_logit = {int(g): float(l) for g, l in zip(oracle.cand_genes, cand_logits)}
+                above_tau_mask = np.array(
+                    [gene_to_logit.get(int(d), -np.inf) >= tau_k_cur for d in queries.dst],
+                    dtype=bool,
+                )
             local_sel, pi_sel = select_batch_greedy_diverse(
-                sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
+                sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho,
+                lucb_boundary_balance=canon_lucb_balance,
+                above_tau_mask=above_tau_mask,
             )
         else:
             raise ValueError(f"Unknown policy: {policy_name}")
