@@ -529,6 +529,8 @@ def select_batch_greedy_diverse(
     temperature: float,
     rng: np.random.Generator,
     diversity_rho: float = 0.5,
+    lucb_boundary_balance: bool = False,
+    above_tau_mask: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Stochastic submodular batch selection with per-gene diminishing returns rho^{c(v)} and eps floor.
 
@@ -536,12 +538,29 @@ def select_batch_greedy_diverse(
         pi_step(e) = (1 - eps) * p_pol_step(e) + eps / m_k
     where p_pol_step recomputes the softmax over remaining available queries after multiplying
     scores of edges incident to already-selected gene v by diversity_rho^{c(v)}.
+    When lucb_boundary_balance=True and above_tau_mask is provided (boolean mask of shape [m]
+    derived strictly from unlabeled cand_logits >= tau_k), allocates B // 2 slots from above
+    and B - B // 2 slots from below, falling back to the highest-scoring remaining valid edges
+    if one side has fewer valid candidates than its quota.
     Returns (selected_local_indices [B], exact_draw_pi [B]) with exact_draw_pi >= eps / |U_t|.
     """
     m = len(scores)
     b = min(batch_size, m)
     if m == 0 or b == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float64)
+
+    use_lucb = bool(lucb_boundary_balance) and above_tau_mask is not None
+    above_mask: Optional[np.ndarray] = None
+    rem_above = 0
+    rem_below = 0
+    if use_lucb:
+        above_mask = np.asarray(above_tau_mask, dtype=bool)
+        if above_mask.shape != (m,):
+            raise ValueError(
+                f"above_tau_mask must have shape ({m},), got {above_mask.shape}"
+            )
+        rem_above = b // 2
+        rem_below = b - rem_above
 
     eps = float(np.clip(eps_greedy, 0.0, 1.0))
     s_raw = np.asarray(scores, dtype=np.float64)
@@ -565,11 +584,23 @@ def select_batch_greedy_diverse(
         m_k = len(avail_idx)
         es = eff_scores[avail_idx]
 
-        if eps == 0.0:
-            if diversity_rho <= 0.0 and gene_counts:
-                active = (~suppressed_all[avail_idx]) & np.isfinite(es)
+        if diversity_rho <= 0.0 and gene_counts:
+            base_active = (~suppressed_all[avail_idx]) & np.isfinite(es)
+        else:
+            base_active = np.isfinite(es)
+
+        active = base_active
+        if use_lucb and above_mask is not None:
+            if rem_above > 0 and (rem_below == 0 or (k % 2 == 0)):
+                side_active = base_active & above_mask[avail_idx]
+            elif rem_below > 0:
+                side_active = base_active & (~above_mask[avail_idx])
             else:
-                active = np.isfinite(es)
+                side_active = base_active
+            if np.any(side_active):
+                active = side_active
+
+        if eps == 0.0:
             if np.any(active):
                 masked_es = np.where(active, es, -np.inf)
                 local_pos = int(np.argmax(masked_es))
@@ -580,10 +611,6 @@ def select_batch_greedy_diverse(
             chosen_pi[k] = 1.0
             available[pick] = False
         else:
-            if diversity_rho <= 0.0 and gene_counts:
-                active = (~suppressed_all[avail_idx]) & np.isfinite(es)
-            else:
-                active = np.isfinite(es)
             if np.any(active):
                 es_act = es[active]
                 scale_std = s_std if s_std > 1e-10 else float(np.std(es_act))
@@ -606,6 +633,12 @@ def select_batch_greedy_diverse(
             chosen[k] = pick
             chosen_pi[k] = float(pi_step[local_pos])
             available[pick] = False
+
+        if use_lucb and above_mask is not None:
+            if above_mask[pick]:
+                rem_above = max(0, rem_above - 1)
+            else:
+                rem_below = max(0, rem_below - 1)
 
         if diversity_rho < 1.0:
             g = int(dst[pick])
@@ -650,6 +683,7 @@ def score_ecsc_queries(
     unsigned_cross_gain: bool = False,
     topk_var_reduction: bool = False,
     decoupled_cal: Optional[Dict[str, float]] = None,
+    exp_shift_weight: float = 0.0,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -928,6 +962,12 @@ def score_ecsc_queries(
     ecsc = F.relu(exp_p_cross_gain)
     if include_margin:
         ecsc = ecsc + F.relu(exp_d_margin)
+    eff_exp_shift_w = float(exp_shift_weight)
+    if eff_exp_shift_w > 0.0:
+        sigma_ref = max(float(np.std(cand_logits)), 1e-4) if len(cand_logits) > 0 else 1.0
+        exp_abs_shift = (pred_probs_t * pred_mu_t.abs()).sum(dim=-1)
+        bdry_kernel = torch.exp(-0.5 * ((eta_v - tau_k) / sigma_ref).pow(2))
+        ecsc = ecsc + eff_exp_shift_w * exp_abs_shift * bdry_kernel
 
     scores = (ecsc * valid_t.float()).cpu().numpy()
     p_nn_out = (pred_probs_t[:, 0] + pred_probs_t[:, 2]).cpu().numpy()
