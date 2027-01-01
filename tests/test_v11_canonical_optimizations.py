@@ -514,13 +514,14 @@ def test_decoupled_nonnull_outcome_head_factorization_invariance_vmap_and_traini
 def test_v11_canonical_locked_yaml_contract():
     """Verify canonical_locked.yaml v11 settings."""
     ycfg = yaml.safe_load((ROOT / "cefw_act/configs/canonical_locked.yaml").read_text(encoding="utf-8"))
-    # Base scorer v11 settings: SmoothLinearSIGNScorer + per-family temperature calibration, GBDT disabled
+    # Base scorer settings (v12 replaces SmoothLinearSIGNScorer with causal-invariant StructuralGBDTScorer)
     bs = ycfg["base_scorer"]
     assert bs["num_ensemble_members"] == 3
     assert bs["use_sign_mlp_ensemble"] is True
     assert bs["sign_mlp_num_members"] == 3
     assert bs["use_gbdt_sign_scorer"] is False
-    assert bs["use_smooth_linear_sign_scorer"] is True
+    assert bs["use_smooth_linear_sign_scorer"] is False
+    assert bs["use_structural_gbdt_scorer"] is True
     assert bs["calibrate_family_temperatures"] is True
 
     # World model v11 settings: decoupled non-null outcome head + runtime tuning + preserved wins
