@@ -366,7 +366,7 @@ def run_locked_episode(
         elif policy_name == "cefw_canonical":
             # SINGLE UNIFIED CANONICAL VARIANT across BOTH T2D and AD:
             # M=5 beta-NLL + E-CSC (conformal margin + unsigned_cross_gain + exp_shift_weight
-            # + post_discrepancy_weight) + decoupled median LOTO cal
+            # + shortlist_agree_weight + tau_cal) + decoupled median LOTO cal
             canon_use_tau_cal = bool(cfg["acquisition"].get("canonical_use_tau_cal", False))
             canon_include_margin = bool(cfg["acquisition"].get("canonical_include_margin", True))
             canon_unsigned_cross_gain = bool(cfg["acquisition"].get("canonical_unsigned_cross_gain", False))
@@ -375,6 +375,9 @@ def run_locked_episode(
             canon_exp_shift_weight = float(cfg["acquisition"].get("canonical_exp_shift_weight", 0.0))
             canon_post_discrepancy_weight = float(
                 cfg["acquisition"].get("canonical_post_discrepancy_weight", 0.0)
+            )
+            canon_shortlist_agree_weight = float(
+                cfg["acquisition"].get("canonical_shortlist_agree_weight", 0.0)
             )
             raw_canon_temp = cfg["acquisition"].get("canonical_temperature")
             canon_temp = temp if raw_canon_temp is None else float(raw_canon_temp)
@@ -392,6 +395,7 @@ def run_locked_episode(
                 decoupled_cal=decoupled_cal,
                 exp_shift_weight=canon_exp_shift_weight,
                 post_discrepancy_weight=canon_post_discrepancy_weight,
+                shortlist_agree_weight=canon_shortlist_agree_weight,
             )
             above_tau_mask = None
             if canon_lucb_balance and len(cand_logits) > 0:
