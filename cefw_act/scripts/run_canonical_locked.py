@@ -139,6 +139,7 @@ def run_locked_episode(
     log_surr_corr: bool = False,
     ego_raw_0=None,
     outcome_logit_bias: Optional[Sequence[float]] = None,
+    decoupled_cal: Optional[Dict[str, float]] = None,
 ) -> Tuple[dict, Optional[dict]]:
     oracle.reset_closed_loop()
     rng = make_policy_rng(seed, policy_name)
@@ -337,6 +338,7 @@ def run_locked_episode(
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
                 outcome_logit_bias=outcome_logit_bias,
+                decoupled_cal=decoupled_cal,
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -348,6 +350,7 @@ def run_locked_episode(
                 include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
                 outcome_logit_bias=outcome_logit_bias,
+                decoupled_cal=decoupled_cal,
             )
             local_sel, pi_sel = select_batch_with_eps_floor(sc, batch_size, eps_g, temp, rng)
         elif policy_name == "cefw_ecsc_raw_taucal":
@@ -362,10 +365,11 @@ def run_locked_episode(
             )
         elif policy_name == "cefw_canonical":
             # SINGLE UNIFIED CANONICAL VARIANT across BOTH T2D and AD:
-            # M=5 beta-NLL + E-CSC (conformal margin + unsigned_cross_gain) + LOTO T_out + rem_var_only + rho=0.5
+            # M=5 beta-NLL + E-CSC (conformal margin + topk_var_reduction) + decoupled LOTO cal + rho=0.5
             canon_use_tau_cal = bool(cfg["acquisition"].get("canonical_use_tau_cal", False))
             canon_include_margin = bool(cfg["acquisition"].get("canonical_include_margin", True))
             canon_unsigned_cross_gain = bool(cfg["acquisition"].get("canonical_unsigned_cross_gain", False))
+            canon_topk_var_reduction = bool(cfg["acquisition"].get("canonical_topk_var_reduction", False))
             sc, _ = score_ecsc_queries(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
@@ -374,6 +378,8 @@ def run_locked_episode(
                 tau_seed=derive_seed(seed, policy_name, t),
                 outcome_logit_bias=outcome_logit_bias,
                 unsigned_cross_gain=canon_unsigned_cross_gain,
+                topk_var_reduction=canon_topk_var_reduction,
+                decoupled_cal=decoupled_cal,
             )
             local_sel, pi_sel = select_batch_greedy_diverse(
                 sc, queries.dst, batch_size, eps_g, temp, rng, diversity_rho=diversity_rho
@@ -588,6 +594,12 @@ def _worker_canonical_seed(
     va_sel_wm = mask_replay_dict(va_sel_raw, zero_cols) if zero_cols else va_sel_raw
     va_cal_wm = mask_replay_dict(va_cal_raw, zero_cols) if zero_cols else va_cal_raw
 
+    loto_decoupled_cal = bool(
+        cfg.get("calibration", {}).get(
+            "loto_decoupled_calibration",
+            cfg["world_model"].get("loto_decoupled_calibration", False),
+        )
+    )
     t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
         oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
         seed=seed,
@@ -598,6 +610,7 @@ def _worker_canonical_seed(
         zero_cols=zero_cols,
         nll_weighting=loto_nll_weighting,
         class_prior_bias=loto_class_prior_bias,
+        decoupled_calibration=loto_decoupled_cal,
     )
 
     use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
@@ -654,9 +667,11 @@ def _worker_canonical_seed(
     go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
 
     outcome_logit_bias = loto_audit.get("logit_bias")
+    decoupled_cal = loto_audit.get("decoupled_cal")
     u0_audit = audit_u0_per_study(
         ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device,
         outcome_logit_bias=outcome_logit_bias,
+        decoupled_cal=decoupled_cal,
     )
 
     pol_res, traces = {}, {}
@@ -673,6 +688,7 @@ def _worker_canonical_seed(
             log_surr_corr=log_surr_corr,
             ego_raw_0=ego_raw_0,
             outcome_logit_bias=outcome_logit_bias,
+            decoupled_cal=decoupled_cal,
         )
         pol_res[pol] = ep
         if tr is not None:

@@ -444,6 +444,58 @@ def _tissue_coral_penalty(
         return torch.where(n_present >= 2.0, mean_pen + 0.25 * cov_pen, h_f.new_tensor(0.0))
 
 
+def _nonnull_tissue_moment_penalty(
+    o_logits: torch.Tensor,
+    cls_tid: Optional[torch.Tensor],
+    num_tissues: int,
+    min_per_tissue: int = 2,
+    eps: float = 1e-4,
+) -> torch.Tensor:
+    """vmap-safe 1D V-REx/CORAL moment invariance on scalar non-null log-odds across G_0 tissues.
+
+    Penalizes var_across_tissues(mean_t) + 0.5 * var_across_tissues(std_t) where
+    logit_nn = logsumexp(l_0, l_2) - l_1, using fixed-shape masked sums (no .item() or torch.unique).
+    """
+    if cls_tid is None or num_tissues < 2:
+        return o_logits.new_tensor(0.0)
+    with fp32_autocast(o_logits.device):
+        o_f = o_logits.float()
+        logit_nn = torch.logaddexp(o_f[:, 0], o_f[:, 2]) - o_f[:, 1]
+        one_hot_t = F.one_hot(cls_tid.long(), num_classes=int(num_tissues)).to(dtype=torch.float32)  # [B, K]
+        t_counts = one_hot_t.sum(dim=0)  # [K]
+        t_denom = t_counts.clamp(min=1.0)
+        t_present = (t_counts >= float(min_per_tissue)).to(dtype=torch.float32)  # [K]
+        n_present = t_present.sum()
+        n_denom = n_present.clamp(min=1.0)
+        mean_t = (one_hot_t * logit_nn.unsqueeze(-1)).sum(dim=0) / t_denom  # [K]
+        centered = logit_nn.unsqueeze(-1) - mean_t.unsqueeze(0)  # [B, K]
+        var_t = (one_hot_t * centered.pow(2)).sum(dim=0) / t_denom  # [K]
+        std_t = torch.sqrt(var_t.clamp(min=0.0) + float(eps))  # [K]
+        grand_mean = (mean_t * t_present).sum() / n_denom
+        var_mean_t = (((mean_t - grand_mean).pow(2)) * t_present).sum() / n_denom
+        grand_std = (std_t * t_present).sum() / n_denom
+        var_std_t = (((std_t - grand_std).pow(2)) * t_present).sum() / n_denom
+        pen = var_mean_t + 0.5 * var_std_t
+        return torch.where(n_present >= 2.0, pen, o_f.new_tensor(0.0))
+
+
+def _decoupled_cal_probs_torch(
+    o_logits: torch.Tensor,
+    decoupled_cal: Dict[str, float],
+) -> torch.Tensor:
+    """Apply factorized (T_nn, b_nn, T_sign) calibration to 3-class logits [..., 3] -> valid simplex probs."""
+    t_nn = max(float(decoupled_cal.get("T_nn", 1.0)), 1e-4)
+    b_nn = float(decoupled_cal.get("b_nn", 0.0))
+    t_sign = max(float(decoupled_cal.get("T_sign", 1.0)), 1e-4)
+    with fp32_autocast(o_logits.device):
+        l_f = o_logits.float()
+        l_nn = torch.logaddexp(l_f[..., 0], l_f[..., 2]) - l_f[..., 1]
+        l_sign = l_f[..., 2] - l_f[..., 0]
+        p_nn = torch.sigmoid((l_nn + b_nn) / t_nn)
+        p_pos = torch.sigmoid(l_sign / t_sign)
+        return torch.stack([p_nn * (1.0 - p_pos), 1.0 - p_nn, p_nn * p_pos], dim=-1)
+
+
 def _fit_convex_stacking_weights(
     member_preds: np.ndarray,
     targets: np.ndarray,
@@ -1189,6 +1241,7 @@ def train_cefw_world_model(
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
+    nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     var_c = float(cfg.get("vicreg_var_coeff", 1.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
     use_amp = bool(cfg.get("use_amp", True))
@@ -1204,6 +1257,7 @@ def train_cefw_world_model(
         or tissue_balanced_outcome_ce
         or tissue_cal_reg_weight > 0.0
         or tissue_coral_weight > 0.0
+        or (nonnull_tissue_moment_weight > 0.0 and model.decoupled_nonnull_outcome_head)
     )
     cls_tid, num_tissues = _encode_tissue_ids(train_data, device) if need_tids else (None, 0)
     cls_tissue_w = _compute_tissue_sample_weights(cls_tid, num_tissues) if tissue_balanced_outcome_ce else None
@@ -1289,6 +1343,15 @@ def train_cefw_world_model(
                 if tissue_coral_weight > 0.0 and h_penult is not None and cls_tid is not None and num_tissues >= 2:
                     loss_ce = loss_ce + tissue_coral_weight * _tissue_coral_penalty(
                         h_penult, cls_tid[ic], num_tissues
+                    )
+                if (
+                    model.decoupled_nonnull_outcome_head
+                    and nonnull_tissue_moment_weight > 0.0
+                    and cls_tid is not None
+                    and num_tissues >= 2
+                ):
+                    loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
+                        o_logits, cls_tid[ic], num_tissues
                     )
 
                 z_prime, delta_hat = model.rollout(
@@ -1421,6 +1484,15 @@ def train_cefw_world_model(
                     if tissue_coral_weight > 0.0 and h_p_pol is not None and cls_tid is not None and num_tissues >= 2:
                         l_ce = l_ce + tissue_coral_weight * _tissue_coral_penalty(
                             h_p_pol, cls_tid[ic], num_tissues
+                        )
+                    if (
+                        model.decoupled_nonnull_outcome_head
+                        and nonnull_tissue_moment_weight > 0.0
+                        and cls_tid is not None
+                        and num_tissues >= 2
+                    ):
+                        l_ce = l_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
+                            o_l, cls_tid[ic], num_tissues
                         )
                 if polish_scaler is not None:
                     polish_scaler.scale(l_ce).backward()
@@ -1876,6 +1948,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         logit_bias: Optional[torch.Tensor] = None,
         x_v: Optional[torch.Tensor] = None,
         x_u: Optional[torch.Tensor] = None,
+        decoupled_cal: Optional[Dict[str, float]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute (probs [B,3], mu [B,3], var_al [B,3]) with 1x compat_features and batched {0,2} rollout."""
         B = z_v.shape[0]
@@ -1884,9 +1957,12 @@ class CEFWProbabilisticMember(CEFWWorldModel):
         o_logits = self.predict_outcome_logits(
             z_v, z_u, rel_type, ancestry, compat_feats=(b_prod, s_feats), x_v=x_v, x_u=x_u
         )
-        logits_adj = o_logits + logit_bias if logit_bias is not None else o_logits
-        scaled = logits_adj / t_out if t_out != 1.0 else logits_adj
-        probs = F.softmax(scaled, dim=-1)
+        if decoupled_cal is not None:
+            probs = _decoupled_cal_probs_torch(o_logits, decoupled_cal)
+        else:
+            logits_adj = o_logits + logit_bias if logit_bias is not None else o_logits
+            scaled = logits_adj / t_out if t_out != 1.0 else logits_adj
+            probs = F.softmax(scaled, dim=-1)
 
         zv_2 = torch.cat([z_v, z_v], dim=0)
         zu_2 = torch.cat([z_u, z_u], dim=0)
@@ -1945,6 +2021,7 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             vrex_outcome_weight = float(kwargs.get("vrex_outcome_weight", 0.0))
             tissue_cal_reg_weight = float(kwargs.get("tissue_cal_reg_weight", 0.0))
             tissue_coral_weight = float(kwargs.get("tissue_coral_weight", 0.0))
+            nonnull_tissue_moment_weight = float(kwargs.get("nonnull_tissue_moment_weight", 0.0))
             cls_tid_b = kwargs.get("cls_tid", None)
             cls_tissue_w_b = kwargs.get("cls_tissue_w", None)
             num_tissues = int(kwargs.get("num_tissues", 0))
@@ -1998,6 +2075,15 @@ class CEFWProbabilisticMember(CEFWWorldModel):
             if tissue_coral_weight > 0.0 and h_penult is not None and cls_tid_b is not None and num_tissues >= 2:
                 loss_ce = loss_ce + tissue_coral_weight * _tissue_coral_penalty(
                     h_penult, cls_tid_b, num_tissues
+                )
+            if (
+                self.decoupled_nonnull_outcome_head
+                and nonnull_tissue_moment_weight > 0.0
+                and cls_tid_b is not None
+                and num_tissues >= 2
+            ):
+                loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
+                    o_logits, cls_tid_b, num_tissues
                 )
 
             z_prime, mu_hat, lv_hat = self.rollout_dist(
@@ -2076,16 +2162,21 @@ def ensemble_outcome_probs_from_logits(
     logits_members: torch.Tensor,
     outcome_temp: float = 1.0,
     logit_bias: Optional[torch.Tensor | Sequence[float]] = None,
+    decoupled_cal: Optional[Dict[str, float]] = None,
 ) -> torch.Tensor:
-    """Exact ensemble probability aggregation: mean_m softmax((logits_m [+ logit_bias]) / T).
+    """Exact ensemble probability aggregation: mean_m softmax((logits_m [+ logit_bias]) / T),
+    or mean_m decoupled_cal_probs(logits_m) when decoupled_cal is provided.
 
     Args:
         logits_members: Per-member outcome logits of shape [M, B, 3].
         outcome_temp: Positive scalar temperature applied before softmax.
         logit_bias: Optional class logit bias of shape [3] (or broadcastable to [M, B, 3]).
+        decoupled_cal: Optional dict with keys ('T_nn', 'b_nn', 'T_sign').
     Returns:
         Ensemble-averaged 3-class probabilities of shape [B, 3].
     """
+    if decoupled_cal is not None:
+        return _decoupled_cal_probs_torch(logits_members, decoupled_cal).mean(dim=0)
     t_out = max(float(outcome_temp), 1e-4)
     logits_adj = logits_members
     if logit_bias is not None:
@@ -2299,6 +2390,7 @@ class CEFWProbabilisticEnsemble:
         outcome_logit_bias: Optional[Sequence[float] | torch.Tensor] = None,
         xv: Optional[torch.Tensor] = None,
         xu: Optional[torch.Tensor] = None,
+        decoupled_cal: Optional[Dict[str, float]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Predict from pre-encoded member latents [M, B, D] -> (probs, mu, sigma_tot, var_al, var_ep)."""
         self.eval()
@@ -2324,6 +2416,7 @@ class CEFWProbabilisticEnsemble:
                     "logit_bias": bias_t,
                     "x_v": xv,
                     "x_u": xu,
+                    "decoupled_cal": decoupled_cal,
                 },
             )
 
@@ -2371,6 +2464,7 @@ class CEFWProbabilisticEnsemble:
         logit_bias: Optional[torch.Tensor] = None,
         use_amp: bool = True,
         outcome_logit_bias: Optional[Sequence[float] | torch.Tensor] = None,
+        decoupled_cal: Optional[Dict[str, float]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return (probs [B,3], mu [B,3], sigma_tot [B,3], var_al [B,3], var_ep [B,3])."""
         B = xv.shape[0]
@@ -2390,6 +2484,7 @@ class CEFWProbabilisticEnsemble:
                 outcome_logit_bias=outcome_logit_bias,
                 xv=xv,
                 xu=xu,
+                decoupled_cal=decoupled_cal,
             )
 
 
@@ -2502,6 +2597,7 @@ def _train_prob_member(
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
+    nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     var_c = float(cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(cfg.get("vicreg_cov_coeff", 0.08))
@@ -2520,6 +2616,7 @@ def _train_prob_member(
         or tissue_balanced_outcome_ce
         or tissue_cal_reg_weight > 0.0
         or tissue_coral_weight > 0.0
+        or (nonnull_tissue_moment_weight > 0.0 and model.decoupled_nonnull_outcome_head)
     )
     cls_tid, num_tissues = _encode_tissue_ids(train_data, device) if need_tids else (None, 0)
     cls_tissue_w = _compute_tissue_sample_weights(cls_tid, num_tissues) if tissue_balanced_outcome_ce else None
@@ -2605,6 +2702,15 @@ def _train_prob_member(
                 if tissue_coral_weight > 0.0 and h_penult is not None and cls_tid is not None and num_tissues >= 2:
                     loss_ce = loss_ce + tissue_coral_weight * _tissue_coral_penalty(
                         h_penult, cls_tid[ic], num_tissues
+                    )
+                if (
+                    model.decoupled_nonnull_outcome_head
+                    and nonnull_tissue_moment_weight > 0.0
+                    and cls_tid is not None
+                    and num_tissues >= 2
+                ):
+                    loss_ce = loss_ce + nonnull_tissue_moment_weight * _nonnull_tissue_moment_penalty(
+                        o_logits, cls_tid[ic], num_tissues
                     )
 
                 if getattr(model, "delta_raw_feature_skip", False):
@@ -2729,6 +2835,7 @@ def train_cefw_ensemble(
     tissue_balanced_outcome_ce = bool(cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(cfg.get("tissue_coral_weight", 0.0))
+    nonnull_tissue_moment_weight = float(cfg.get("nonnull_tissue_moment_weight", 0.0))
     wm_ema_decay = float(cfg.get("wm_ema_decay", 0.0))
     faithful_heteroscedastic = bool(cfg.get("faithful_heteroscedastic", False))
     calibrate_delta_scale = bool(cfg.get("calibrate_delta_scale", False))
@@ -2752,6 +2859,7 @@ def train_cefw_ensemble(
         or tissue_balanced_outcome_ce
         or tissue_cal_reg_weight > 0.0
         or tissue_coral_weight > 0.0
+        or (nonnull_tissue_moment_weight > 0.0 and ensemble.decoupled_nonnull_outcome_head)
     )
     cls_tid, num_tissues = _encode_tissue_ids(train_data, device) if need_tids else (None, 0)
     cls_tissue_w = _compute_tissue_sample_weights(cls_tid, num_tissues) if tissue_balanced_outcome_ce else None
@@ -2826,6 +2934,7 @@ def train_cefw_ensemble(
         "vrex_outcome_weight": vrex_outcome_weight,
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
+        "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,

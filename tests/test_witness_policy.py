@@ -482,6 +482,8 @@ class TestSelectBatchGreedyDiverse:
             "use_amp",
             "outcome_logit_bias",
             "unsigned_cross_gain",
+            "topk_var_reduction",
+            "decoupled_cal",
         ]
         sig_sel = list(inspect.signature(select_batch_greedy_diverse).parameters.keys())
         assert sig_sel == [

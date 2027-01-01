@@ -124,21 +124,43 @@ def _softmax_np(logits: np.ndarray, temp: float = 1.0, logit_bias: Optional[np.n
     return ez / np.maximum(ez.sum(axis=-1, keepdims=True), 1e-12)
 
 
+def _sigmoid_np(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -40.0, 40.0)))
+
+
+def _decoupled_cal_probs_np(logits: np.ndarray, decoupled_cal: Dict[str, float]) -> np.ndarray:
+    """Apply factorized (T_nn, b_nn, T_sign) calibration to 3-class logits [..., 3] -> valid simplex probs."""
+    t_nn = max(float(decoupled_cal.get("T_nn", 1.0)), 1e-4)
+    b_nn = float(decoupled_cal.get("b_nn", 0.0))
+    t_sign = max(float(decoupled_cal.get("T_sign", 1.0)), 1e-4)
+    z = logits.astype(np.float64)
+    l_nn = np.logaddexp(z[..., 0], z[..., 2]) - z[..., 1]
+    l_sign = z[..., 2] - z[..., 0]
+    p_nn = _sigmoid_np((l_nn + b_nn) / t_nn)
+    p_pos = _sigmoid_np(l_sign / t_sign)
+    return np.stack([p_nn * (1.0 - p_pos), 1.0 - p_nn, p_nn * p_pos], axis=-1)
+
+
 def ensemble_probs_from_member_logits_np(
     logits_m: np.ndarray,
     temp: float = 1.0,
     logit_bias: Optional[np.ndarray] = None,
+    decoupled_cal: Optional[Dict[str, float]] = None,
 ) -> np.ndarray:
     """Exact NumPy match to CEFWProbabilisticEnsemble.predict_batch:
-    mean_m softmax((logits_m [+ logit_bias]) / T).
+    mean_m softmax((logits_m [+ logit_bias]) / T), or mean_m decoupled_cal_probs(logits_m)
+    when decoupled_cal is provided.
 
     Args:
         logits_m: Per-member raw 3-class logits of shape [M, N, 3].
         temp: Positive temperature scalar.
         logit_bias: Optional class logit bias of shape [3].
+        decoupled_cal: Optional dict with keys ('T_nn', 'b_nn', 'T_sign').
     Returns:
         Ensemble-averaged probabilities of shape [N, 3].
     """
+    if decoupled_cal is not None:
+        return _decoupled_cal_probs_np(logits_m, decoupled_cal).mean(axis=0)
     return _softmax_np(logits_m, temp=temp, logit_bias=logit_bias).mean(axis=0)
 
 
@@ -852,6 +874,155 @@ def fit_ensemble_outcome_temperature(
     }
 
 
+def fit_decoupled_loto_calibration(
+    logits_members: np.ndarray,
+    y_idx: np.ndarray,
+    fold_ids: Optional[np.ndarray] = None,
+    brier_weight: float = 1.0,
+    ece_weight: float = 0.75,
+    l2_reg: float = 0.01,
+    t_bounds: Tuple[float, float] = (0.5, 4.0),
+    b_bounds: Tuple[float, float] = (-1.5, 1.5),
+) -> Tuple[Dict[str, float], dict]:
+    """Fit decoupled factorized LOTO calibration (T_nn, b_nn, T_sign) strictly on G_0 OOF logits.
+
+    Extracts binary non-null log-odds l_nn = logsumexp(l_0, l_2) - l_1 and conditional sign
+    log-odds l_sign = l_2 - l_0. Optimizes (T_nn, b_nn) under tissue-balanced binary NLL +
+    Brier + smooth binned ECE with light L2 regularization around (T_nn=1.0, b_nn=0.0), and
+    optimizes T_sign on non-null LOTO OOF sign NLL.
+    """
+    default_cal = {"T_nn": 1.0, "b_nn": 0.0, "T_sign": 1.0}
+    if len(y_idx) == 0:
+        return default_cal, {"obj_before": None, "obj_after": None, "tissue_balanced": False}
+
+    lm = np.asarray(logits_members, dtype=np.float64)
+    if lm.ndim == 2:
+        lm = lm[None, :, :]
+    y_arr = np.asarray(y_idx, dtype=np.int64)
+    y_nn = (y_arr != 1).astype(np.float64)
+
+    l_nn = np.logaddexp(lm[..., 0], lm[..., 2]) - lm[..., 1]  # [M, N]
+    l_sign = lm[..., 2] - lm[..., 0]  # [M, N]
+
+    sample_w = np.ones(len(y_arr), dtype=np.float64)
+    tissue_balanced = False
+    if fold_ids is not None and len(fold_ids) == len(y_arr):
+        fold_arr = np.asarray(fold_ids, dtype=np.int64)
+        uniq_folds = np.unique(fold_arr)
+        if len(uniq_folds) >= 2:
+            tissue_balanced = True
+            k_folds = float(len(uniq_folds))
+            for fid in uniq_folds:
+                mf = fold_arr == fid
+                nf = float(mf.sum())
+                if nf > 0.0:
+                    sample_w[mf] = 1.0 / (k_folds * nf)
+    w_sum = float(np.maximum(sample_w.sum(), 1e-12))
+
+    eff_brier_w = max(float(brier_weight), 0.0)
+    eff_ece_w = max(float(ece_weight), 0.0)
+    eff_l2 = max(float(l2_reg), 0.0)
+    t_lo = max(float(t_bounds[0]), 1e-4)
+    t_hi = max(float(t_bounds[1]), t_lo + 1e-3)
+    log_t_lo = float(np.log(t_lo))
+    log_t_hi = float(np.log(t_hi))
+    b_lo, b_hi = float(b_bounds[0]), float(b_bounds[1])
+
+    def _eval_nn_obj(log_t: float, b_nn: float, include_reg: bool = True) -> float:
+        t_nn = float(np.exp(log_t))
+        p_nn = np.clip(_sigmoid_np((l_nn + b_nn) / t_nn).mean(axis=0), 1e-7, 1.0 - 1e-7)
+        bce = float(
+            -np.sum(sample_w * (y_nn * np.log(p_nn) + (1.0 - y_nn) * np.log(1.0 - p_nn))) / w_sum
+        )
+        obj = bce
+        if eff_brier_w > 0.0:
+            obj += eff_brier_w * float(np.sum(sample_w * ((p_nn - y_nn) ** 2)) / w_sum)
+        if eff_ece_w > 0.0:
+            obj += eff_ece_w * _soft_binned_nonnull_ece(p_nn, y_nn, sample_w=sample_w)
+        if include_reg and eff_l2 > 0.0:
+            obj += eff_l2 * (log_t * log_t + b_nn * b_nn)
+        return obj
+
+    obj_before = _eval_nn_obj(0.0, 0.0, include_reg=False)
+    best_obj = _eval_nn_obj(0.0, 0.0, include_reg=True)
+    best_lt_nn = 0.0
+    best_b_nn = 0.0
+    bounds_nn = [(log_t_lo, log_t_hi), (b_lo, b_hi)]
+    for x0 in (
+        np.array([0.0, 0.0], dtype=np.float64),
+        np.array([float(np.clip(np.log(1.5), log_t_lo, log_t_hi)), 0.0], dtype=np.float64),
+    ):
+        res_nn = minimize(
+            lambda p: _eval_nn_obj(float(p[0]), float(p[1]), include_reg=True),
+            x0=x0,
+            method="L-BFGS-B",
+            bounds=bounds_nn,
+        )
+        cand_obj = float(res_nn.fun)
+        if np.isfinite(cand_obj) and cand_obj < best_obj:
+            best_obj = cand_obj
+            best_lt_nn = float(np.clip(res_nn.x[0], log_t_lo, log_t_hi))
+            best_b_nn = float(np.clip(res_nn.x[1], b_lo, b_hi))
+
+    t_nn_opt = float(np.clip(np.exp(best_lt_nn), t_lo, t_hi))
+    b_nn_opt = float(np.clip(best_b_nn, b_lo, b_hi))
+    obj_after = _eval_nn_obj(best_lt_nn, b_nn_opt, include_reg=False)
+
+    # Optimize T_sign on non-null LOTO OOF sign NLL
+    t_sign_opt = 1.0
+    sign_nll_before = None
+    sign_nll_after = None
+    nn_mask = y_arr != 1
+    if int(nn_mask.sum()) >= 4:
+        y_pos = (y_arr[nn_mask] == 2).astype(np.float64)
+        if len(np.unique(y_pos)) == 2:
+            l_sign_nn = l_sign[:, nn_mask]
+            sw_sign = sample_w[nn_mask]
+            sw_sign_sum = float(np.maximum(sw_sign.sum(), 1e-12))
+
+            def _eval_sign_nll(log_ts: float, include_reg: bool = True) -> float:
+                ts = float(np.exp(log_ts))
+                p_pos = np.clip(_sigmoid_np(l_sign_nn / ts).mean(axis=0), 1e-7, 1.0 - 1e-7)
+                nll = float(
+                    -np.sum(sw_sign * (y_pos * np.log(p_pos) + (1.0 - y_pos) * np.log(1.0 - p_pos)))
+                    / sw_sign_sum
+                )
+                if include_reg and eff_l2 > 0.0:
+                    nll += eff_l2 * (log_ts * log_ts)
+                return nll
+
+            sign_nll_before = _eval_sign_nll(0.0, include_reg=False)
+            res_s = minimize_scalar(
+                lambda lts: _eval_sign_nll(float(lts), include_reg=True),
+                bounds=(log_t_lo, log_t_hi),
+                method="bounded",
+            )
+            if np.isfinite(res_s.x):
+                best_lt_s = float(np.clip(res_s.x, log_t_lo, log_t_hi))
+                if _eval_sign_nll(best_lt_s, include_reg=True) <= _eval_sign_nll(0.0, include_reg=True):
+                    t_sign_opt = float(np.clip(np.exp(best_lt_s), t_lo, t_hi))
+            sign_nll_after = _eval_sign_nll(float(np.log(t_sign_opt)), include_reg=False)
+
+    decoupled_cal = {
+        "T_nn": round(t_nn_opt, 6),
+        "b_nn": round(b_nn_opt, 6),
+        "T_sign": round(t_sign_opt, 6),
+    }
+    fit_info = {
+        "mode": "decoupled_factorized",
+        "obj_before": round(obj_before, 4),
+        "obj_after": round(obj_after, 4),
+        "sign_nll_before": round(sign_nll_before, 4) if sign_nll_before is not None else None,
+        "sign_nll_after": round(sign_nll_after, 4) if sign_nll_after is not None else None,
+        "tissue_balanced": tissue_balanced,
+        "brier_weight": eff_brier_w,
+        "ece_weight": eff_ece_w,
+        "l2_reg": eff_l2,
+        "decoupled_cal": decoupled_cal,
+    }
+    return decoupled_cal, fit_info
+
+
 def _train_loto_fold_ensemble_vmap(
     fold_ens: CEFWProbabilisticEnsemble,
     fold_train: Dict[str, np.ndarray],
@@ -881,6 +1052,7 @@ def _train_loto_fold_ensemble_vmap(
     tissue_balanced_outcome_ce = bool(fold_cfg.get("tissue_balanced_outcome_ce", False))
     tissue_cal_reg_weight = float(fold_cfg.get("tissue_cal_reg_weight", 0.0))
     tissue_coral_weight = float(fold_cfg.get("tissue_coral_weight", 0.0))
+    nonnull_tissue_moment_weight = float(fold_cfg.get("nonnull_tissue_moment_weight", 0.0))
     faithful_heteroscedastic = bool(fold_cfg.get("faithful_heteroscedastic", False))
     var_c = float(fold_cfg.get("vicreg_var_coeff", 2.0))
     cov_c = float(fold_cfg.get("vicreg_cov_coeff", 0.08))
@@ -903,6 +1075,7 @@ def _train_loto_fold_ensemble_vmap(
         or tissue_balanced_outcome_ce
         or tissue_cal_reg_weight > 0.0
         or tissue_coral_weight > 0.0
+        or (nonnull_tissue_moment_weight > 0.0 and fold_ens.decoupled_nonnull_outcome_head)
     )
     cls_tid, num_tissues = _encode_tissue_ids(fold_train, device) if need_tids else (None, 0)
     cls_tissue_w = _compute_tissue_sample_weights(cls_tid, num_tissues) if tissue_balanced_outcome_ce else None
@@ -973,6 +1146,7 @@ def _train_loto_fold_ensemble_vmap(
         "vrex_outcome_weight": vrex_outcome_weight,
         "tissue_cal_reg_weight": tissue_cal_reg_weight,
         "tissue_coral_weight": tissue_coral_weight,
+        "nonnull_tissue_moment_weight": nonnull_tissue_moment_weight,
         "num_tissues": num_tissues,
         "faithful_heteroscedastic": faithful_heteroscedastic,
         "var_c": var_c,
@@ -1142,6 +1316,7 @@ def fit_loto_ensemble_outcome_temp(
     nonnull_brier_weight: Optional[float] = None,
     group_dro_eta: Optional[float] = None,
     nonnull_ece_weight: Optional[float] = None,
+    decoupled_calibration: Optional[bool] = None,
 ) -> Tuple[float, dict]:
     """Leave-One-Observed-Tissue-Out (LOTO) multi-task ensemble calibration strictly inside G_0.
 
@@ -1211,6 +1386,11 @@ def fit_loto_ensemble_outcome_temp(
         float(wm_cfg.get("loto_nonnull_ece_weight", 0.0))
         if nonnull_ece_weight is None
         else float(nonnull_ece_weight)
+    )
+    eff_decoupled_cal = (
+        bool(wm_cfg.get("loto_decoupled_calibration", False))
+        if decoupled_calibration is None
+        else bool(decoupled_calibration)
     )
     use_cosine_head = bool(wm_cfg.get("use_cosine_outcome_head", False))
     wide_delta = bool(wm_cfg.get("wide_delta_head", False))
@@ -1365,6 +1545,8 @@ def fit_loto_ensemble_outcome_temp(
             "nll_weighting": nll_weighting,
             "class_prior_bias": class_prior_bias,
             "logit_bias": None,
+            "decoupled_cal": None,
+            "loto_decoupled_calibration": eff_decoupled_cal,
             "tissue_matched_neg": tissue_matched_neg,
             "zero_cols": eff_zero_cols,
             "skipped_folds": skipped_folds,
@@ -1381,24 +1563,43 @@ def fit_loto_ensemble_outcome_temp(
     Y_oof = np.concatenate(oof_y, axis=0)
     F_oof = np.concatenate(oof_fold_ids, axis=0) if eff_tissue_balanced else None
 
-    t_opt, logit_bias, fit_info = fit_ensemble_outcome_temperature(
-        L_members,
-        Y_oof,
-        nll_weighting=nll_weighting,
-        class_prior_bias=class_prior_bias,
-        fold_ids=F_oof,
-        bias_l2=eff_bias_l2,
-        tissue_variance_shrinkage=eff_tvs,
-        nonnull_brier_weight=eff_nn_brier_w,
-        group_dro_eta=eff_group_dro_eta,
-        nonnull_ece_weight=eff_nn_ece_w,
-    )
-    before_metrics = compute_3class_cal_metrics(
-        ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
-    )
-    after_metrics = compute_3class_cal_metrics(
-        ensemble_probs_from_member_logits_np(L_members, temp=t_opt, logit_bias=logit_bias), Y_oof
-    )
+    decoupled_cal: Optional[Dict[str, float]] = None
+    if eff_decoupled_cal:
+        decoupled_cal, fit_info = fit_decoupled_loto_calibration(
+            L_members,
+            Y_oof,
+            fold_ids=F_oof,
+            brier_weight=eff_nn_brier_w if eff_nn_brier_w > 0.0 else 1.0,
+            ece_weight=eff_nn_ece_w if eff_nn_ece_w > 0.0 else 0.75,
+            l2_reg=eff_bias_l2,
+        )
+        t_opt = float(decoupled_cal["T_nn"])
+        logit_bias = None
+        before_metrics = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
+        )
+        after_metrics = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_members, decoupled_cal=decoupled_cal), Y_oof
+        )
+    else:
+        t_opt, logit_bias, fit_info = fit_ensemble_outcome_temperature(
+            L_members,
+            Y_oof,
+            nll_weighting=nll_weighting,
+            class_prior_bias=class_prior_bias,
+            fold_ids=F_oof,
+            bias_l2=eff_bias_l2,
+            tissue_variance_shrinkage=eff_tvs,
+            nonnull_brier_weight=eff_nn_brier_w,
+            group_dro_eta=eff_group_dro_eta,
+            nonnull_ece_weight=eff_nn_ece_w,
+        )
+        before_metrics = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_members, temp=1.0), Y_oof
+        )
+        after_metrics = compute_3class_cal_metrics(
+            ensemble_probs_from_member_logits_np(L_members, temp=t_opt, logit_bias=logit_bias), Y_oof
+        )
 
     audit: dict = {
         "T_out_loto": round(t_opt, 4),
@@ -1409,6 +1610,8 @@ def fit_loto_ensemble_outcome_temp(
         "nll_weighting": nll_weighting,
         "class_prior_bias": class_prior_bias,
         "logit_bias": [round(float(b), 4) for b in logit_bias] if logit_bias is not None else None,
+        "decoupled_cal": decoupled_cal,
+        "loto_decoupled_calibration": eff_decoupled_cal,
         "fit_info": fit_info,
         "tissue_matched_neg": tissue_matched_neg,
         "zero_cols": eff_zero_cols,
@@ -1424,26 +1627,41 @@ def fit_loto_ensemble_outcome_temp(
 
     if include_masked16_diag and oof_logits_m16_members:
         L_m16_members = np.concatenate(oof_logits_m16_members, axis=1)
-        t_m16, m16_bias, _ = fit_ensemble_outcome_temperature(
-            L_m16_members,
-            Y_oof,
-            nll_weighting=nll_weighting,
-            class_prior_bias=class_prior_bias,
-            fold_ids=F_oof,
-            bias_l2=eff_bias_l2,
-            tissue_variance_shrinkage=eff_tvs,
-            nonnull_brier_weight=eff_nn_brier_w,
-            group_dro_eta=eff_group_dro_eta,
-            nonnull_ece_weight=eff_nn_ece_w,
-        )
+        if eff_decoupled_cal:
+            m16_decoupled_cal, _ = fit_decoupled_loto_calibration(
+                L_m16_members,
+                Y_oof,
+                fold_ids=F_oof,
+                brier_weight=eff_nn_brier_w if eff_nn_brier_w > 0.0 else 1.0,
+                ece_weight=eff_nn_ece_w if eff_nn_ece_w > 0.0 else 0.75,
+                l2_reg=eff_bias_l2,
+            )
+            t_m16 = float(m16_decoupled_cal["T_nn"])
+            m16_after = compute_3class_cal_metrics(
+                ensemble_probs_from_member_logits_np(L_m16_members, decoupled_cal=m16_decoupled_cal), Y_oof
+            )
+        else:
+            t_m16, m16_bias, _ = fit_ensemble_outcome_temperature(
+                L_m16_members,
+                Y_oof,
+                nll_weighting=nll_weighting,
+                class_prior_bias=class_prior_bias,
+                fold_ids=F_oof,
+                bias_l2=eff_bias_l2,
+                tissue_variance_shrinkage=eff_tvs,
+                nonnull_brier_weight=eff_nn_brier_w,
+                group_dro_eta=eff_group_dro_eta,
+                nonnull_ece_weight=eff_nn_ece_w,
+            )
+            m16_after = compute_3class_cal_metrics(
+                ensemble_probs_from_member_logits_np(L_m16_members, temp=t_m16, logit_bias=m16_bias), Y_oof
+            )
         audit["T_out_loto_masked16"] = round(t_m16, 4)
         audit["plain_before"] = before_metrics
         audit["plain_after"] = after_metrics
         audit["masked16_before"] = compute_3class_cal_metrics(
             ensemble_probs_from_member_logits_np(L_m16_members, temp=1.0), Y_oof
         )
-        audit["masked16_after"] = compute_3class_cal_metrics(
-            ensemble_probs_from_member_logits_np(L_m16_members, temp=t_m16, logit_bias=m16_bias), Y_oof
-        )
+        audit["masked16_after"] = m16_after
 
     return t_opt, audit

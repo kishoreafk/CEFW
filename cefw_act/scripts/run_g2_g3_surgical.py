@@ -194,6 +194,7 @@ def audit_u0_per_study(
     t_out: float,
     device: torch.device,
     outcome_logit_bias: Optional[Sequence[float]] = None,
+    decoupled_cal: Optional[Dict[str, float]] = None,
 ) -> dict:
     """Read-only Step 1a calibration audit of p_hat(o != 0 | e) on observed val_data & full U_0."""
     ens_wm.eval()
@@ -211,7 +212,7 @@ def audit_u0_per_study(
     v_lm = ens_wm.predict_outcome_logits_members(v_xv, v_xu, v_rel, v_anc).cpu().numpy()
     obs_val_raw = compute_3class_cal_metrics(_ens_probs_from_member_logits(v_lm, 1.0), v_y)
     obs_val_cal = compute_3class_cal_metrics(
-        _ens_probs_from_member_logits(v_lm, t_out, logit_bias=bias_np), v_y
+        _ens_probs_from_member_logits(v_lm, t_out, logit_bias=bias_np, decoupled_cal=decoupled_cal), v_y
     )
 
     # Full U_0 at t=0 (read-only audit!)
@@ -233,7 +234,7 @@ def audit_u0_per_study(
     p_raw, mu_pred, _, _, _ = ens_wm.predict_batch(ego_x_t[vi], ego_x_t[ui], rt, at, outcome_temp=1.0)
     mu_np = mu_pred.cpu().numpy()
     p_raw_np = _ens_probs_from_member_logits(lm_u0, 1.0)
-    p_cal_np = _ens_probs_from_member_logits(lm_u0, t_out, logit_bias=bias_np)
+    p_cal_np = _ens_probs_from_member_logits(lm_u0, t_out, logit_bias=bias_np, decoupled_cal=decoupled_cal)
     p_anc0_np = _ens_probs_from_member_logits(lm_u0_anc0, 1.0)
 
     qids = queries.query_id
