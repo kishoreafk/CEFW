@@ -1,6 +1,8 @@
 # CEFW Results & Architecture History
 
 > **Evaluation Integrity Notice**: **Iterative T2D/AD-NS hyperparameter tuning has been halted** to prevent adaptive meta-overfitting on the locked benchmark datasets. Active engineering on `kishoreafk/CEFW` is now focused strictly on **peer-review evaluation integrity** (matched baseline epoch budgets, scale-normalized `delta_nrmse`, uncapped vs. capped diagnostics via `--disable-causal-caps`, standalone CEFW runtime reporting, and full 6-policy reporting).
+>
+> **Verification Status**: **VERIFIED (`main@9d3a54e`, 2027-01-01)** — Final Kaggle Dual-T4 (`2× NVIDIA T4`, 15 seeds per disease) Peer-Review Remediation runs (PR #69, matched `jepa_baseline.epochs: 35` / `go_cbed_baseline.epochs: 30`) are verified for **both** the locked capped configuration and the `--disable-causal-caps` uncapped ablation.
 
 This document maintains a verified, chronological engineering and ML record for **`kishoreafk/CEFW`** across Stage 1/2 verification gates and the locked 15-seed cross-disease Canonical Benchmark (**Type 2 Diabetes [T2D]** and **Alzheimer's Disease / Neurodegeneration [AD-NS]**) on Kaggle Dual-T4 GPUs (`2× NVIDIA T4`).
 
@@ -8,44 +10,107 @@ All benchmark metrics below are grounded strictly in verified repository commits
 
 ---
 
-## 1. Peer-Review Audit & Remediation
+## 1. Peer-Review Audit & Remediation (VERIFIED `main@9d3a54e`, 2027-01-01)
 
-Following scientific peer review, four evaluation-integrity gaps were identified and remediated without modifying any locked CEFW hyperparameters or relaxing zero-leakage guarantees:
+Following scientific peer review, four evaluation-integrity gaps were identified, remediated (PR #69, `main@9d3a54e`), and **verified on Kaggle Dual-T4 (`2× NVIDIA T4`, 15 seeds per disease)** without modifying any locked CEFW hyperparameters or relaxing zero-leakage guarantees:
 
 1. **Matched Neural Baseline Epoch Budgets & Separate Standalone CEFW Runtime**:
    - PR #65 trimmed `jepa_baseline.epochs` and `go_cbed_baseline.epochs` to `15` to reduce combined 10-policy runtime, which dropped EMA-JEPA R@10 (`0.4649 -> 0.3833` on T2D; `0.7120 -> 0.6353` on AD-NS) and artificially inflated `ΔR@10 vs. EMA-JEPA`.
-   - `cefw_act/configs/canonical_locked.yaml` now restores matched budgets (`jepa_baseline.epochs: 35`, `go_cbed_baseline.epochs: 30`, both `>= world_model.epochs: 30`).
-   - `run_canonical_locked.py` now records per-stage wall-clock timings (`base_scorer_sec`, `loto_sec`, `cefw_wm_sec`, `jepa_train_sec`, `go_cbed_train_sec`, `u0_audit_sec`, `policy_episode_sec`, `cefw_standalone_seed_sec`, `total_seed_sec`) and top-level `timing_breakdown.cefw_standalone_elapsed_sec` so standalone CEFW runtime is reported separately from total 10-policy benchmark runtime (`elapsed_sec`).
+   - `cefw_act/configs/canonical_locked.yaml` restores matched budgets (`jepa_baseline.epochs: 35`, `go_cbed_baseline.epochs: 30`, both `>= world_model.epochs: 30`).
+   - `run_canonical_locked.py` records per-stage wall-clock timings (`base_scorer_sec`, `loto_sec`, `cefw_wm_sec`, `jepa_train_sec`, `go_cbed_train_sec`, `u0_audit_sec`, `policy_episode_sec`, `cefw_standalone_seed_sec`, `total_seed_sec`) and top-level `timing_breakdown.cefw_standalone_elapsed_sec` so standalone CEFW runtime is reported separately from total 10-policy benchmark runtime (`elapsed_sec`).
 2. **Causal-Cap Round-0 Saturation Audit, Scale-Normalized `delta_nrmse`, & `--disable-causal-caps`**:
    - Bounding causal readouts in v15 raised Round-0 `J@50` (`0.5567 -> 0.7711` on T2D; `0.8783 -> 0.9414` on AD-NS) and contracted the scale of counterfactual shifts `std(Δη_true)`, making raw `delta_rmse` non-comparable between uncapped (v10) and capped (v15+) scorers.
-   - `evaluate_cefw_world_model` and `evaluate_cefw_ensemble` now return `delta_true_std = std(Δη_true)` and `delta_nrmse = delta_rmse / std(Δη_true)`.
+   - `evaluate_cefw_world_model` and `evaluate_cefw_ensemble` return `delta_true_std = std(Δη_true)` and `delta_nrmse = delta_rmse / std(Δη_true)`.
    - `run_canonical_locked.py` adds `--disable-causal-caps` (zeroing `structural_gbdt_causal_residual_cap` and `sign_mlp_causal_logit_cap`, logging the override in `[CLI OVERRIDES]`, and recording `"causal_caps_disabled"` in output JSON) for reproducible capped vs. uncapped ablations without editing YAML files.
 3. **Halting Iterative T2D/AD-NS Hyperparameter Tuning**:
    - No further hyperparameter tuning is performed against T2D or AD-NS; `base_scorer`, `world_model`, `conformal`, and `acquisition` remain locked as-is.
 4. **Full 6-Policy & Conformal Efficiency Reporting**:
-   - `summarize_canonical_run(per_seed, policies, elapsed_sec)` now attaches top-level `"summary"` to canonical output JSONs with `round0_jaccard50_mean/std`, `wm_audit_summary` (`ens_delta_rmse`, `ens_delta_true_std`, `ens_delta_nrmse`, `ens_recall_at_10`, `jepa_recall_at_10`, `delta_r10_vs_jepa`), full 6-policy `policy_summary` (`AUSSC J@50`, `Final J@50`, `t50W`, `SL Size`, coverage), and `paired_cefw_vs_entropy` (`mean_diff`, paired `t_pvalue`, `wilcoxon_pvalue`, `wins/ties/losses`).
+   - `summarize_canonical_run(per_seed, policies, elapsed_sec)` attaches top-level `"summary"` to canonical output JSONs with `round0_jaccard50_mean/std`, `wm_audit_summary` (`ens_delta_rmse`, `ens_delta_true_std`, `ens_delta_nrmse`, `ens_recall_at_10`, `jepa_recall_at_10`, `delta_r10_vs_jepa`), full 6-policy `policy_summary` (`AUSSC J@50`, `Final J@50`, `t50W`, `SL Size`, coverage), and `paired_cefw_vs_entropy` (`mean_diff`, paired `t_pvalue`, `wilcoxon_pvalue`, `wins/ties/losses`).
+
+### Verified Scientific Conclusions (`main@9d3a54e`, 2027-01-01)
+
+- **Matched 35/30 Baseline Budgets**: Restoring `jepa_baseline.epochs: 35` and `go_cbed_baseline.epochs: 30` lifted EMA-JEPA R@10 substantially (`0.3833 -> 0.6413` on T2D; `0.6353 -> 0.8558` on AD-NS), while CEFW still leads decisively (`ΔR@10 = +0.2809` T2D, `+0.1374` AD-NS) and remains under the `1200s` total 10-policy runtime budget (**`1114.92s`** cross-disease mean; **CEFW Standalone `936.24s`**, `~15.6 min`).
+- **Uncapped Ablation (`--disable-causal-caps`)**: Disabling causal caps confirms CEFW's active acquisition advantage is **not** a cap artifact — cross-disease **CEFW AUSSC rises to `0.9110`** (`0.8420` T2D, `0.9800` AD-NS) with highly significant paired wins over `Entropy` (`13W / 0T / 2L`, `t-test p = 2.06e-4`, `Wilcoxon p = 4.27e-4` on T2D; `14W / 0T / 1L`, `t-test p = 0.0029`, `Wilcoxon p = 0.0018` on AD-NS). Furthermore, `std(Δη_true)` is comparable across capped vs. uncapped runs (`0.1624` vs. `0.1542` on T2D; `0.0755` vs. `0.0837` on AD-NS).
+- **Honest Calibration Audit & Frozen Hyperparameters**: PR #68's `loto_t_nn_min=0.5` improved T2D $U_0$ ECE (`0.0375` vs. `0.0357` raw) while **over-sharpening AD-NS** (`U0 ECE Tout = 0.1007` vs. `0.0673` raw; uncapped `0.1094` vs. `0.0708` raw). Because iterative T2D/AD-NS hyperparameter tuning remains halted to prevent adaptive meta-overfitting, this regression is documented transparently rather than tuned away on the locked benchmark datasets.
 
 ---
 
 ## 1.5 Verified 15-Seed Dual-T4 Full 6-Policy Comparison Tables
 
-### Type 2 Diabetes (T2D) — 15-Seed Dual-T4
+### Final Verified `main@9d3a54e` (PR #69, Matched 35/30 ep) — Runtime, World Model & Calibration Audit
 
-| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
+| Regime & Disease | Total 10-Policy Runtime | **CEFW Standalone Runtime** | Base AUROC | Round-0 J@50 | $\Delta\eta$ RMSE | $\text{std}(\Delta\eta_{\text{true}})$ | **`delta_nrmse`** | CEFW R@10 | EMA-JEPA R@10 (35 ep) | $\Delta$R@10 vs. JEPA | $U_0$ ECE $T_{\text{out}}$ *(raw)* | `min_cell_cov` *(minCov mean)* | **CEFW AUSSC** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Locked Capped — T2D** | `1258.52s` | **`1056.54s`** (`83.95%`) | `0.7400` | `0.7711 ± 0.0617` | `0.0674` | `0.1624` | **`0.4176`** | `0.9222` | `0.6413` | `+0.2809` | `0.0375` *(`0.0357`)* | `0.9543` *(`0.9722`)* | **`0.8003`** |
+| **Locked Capped — AD-NS** | `971.32s` | **`815.94s`** (`84.00%`) | `0.6603` | `0.9414 ± 0.0404` | `0.0414` | `0.0755` | **`0.5171`** | `0.9932` | `0.8558` | `+0.1374` | `0.1007` *(`0.0673`)* | `0.9171` *(`0.9398`)* | **`0.9846`** |
+| **Locked Capped — Cross-Disease** | **`1114.92s`** *(PASS `<= 1200s`)* | **`936.24s`** *(`~15.6 min`)* | **`0.7002`** | — | **`0.0544`** | — | **`0.4674`** | — | — | — | `0.0691` *(`0.0515`)* | **`0.9171`** *(worst)* | **`0.8924`** |
+| **Uncapped (`--disable-causal-caps`) — T2D** | `1258.59s` | **`1063.81s`** | `0.7219` | `0.7899 ± 0.0591` | `0.0966` | `0.1542` | **`0.6331`** | `0.9126` | `0.6438` | `+0.2688` | `0.0389` *(`0.0372`)* | `0.9371` *(`0.9714`)* | **`0.8420`** |
+| **Uncapped (`--disable-causal-caps`) — AD-NS** | `966.19s` | **`815.75s`** | `0.6591` | `0.9190 ± 0.0390` | `0.0445` | `0.0837` | **`0.5077`** | `0.9927` | `0.8558` | `+0.1369` | `0.1094` *(`0.0708`)* | `0.9257` *(`0.9440`)* | **`0.9800`** |
+| **Uncapped — Cross-Disease** | **`1112.39s`** *(PASS `<= 1200s`)* | **`939.78s`** | `0.6905` | — | **`0.0706`** | — | **`0.5704`** | — | — | — | `0.0741` *(`0.0540`)* | **`0.9257`** *(worst)* | **`0.9110`** |
+
+### Full 6-Policy Detailed Table — Locked Config (Capped, Matched 35/30 ep, `main@9d3a54e`)
+
+| Disease | Policy | AUSSC J@50 (`mean ± std`) | Final J@50 | `t50W` | `SL Size` | `minCov` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **T2D** *(Round-0 J@50 = `0.7711`)* | `Random` | `0.7716 ± 0.0496` | `0.7703` | `2.87` | `287.2` | `0.9686` |
+| **T2D** | `Entropy` | `0.7515 ± 0.0498` | `0.7158` | `5.60` | `292.2` | `0.9712` |
+| **T2D** | `BALD` | `0.7616 ± 0.0579` | `0.7542` | `2.80` | `287.4` | `0.9688` |
+| **T2D** | `GO-CBED` | `0.7677 ± 0.0579` | `0.7662` | `0.73` | `285.0` | `0.9669` |
+| **T2D** | `EMA-JEPA` | `0.7583 ± 0.0581` | `0.7484` | `4.00` | `290.5` | `0.9684` |
+| **T2D** | **`CEFW` (`cefw_canonical`)** | **`0.8003 ± 0.0522`** | **`0.8191`** | `3.73` | `295.1` | `0.9722` |
+| **AD-NS** *(Round-0 J@50 = `0.9414`)* | `Random` | `0.9534 ± 0.0345` | `0.9639` | `1.87` | `279.3` | `0.9411` |
+| **AD-NS** | `Entropy` | `0.9701 ± 0.0266` | `0.9948` | `3.60` | `279.9` | `0.9410` |
+| **AD-NS** | `BALD` | `0.9647 ± 0.0245` | `0.9818` | `2.87` | `279.1` | `0.9419` |
+| **AD-NS** | `GO-CBED` | `0.9526 ± 0.0347` | `0.9614` | `2.27` | `278.2` | `0.9412` |
+| **AD-NS** | `EMA-JEPA` | `0.9508 ± 0.0334` | `0.9586` | `1.60` | `279.7` | `0.9411` |
+| **AD-NS** | **`CEFW` (`cefw_canonical`)** | **`0.9846 ± 0.0120`** | **`0.9974`** | `2.60` | `277.7` | `0.9398` |
+
+- **Paired `CEFW − Entropy` (Capped, Matched 35/30 ep)**:
+  - **T2D**: **`+0.0488`**, `t-test p = 2.63e-5`, `Wilcoxon p = 3.05e-4`, **`14W / 0T / 1L`**.
+  - **AD-NS**: **`+0.0145`**, `t-test p = 0.0186`, `Wilcoxon p = 0.0232`, **`9W / 4T / 2L`**.
+
+### Full 6-Policy Detailed Table — Uncapped Ablation (`--disable-causal-caps`, Matched 35/30 ep, `main@9d3a54e`)
+
+| Disease | Policy | AUSSC J@50 (`mean ± std`) | Final J@50 | `t50W` | `SL Size` | `minCov` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **T2D** *(Round-0 J@50 = `0.7899`)* | `Random` | `0.7875 ± 0.0588` | `0.7917` | `3.07` | `292.9` | `0.9695` |
+| **T2D** | `Entropy` | `0.8033 ± 0.0581` | `0.8226` | `5.27` | `294.8` | `0.9701` |
+| **T2D** | `BALD` | `0.7931 ± 0.0574` | `0.7898` | `2.73` | `294.8` | `0.9707` |
+| **T2D** | `GO-CBED` | `0.7877 ± 0.0579` | `0.7878` | `0.53` | `292.8` | `0.9688` |
+| **T2D** | `EMA-JEPA` | `0.7937 ± 0.0551` | `0.8000` | `3.87` | `294.4` | `0.9686` |
+| **T2D** | **`CEFW` (`cefw_canonical`)** | **`0.8420 ± 0.0542`** | **`0.9081`** | `4.13` | `295.8` | `0.9714` |
+| **AD-NS** *(Round-0 J@50 = `0.9190`)* | `Random` | `0.9309 ± 0.0354` | `0.9437` | `1.87` | `281.4` | `0.9465` |
+| **AD-NS** | `Entropy` | `0.9561 ± 0.0285` | `0.9872` | `3.67` | `279.7` | `0.9457` |
+| **AD-NS** | `BALD` | `0.9488 ± 0.0260` | `0.9792` | `2.73` | `280.6` | `0.9453` |
+| **AD-NS** | `GO-CBED` | `0.9387 ± 0.0291` | `0.9611` | `2.20` | `278.8` | `0.9446` |
+| **AD-NS** | `EMA-JEPA` | `0.9335 ± 0.0361` | `0.9563` | `1.80` | `280.6` | `0.9457` |
+| **AD-NS** | **`CEFW` (`cefw_canonical`)** | **`0.9800 ± 0.0143`** | **`0.9974`** | `2.80` | `278.8` | `0.9440` |
+
+- **Paired `CEFW − Entropy` (Uncapped, Matched 35/30 ep)**:
+  - **T2D**: **`+0.0387`**, `t-test p = 2.06e-4`, `Wilcoxon p = 4.27e-4`, **`13W / 0T / 2L`**.
+  - **AD-NS**: **`+0.0239`**, `t-test p = 0.0029`, `Wilcoxon p = 0.0018`, **`14W / 0T / 1L`**.
+
+### Longitudinal Type 2 Diabetes (T2D) — 15-Seed Dual-T4
+
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE *(nRMSE)* | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.5567` | `0.2805` | `+0.3965` | `0.5560` *(t50W `3.07`, SL `279.5`)* | `0.5675` *(t50W `5.40`, SL `284.3`)* | `0.5556` *(t50W `3.53`, SL `278.5`)* | `0.5658` *(t50W `0.67`, SL `279.1`)* | `0.5540` *(t50W `3.93`, SL `279.9`)* | **`0.6345`** / `0.7678` *(t50W `9.93`, SL `286.3`)* | **`+0.0670`**, `p=0.0011`, `13/0/2` |
 | **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.7711` | `0.0666` | `+0.4529` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7784`** / `0.8705` *(t50W `7.00`, SL `293.8`)* | **`+0.0269`**, `p=0.027`, `10/0/5` |
 | **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.7711` | `0.0671` | `+0.4553` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7963`** / `0.8557` *(t50W `3.80`, SL `293.4`)* | **`+0.0448`**, `p=0.00011`, `14/0/1` |
-| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.7711` | `0.0673` | `+0.5436` *(inflated by 15-ep JEPA cut)* | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7697` | `0.7574` | **`0.7927`** / `0.7991` *(t50W `2.13`, SL `296.7`)* | **`+0.0412`**, `p=3.1e-5`, `13/1/1` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched**)* | `0.7711` | `0.0673` | `+0.5436` *(inflated by 15-ep JEPA cut)* | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7697` | `0.7574` | **`0.7927`** / `0.7991` *(t50W `2.13`, SL `296.7`)* | **`+0.0412`**, `p=3.1e-5`, `13/1/1` |
+| **v25 / PR #69 (`9d3a54e`)** *(Locked Capped, **Matched 35/30 ep** — VERIFIED)* | `0.7711` | `0.0674` *(`0.4176`)* | **`+0.2809`** | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7677` | `0.7583` | **`0.8003`** / `0.8191` *(t50W `3.73`, SL `295.1`)* | **`+0.0488`**, `p=2.63e-5`, `14/0/1` |
+| **v25 / PR #69 (`9d3a54e`)** *(Uncapped `--disable-causal-caps`, **Matched 35/30 ep** — VERIFIED)* | `0.7899` | `0.0966` *(`0.6331`)* | **`+0.2688`** | `0.7875` | `0.8033` *(t50W `5.27`, SL `294.8`)* | `0.7931` | `0.7877` | `0.7937` | **`0.8420`** / `0.9081` *(t50W `4.13`, SL `295.8`)* | **`+0.0387`**, `p=2.06e-4`, `13/0/2` |
 
-### Alzheimer's Disease / Neurodegeneration (AD-NS) — 15-Seed Dual-T4
+### Longitudinal Alzheimer's Disease / Neurodegeneration (AD-NS) — 15-Seed Dual-T4
 
-| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE *(nRMSE)* | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW − Entropy** (Mean, $p$, W/T/L) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.8783` | `0.0788` | `+0.2210` | `0.8955` *(t50W `2.07`, SL `283.0`)* | `0.9330` *(t50W `2.87`, SL `284.9`)* | `0.9231` *(t50W `2.33`, SL `284.0`)* | `0.9008` *(t50W `2.53`, SL `282.2`)* | `0.9025` *(t50W `1.27`, SL `283.1`)* | **`0.9603`** / `0.9895` *(t50W `3.07`, SL `283.6`)* | **`+0.0273`**, `p=0.0035`, `13/0/2` |
 | **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.9414` | `0.0419` | `+0.2802` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9525` | `0.9542` | **`0.9855`** / `0.9974` *(t50W `2.93`, SL `278.1`)* | **`+0.0154`**, `p=0.0026`, `11/4/0` |
 | **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.9414` | `0.0415` | `+0.2810` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9542` | **`0.9854`** / `1.0000` *(t50W `2.73`, SL `279.2`)* | **`+0.0154`**, `p=0.0104`, `10/3/2` |
-| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.9414` | `0.0416` | `+0.3575` *(inflated by 15-ep JEPA cut)* | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9531` | **`0.9850`** / `1.0000` *(t50W `2.93`, SL `278.8`)* | **`+0.0150`**, `p=0.0058`, `11/3/1` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched**)* | `0.9414` | `0.0416` | `+0.3575` *(inflated by 15-ep JEPA cut)* | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9531` | **`0.9850`** / `1.0000` *(t50W `2.93`, SL `278.8`)* | **`+0.0150`**, `p=0.0058`, `11/3/1` |
+| **v25 / PR #69 (`9d3a54e`)** *(Locked Capped, **Matched 35/30 ep** — VERIFIED)* | `0.9414` | `0.0414` *(`0.5171`)* | **`+0.1374`** | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9526` | `0.9508` | **`0.9846`** / `0.9974` *(t50W `2.60`, SL `277.7`)* | **`+0.0145`**, `p=0.0186`, `9/4/2` |
+| **v25 / PR #69 (`9d3a54e`)** *(Uncapped `--disable-causal-caps`, **Matched 35/30 ep** — VERIFIED)* | `0.9190` | `0.0445` *(`0.5077`)* | **`+0.1369`** | `0.9309` | `0.9561` *(t50W `3.67`, SL `279.7`)* | `0.9488` | `0.9387` | `0.9335` | **`0.9800`** / `0.9974` *(t50W `2.80`, SL `278.8`)* | **`+0.0239`**, `p=0.0029`, `14/0/1` |
 
 ---
 
@@ -65,7 +130,7 @@ Before launching the full 15-seed Canonical Dual-T4 trajectory, PR #47 (`fba323c
 
 ---
 
-## 3. Complete Canonical 15-Seed Dual-T4 Trajectory (v1–v24)
+## 3. Complete Canonical 15-Seed Dual-T4 Trajectory (v1–v25 / PR #69)
 
 Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` | $U_0$ ECE `<= 0.05` | AUSSC J@50 `>= 0.90` | Runtime `<= 1200s`.
 
@@ -92,10 +157,12 @@ Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` 
 | **v22** | `60a7b73` | #65 | **`0.9114`** | **`0.7002`** | **`0.0544`** | **`0.0521`** | `0.8739` | **`1108.68s`** | 4/6 (**$U_0$ ECE `0.0521` ALL-TIME BEST**: T2D `0.0366`, AD-NS `0.0676` **BEST**; AD-NS runtime `933.78s` **BEST**; T2D Cov `0.9543`, AD-NS `0.9114`; RMSE T2D `0.0674`, AD-NS `0.0414`; AUSSC T2D `0.7843`, AD-NS `0.9635`) |
 | **v23** | `da94e02` | #66 | **`0.9257`** | **`0.7002`** | **`0.0542`** | `0.0684` | **`0.8945`** | **`1154.62s`** | 4/6 (**Cov `0.9257` ALL-TIME BEST**: T2D `0.9543`, AD-NS `0.9257`; **AD-NS RMSE `0.0411` BEST**; **AUSSC `0.8945` POST-v10 BEST**: T2D `0.8022`, AD-NS `0.9868`; runtime T2D `1323.80s`, AD-NS `985.45s`; $U_0$ ECE regressed T2D `0.0550`, AD-NS `0.0817`) |
 | **v24** | `e005cd7` | #67 | **`0.9143`** | **`0.7002`** | **`0.0544`** | `0.0575` | `0.8889` | **`1110.50s`** | 4/6 (Cov T2D `0.9543`, AD-NS `0.9143`; RMSE T2D `0.0673`, AD-NS `0.0416`; runtime `-44.12s` vs v23: T2D `1266.52s`, AD-NS `954.47s`; $U_0$ ECE `-0.0109` vs v23: T2D `0.0439`, AD-NS `0.0711`; AUSSC T2D `0.7927`, AD-NS `0.9850`) |
+| **v25 (Capped, Matched 35/30 ep)** | `9d3a54e` | #69 | **`0.9171`** | **`0.7002`** | **`0.0544`** | `0.0691` | `0.8924` | **`1114.92s`** | **4/6 VERIFIED (2027-01-01)**: Matched 35/30 baseline epochs; **CEFW Standalone `936.24s`** (`~15.6 min`: T2D `1056.54s` / `1258.52s`, AD-NS `815.94s` / `971.32s`); mean `delta_nrmse 0.4674` (T2D `0.4176`, AD-NS `0.5171`); $U_0$ ECE raw mean `0.0515` (T2D `0.0375` cal / `0.0357` raw; AD-NS `0.1007` cal / `0.0673` raw — PR #68 `loto_t_nn_min=0.5` over-sharpened AD-NS); AUSSC T2D `0.8003`, AD-NS `0.9846` |
+| **v25 (Uncapped `--disable-causal-caps`, Matched 35/30 ep)** | `9d3a54e` | #69 | **`0.9257`** | `0.6905` | **`0.0706`** | `0.0741` | **`0.9110`** | **`1112.39s`** | **4/6 VERIFIED (2027-01-01)**: Uncapped ablation confirms acquisition lead is not a cap artifact (**AUSSC `0.9110` PASS**: T2D `0.8420`, AD-NS `0.9800`; `13/15` T2D wins `p=2.06e-4`, `14/15` AD-NS wins `p=0.0029`); **CEFW Standalone `939.78s`** (T2D `1063.81s` / `1258.59s`, AD-NS `815.75s` / `966.19s`); mean `delta_nrmse 0.5704` (T2D `0.6331`, AD-NS `0.5077`); $U_0$ ECE raw mean `0.0540` (T2D `0.0389` / `0.0372`, AD-NS `0.1094` / `0.0708`) |
 
 ---
 
-## 4. Architectural Evolution & ML/Statistical Rationale (PR #43–#68 / v1–v25)
+## 4. Architectural Evolution & ML/Statistical Rationale (PR #43–#69 / v1–v25)
 
 ### 4.1 Base Scorer Evolution (`0.6568 -> 0.7002` PASS, Locked at v15)
 - **HGT $\to$ Feature-Skip HGT Ensemble (v4–v8, PR #48–#51)**: Added AUC-pair loss, feature dropout, EMA, and 3-member bootstrap ensembles to stabilize ranking on sparse disease graphs (`0.6553 -> 0.6807`).
@@ -114,16 +181,17 @@ Targets: Coverage `>= 0.90` | Val AUROC `>= 0.70` | $\Delta\eta$ RMSE `<= 0.08` 
 - **v24 Prior-Preserving Attempt (`0.0684 -> 0.0575`) & Root-Cause Audit**:
   1. **Centered Non-Null Logit Variance Regularization** (`nonnull_logit_l2: 0.02`, `nonnull_logit_l2_centered: true`) improved over v23 (`0.0684 -> 0.0575`), but still **regressed vs v22 (`0.0521 -> 0.0575`)** by compressing logit spread on BOTH diseases: `obs_val raw_ece` worsened `0.0659 -> 0.0770` (T2D) and `0.0834 -> 0.0970` (AD-NS), and `u0_all raw_ece` worsened `0.0357 -> 0.0430` (T2D) and `0.0673 -> 0.0702` (AD-NS).
   2. **Why $T_{\text{nn}}$ was pinned at `1.000` on ALL 15 AD-NS seeds in BOTH v22 and v24**: On AD-NS, `nonnull_auc = 0.811` is high, and `mean_pred_pmax = 0.5979 < acc_3c = 0.6393` (`u0_all_raw`) and `0.5552 < 0.5601` (`obs_val_raw`) — the non-null head is **underconfident**, not overconfident. Hardcoding `t_nn_bounds = (1.0, 4.0)` in `fit_decoupled_loto_calibration` made it mathematically impossible for LOTO temperature scaling to sharpen ($T_{\text{nn}} < 1.0$) underconfident AD-NS predictions.
-- **v25 Solution (Zero-Leakage Centered LOTO Sharpening)**:
+- **v25 Solution & Verified Dual-T4 Audit (`main@9d3a54e`, PR #68–#69)**:
   1. Restores v22's `0.0521` raw model foundation by setting `nonnull_logit_l2: 0.0` and `nonnull_logit_l2_centered: false` (keeping `nonnull_s_dropout: 0.0`, `outcome_label_smoothing: 0.02`, and `loto_decoupled_center_temp: true`).
-  2. Adds opt-in `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) and a third L-BFGS-B sharpening start (`log(0.75)`) in `fit_decoupled_loto_calibration` when `t_nn_lo < 1.0`, unlocking centered sharpening ($T_{\text{nn}} < 1.0$) on underconfident AD-NS while preserving softening ($T_{\text{nn}} > 1.0$) on T2D — strictly fit on $G_0$ LOTO OOF logits and protected by median fold aggregation, EB shrinkage, and the OOF non-degradation gate.
+  2. Adds opt-in `loto_t_nn_min: 0.5` (matching `t_sign_bounds = (0.5, 4.0)`) and a third L-BFGS-B sharpening start (`log(0.75)`) in `fit_decoupled_loto_calibration` when `t_nn_lo < 1.0`, strictly fit on $G_0$ LOTO OOF logits and protected by median fold aggregation, EB shrinkage, and the OOF non-degradation gate.
+  3. **Verified Outcome (`main@9d3a54e`, 2027-01-01)**: On T2D, $U_0$ ECE $T_{\text{out}}$ improved to **`0.0375`** (`raw 0.0357`; uncapped `0.0389` / `raw 0.0372`). On AD-NS, however, `loto_t_nn_min=0.5` **over-sharpened** held-out $U_0$ predictions, raising $U_0$ ECE $T_{\text{out}}$ to **`0.1007`** vs. **`0.0673` raw** (uncapped `0.1094` vs. `0.0708` raw), yielding a cross-disease mean of `0.0691` (`raw mean 0.0515`). In accordance with the evaluation-integrity policy halting iterative T2D/AD-NS hyperparameter tuning, this calibration behavior is documented honestly without further benchmark-driven tuning.
 
-### 4.4 Active Acquisition (E-CSC) Evolution (`AUSSC 0.8174 -> 0.8945` $\to$ v25)
+### 4.4 Active Acquisition (E-CSC) Evolution (`AUSSC 0.8174 -> 0.8924` Capped / `0.9110` Uncapped)
 - **Analytical E-CSC + Conformal Margin + `tau_cal` (PR #47–#48, v14–v17)**: Replaced heuristic entropy/BALD with closed-form Expected Conformal-Shortlist Crossing (`score_ecsc_queries`), posterior Top-$K$ threshold rollout (`use_tau_cal: true`), and conformal ambiguity margin reduction (`include_margin: true`). Explored Top-$K$ membership variance reduction (v16) and LUCB boundary balance (v17).
 - **Posterior Shortlist Agreement & Misclassification Focus (v19–v21, PR #62–#64)**: Introduced posterior shortlist agreement (`shortlist_agree_weight`), weighting edges by alignment with posterior Top-$K$ membership `(2 * p_in_post - 1) * E[Delta I]`, and focused budget on likely misclassified genes (`shortlist_agree_misclass_focus: true`), lifting AUSSC to `0.8909` (v21).
 - **v22 Over-Concentration Diagnosis (`0.8909 -> 0.8739`)**: Setting `shortlist_agree_only: true` with `temperature: 0.10` and `diversity_rho: 0.90` over-concentrated queries on a narrow set of genes and dropped margin/crossing fallback terms.
 - **v23 Posterior-$\tau$ Anchoring (`0.8739 -> 0.8945` NEW POST-v10 BEST)**: Restored the v21 foundation (`shortlist_agree_only: false`, `include_margin: true`) and anchored agreement crossings to `tau_agree = 0.5 * (tau_k + mu_tau_post)` (`shortlist_agree_post_tau: true`) with sharper misclassification weighting (`0.10 + 0.90 * |p_in_post - I_curr|`), lifting AUSSC by `+0.0206` to **`0.8945`** (T2D `0.8022`, AD-NS `0.9868`).
-- **v24 Audit (`0.8945 -> 0.8889`) & v25 Monotonic Diversity Continuation**: Increasing `canonical_diversity_rho: 0.68 -> 0.75`, `alpha: 0.5 -> 0.75`, `weight: 4.0 -> 5.0`, and `temperature: 0.20 -> 0.18` in v24 regressed AUSSC to `0.8889` (T2D `0.7927`, AD-NS `0.9850`). Across v22 $\to$ v24 $\to$ v21 $\to$ v23, AUSSC improved monotonically as `canonical_diversity_rho` decreased (`0.90 -> 0.75 -> 0.70 -> 0.68` yielding `0.8739 -> 0.8889 -> 0.8909 -> 0.8945`), spreading queries across more distinct boundary genes rather than over-concentrating on a few genes. v25 restores v23's exact `0.8945` core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) and continues the monotonic curve to `canonical_diversity_rho: 0.55` and `canonical_temperature: 0.22`.
+- **v24 Audit (`0.8945 -> 0.8889`) & v25 Verified Outcome (`main@9d3a54e`)**: Increasing `canonical_diversity_rho: 0.68 -> 0.75`, `alpha: 0.5 -> 0.75`, `weight: 4.0 -> 5.0`, and `temperature: 0.20 -> 0.18` in v24 regressed AUSSC to `0.8889` (T2D `0.7927`, AD-NS `0.9850`). v25 restored v23's exact core (`canonical_shortlist_agree_post_tau_alpha: 0.5`, `canonical_shortlist_agree_weight: 4.0`) with `canonical_diversity_rho: 0.55` and `canonical_temperature: 0.22`. On the verified `main@9d3a54e` Dual-T4 runs (matched 35/30 baseline epochs), CEFW achieved **`0.8924`** cross-disease AUSSC in the locked capped regime (T2D `0.8003`, `14W / 0T / 1L` vs. Entropy `p=2.63e-5`; AD-NS `0.9846`, `9W / 4T / 2L` vs. Entropy `p=0.0186`) and **`0.9110` PASS** in the `--disable-causal-caps` uncapped ablation (T2D `0.8420`, `13W / 0T / 2L` `p=2.06e-4`; AD-NS `0.9800`, `14W / 0T / 1L` `p=0.0029`).
 
 ### 4.5 Conformal Prediction & PAC Guarantees (`0.8457 -> 0.9257` ALL-TIME BEST PASS)
 - **ESS-Aware & Per-Stratum PAC Mondrian Conformal Coverage (PR #45, #50, #51, #55, #57)**: Replaced unweighted split conformal quantiles with Mondrian TV-aware density-ratio calibration (`use_mondrian_tv: true`, `adaptive_density_ratio: true`, `tv_gamma: 0.80`) and tightened finite-sample PAC bounds (`pac_delta: 0.012`), lifting worst-case cross-disease coverage from `0.8457` (v1) to **`0.9257` ALL-TIME BEST PASS** (v23: T2D `0.9543`, AD-NS `0.9257`). Locked since v15.
@@ -144,5 +212,5 @@ Every model, calibration, and acquisition step enforces **100% zero data leakage
 
 - **Multi-GPU Seed Parallelism (`--num-gpus 2`)**: All 12 canonical/benchmark runners shard seeds across dual T4 GPUs using deterministic `spawn` workers (`seed_worker_rng`, `PYTHONHASHSEED=0`, `torch.use_deterministic_algorithms(True, warn_only=True)`).
 - **Vectorized `torch.func.vmap` Training & LOTO**: Both the 5-member serving ensemble (`train_cefw_ensemble`) and per-fold LOTO ensembles (`_train_loto_fold_ensemble_vmap`) stack member parameters and execute forward/backward passes in a single `vmap(..., randomness="different")` call with FP32-safe losses (`_nonnull_logit_l2_penalty`, `beta_nll_loss`, `compute_vicreg_reg`) and AMP autocast.
-- **Runtime Budget Control & Standalone CEFW Accounting**: Combining `vmap` LOTO with calibrated epoch budgets (`world_model.epochs: 30`, `ens_epochs: 50`, `loto_epochs: 20`) reduced total Dual-T4 runtime substantially; PR #65's subsequent baseline trims (`jepa_baseline.epochs: 15`, `go_cbed_baseline.epochs: 15`) have been **reverted** to matched budgets (`35` / `30`) in the Peer-Review Remediation PR, with `timing_breakdown.cefw_standalone_elapsed_sec` now separating standalone CEFW runtime from the combined 10-policy runtime (`elapsed_sec`).
+- **Runtime Budget Control & Standalone CEFW Accounting (Verified `main@9d3a54e`)**: Combining `vmap` LOTO with calibrated epoch budgets (`world_model.epochs: 30`, `ens_epochs: 50`, `loto_epochs: 20`) reduced total Dual-T4 runtime substantially; PR #65's subsequent baseline trims (`jepa_baseline.epochs: 15`, `go_cbed_baseline.epochs: 15`) were **reverted** to matched budgets (`35` / `30`) in PR #69 (`main@9d3a54e`), with `timing_breakdown.cefw_standalone_elapsed_sec` separating standalone CEFW runtime from the combined 10-policy runtime (`elapsed_sec`). Verified Dual-T4 runtimes remain under `1200s` even with restored 35/30 baseline budgets: **`1114.92s`** total / **`936.24s` CEFW standalone** (`~15.6 min`, `83.95%` T2D / `84.00%` AD-NS) for the locked capped run, and **`1112.39s`** total / **`939.78s` CEFW standalone** for the uncapped ablation.
 - **Automated CI & Kaggle Benchmarking (PR #43–#44)**: GitHub Actions runs syntax, full unit/integration tests, and `-O` leakage guards on every PR, and automatically triggers the Kaggle Dual-T4 15-seed T2D and AD-NS benchmark notebooks after `main` CI succeeds.
