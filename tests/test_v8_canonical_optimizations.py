@@ -453,4 +453,4 @@ def test_feature_skip_hgt_parity_weighted_ensemble_and_v8_yaml_contract():
     assert ycfg["world_model"]["weighted_ensemble_members"] is True
     assert ycfg["conformal"]["alpha"] == pytest.approx(0.10)
     assert ycfg["conformal"]["use_mondrian_tv"] is True
-    assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.015)
+    assert ycfg["conformal"]["pac_delta"] == pytest.approx(0.012)

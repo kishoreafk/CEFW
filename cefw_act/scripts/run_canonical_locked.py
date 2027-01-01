@@ -362,11 +362,14 @@ def run_locked_episode(
             )
         elif policy_name == "cefw_canonical":
             # SINGLE UNIFIED CANONICAL VARIANT across BOTH T2D and AD:
-            # M=5 beta-NLL + E-CSC (no discrete margin) + LOTO T_out + rem_var_only (notau) + rho=0.5
+            # M=5 beta-NLL + E-CSC (tau_cal + conformal margin) + LOTO T_out + rem_var_only + rho=0.5
+            canon_use_tau_cal = bool(cfg["acquisition"].get("canonical_use_tau_cal", True))
+            canon_include_margin = bool(cfg["acquisition"].get("canonical_include_margin", True))
             sc, _ = score_ecsc_queries(
                 ens_wm, ego_wm, queries, oracle.cand_genes, cand_logits,
                 snap.q_per_node, stability_top_k=stab_k, device=device, fallback_sigma=delta_res_std,
-                include_margin=False, use_tau_cal=False, use_rem_var_only=True, outcome_temp=t_out_loto,
+                include_margin=canon_include_margin, use_tau_cal=canon_use_tau_cal,
+                use_rem_var_only=True, outcome_temp=t_out_loto,
                 tau_seed=derive_seed(seed, policy_name, t),
                 outcome_logit_bias=outcome_logit_bias,
             )
@@ -603,6 +606,7 @@ def _worker_canonical_seed(
     decoupled_nonnull = bool(cfg["world_model"].get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(cfg["world_model"].get("nonnull_head_tissue_free", False))
     nonnull_zv_drop = float(cfg["world_model"].get("nonnull_zv_dropout", 0.0))
+    nonnull_intrinsic = bool(cfg["world_model"].get("nonnull_intrinsic_only", False))
 
     det_wm = CEFWWorldModel(
         ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
@@ -612,6 +616,7 @@ def _worker_canonical_seed(
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
         nonnull_zv_dropout=nonnull_zv_drop,
+        nonnull_intrinsic_only=nonnull_intrinsic,
     )
     det_wm, det_val = train_cefw_world_model(
         det_wm, tr_wm, va_sel_wm, cfg["world_model"], device, cal_data=va_cal_wm,
@@ -624,6 +629,7 @@ def _worker_canonical_seed(
         decoupled_nonnull_outcome_head=decoupled_nonnull,
         nonnull_head_tissue_free=nonnull_tissue_free,
         nonnull_zv_dropout=nonnull_zv_drop,
+        nonnull_intrinsic_only=nonnull_intrinsic,
     )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,

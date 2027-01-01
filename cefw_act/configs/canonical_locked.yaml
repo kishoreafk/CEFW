@@ -46,11 +46,11 @@ base_scorer:
   val_auroc_weighted_ensemble: true
   use_sign_mlp_ensemble: true
   sign_mlp_num_members: 3
-  sign_mlp_epochs: 40
+  sign_mlp_epochs: 35
   sign_mlp_lr: 0.002
   sign_mlp_weight_decay: 0.05
   sign_mlp_dropout: 0.35
-  sign_mlp_causal_logit_cap: 0.75
+  sign_mlp_causal_logit_cap: 1.10
   use_gbdt_sign_scorer: false
   use_smooth_linear_sign_scorer: false
   use_structural_gbdt_scorer: true
@@ -62,18 +62,18 @@ world_model:
   hidden_dim: 128
   lr: 0.0025
   weight_decay: 0.001
-  epochs: 45
+  epochs: 40
   ens_epochs: 60
   ens_batch_size: 384
   ens_eval_every: 5
   ens_early_stopping_patience: 15
-  loto_epochs: 25
+  loto_epochs: 20
   loto_class_prior_bias: true
   loto_tissue_balanced: true
   loto_bias_l2: 0.01
   loto_tissue_variance_shrinkage: true
-  loto_nonnull_brier_weight: 1.5
-  loto_nonnull_ece_weight: 1.0
+  loto_nonnull_brier_weight: 1.0
+  loto_nonnull_ece_weight: 0.75
   loto_group_dro_eta: 2.0
   batch_size: 256
   beta_nll: 0.3
@@ -86,7 +86,8 @@ world_model:
   use_cosine_outcome_head: true
   decoupled_nonnull_outcome_head: true
   nonnull_head_tissue_free: false
-  nonnull_zv_dropout: 0.25
+  nonnull_intrinsic_only: true
+  nonnull_zv_dropout: 0.15
   vrex_outcome_weight: 2.5
   tissue_balanced_outcome_ce: false
   tissue_cal_reg_weight: 0.0
@@ -123,7 +124,7 @@ conformal:
   use_mondrian_tv: true
   mvcp_eta: 0.08
   adaptive_density_ratio: true
-  pac_delta: 0.015
+  pac_delta: 0.012
   top_k_pool: 400
 
 acquisition:
@@ -132,3 +133,5 @@ acquisition:
   eps_greedy: 0.05
   temperature: 0.5
   stability_top_k: 50
+  canonical_use_tau_cal: true
+  canonical_include_margin: true

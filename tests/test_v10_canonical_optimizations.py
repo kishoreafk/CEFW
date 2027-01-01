@@ -464,6 +464,6 @@ def test_v10_canonical_locked_yaml_contract():
     assert ycfg["world_model"]["lambda_delta"] == pytest.approx(8.0)
     assert ycfg["world_model"]["ens_epochs"] == 60
     assert ycfg["world_model"]["ens_early_stopping_patience"] == 15
-    assert ycfg["world_model"]["loto_epochs"] == 25
-    assert ycfg["world_model"]["epochs"] == 45
+    assert ycfg["world_model"]["loto_epochs"] == 20
+    assert ycfg["world_model"]["epochs"] == 40
     assert ycfg["jepa_baseline"]["epochs"] == 25

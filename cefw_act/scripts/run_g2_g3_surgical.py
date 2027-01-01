@@ -734,7 +734,19 @@ def _run_surgical_seed(
         include_masked16_diag=True,
     )
     # Main M=5 beta-NLL probabilistic ensemble (identical setup to v4!)
-    ens_wm = CEFWProbabilisticEnsemble(ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4)
+    wm_cfg = cfg["world_model"]
+    ens_wm = CEFWProbabilisticEnsemble(
+        ego_dim=ego_0.ego_dim, num_members=5, embed_dim=64, hidden_dim=128, num_rel_types=4,
+        use_cosine_outcome_head=bool(wm_cfg.get("use_cosine_outcome_head", False)),
+        wide_delta_head=bool(wm_cfg.get("wide_delta_head", False)),
+        delta_raw_feature_skip=bool(wm_cfg.get("delta_raw_feature_skip", False)),
+        outcome_zu_dropout=float(wm_cfg.get("outcome_zu_dropout", 0.0)),
+        outcome_zu_mixup_alpha=float(wm_cfg.get("outcome_zu_mixup_alpha", 0.0)),
+        decoupled_nonnull_outcome_head=bool(wm_cfg.get("decoupled_nonnull_outcome_head", False)),
+        nonnull_head_tissue_free=bool(wm_cfg.get("nonnull_head_tissue_free", False)),
+        nonnull_zv_dropout=float(wm_cfg.get("nonnull_zv_dropout", 0.0)),
+        nonnull_intrinsic_only=bool(wm_cfg.get("nonnull_intrinsic_only", False)),
+    )
     ens_wm, ens_val = train_cefw_ensemble(
         ens_wm, tr_data, va_sel_data, cfg["world_model"], device,
         base_seed=seed, beta_nll=beta_nll, cal_data=va_cal_data,

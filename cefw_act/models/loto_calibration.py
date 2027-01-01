@@ -1220,6 +1220,7 @@ def fit_loto_ensemble_outcome_temp(
     decoupled_nonnull = bool(wm_cfg.get("decoupled_nonnull_outcome_head", False))
     nonnull_tissue_free = bool(wm_cfg.get("nonnull_head_tissue_free", False))
     nonnull_zv_drop = float(wm_cfg.get("nonnull_zv_dropout", 0.0))
+    nonnull_intrinsic = bool(wm_cfg.get("nonnull_intrinsic_only", False))
 
     for fi in range(n_obs_t):
         t_hold = t_lo + fi
@@ -1266,6 +1267,7 @@ def fit_loto_ensemble_outcome_temp(
             decoupled_nonnull_outcome_head=decoupled_nonnull,
             nonnull_head_tissue_free=nonnull_tissue_free,
             nonnull_zv_dropout=nonnull_zv_drop,
+            nonnull_intrinsic_only=nonnull_intrinsic,
         )
         obs_r, obs_a = compute_train_data_support(
             fold_train,
