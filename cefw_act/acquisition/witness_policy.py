@@ -690,6 +690,7 @@ def score_ecsc_queries(
     shortlist_agree_misclass_focus: bool = False,
     shortlist_agree_only: bool = False,
     shortlist_agree_post_tau: bool = False,
+    shortlist_agree_post_tau_alpha: float = 0.5,
 ) -> Tuple[np.ndarray, Dict[str, np.ndarray]]:
     """Analytical Expected Conformal-Shortlist Crossing (E-CSC) acquisition utility.
 
@@ -1003,7 +1004,12 @@ def score_ecsc_queries(
                 d_gene = ((eta_v >= tau_k).float() - p_in_post).abs()
                 ecsc = ecsc + eff_post_disc_w * d_gene * (exp_abs_shift / max(sigma_ref, 1e-4))
             if eff_agree_w > 0.0:
-                tau_agree = 0.5 * (tau_k + mu_tau_post) if shortlist_agree_post_tau else tau_k
+                alpha_tau = float(np.clip(shortlist_agree_post_tau_alpha, 0.0, 1.0))
+                tau_agree = (
+                    (1.0 - alpha_tau) * tau_k + alpha_tau * mu_tau_post
+                    if shortlist_agree_post_tau
+                    else tau_k
+                )
                 exp_di = torch.zeros(m, device=device, dtype=torch.float32)
                 for k_idx in (0, 1, 2):
                     sig_0 = torch.sqrt(pred_sigma_t[:, k_idx].clamp(min=0.05).pow(2) + sigma_floor * sigma_floor)

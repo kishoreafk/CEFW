@@ -370,7 +370,7 @@ def test_pac_delta_0025_tightens_coverage_and_v6_yaml_contract():
     assert cfg["world_model"]["beta_nll"] == pytest.approx(0.3)
     assert cfg["world_model"]["faithful_heteroscedastic"] is True
     assert cfg["world_model"]["calibrate_delta_scale"] is True
-    assert cfg["world_model"]["outcome_label_smoothing"] == pytest.approx(0.05)  # v23 increased 0.02 -> 0.05
+    assert cfg["world_model"]["outcome_label_smoothing"] == pytest.approx(0.02)  # v24 restored 0.05 -> 0.02
     assert cfg["world_model"]["tissue_context_dropout"] == pytest.approx(0.0)
     assert cfg["world_model"]["loto_nonnull_brier_weight"] > 0.0
     assert cfg["world_model"]["ens_epochs"] >= 50

@@ -660,8 +660,8 @@ def test_v23_canonical_locked_yaml_and_wiring():
     assert wm["epochs"] == 30
     assert wm["ens_epochs"] == 50
     assert wm["loto_epochs"] == 20
-    assert wm["outcome_label_smoothing"] == pytest.approx(0.05)
-    assert wm["nonnull_s_dropout"] == pytest.approx(0.30)
+    assert wm["outcome_label_smoothing"] == pytest.approx(0.02)  # v24 restored 0.05 -> 0.02
+    assert wm["nonnull_s_dropout"] == pytest.approx(0.0)  # v24 reverted 0.30 -> 0.0
     assert wm["nonnull_logit_l2"] == pytest.approx(0.02)
     assert wm["outcome_unweighted_ce"] is True
     assert wm["nonnull_tissue_moment_weight"] == pytest.approx(2.0)
@@ -681,9 +681,9 @@ def test_v23_canonical_locked_yaml_and_wiring():
     assert acq["canonical_shortlist_agree_misclass_focus"] is True
     assert acq["canonical_use_tau_cal"] is True
     assert acq["canonical_shortlist_agree_post_tau"] is True
-    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(4.0)
-    assert acq["canonical_temperature"] == pytest.approx(0.20)
-    assert acq["canonical_diversity_rho"] == pytest.approx(0.68)
+    assert acq["canonical_shortlist_agree_weight"] == pytest.approx(5.0)  # v24 increased 4.0 -> 5.0
+    assert acq["canonical_temperature"] == pytest.approx(0.18)  # v24 sharpened 0.20 -> 0.18
+    assert acq["canonical_diversity_rho"] == pytest.approx(0.75)  # v24 adjusted 0.68 -> 0.75
 
     # Runner wiring strictly inside cefw_canonical + world model constructors
     ep_src = inspect.getsource(rcl.run_locked_episode)
