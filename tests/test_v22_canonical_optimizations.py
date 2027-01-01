@@ -460,8 +460,8 @@ def test_v22_canonical_locked_yaml_and_preservation():
     assert ycfg["calibration"]["loto_decoupled_calibration"] is True
 
     # Target 3: non-canonical baseline epoch trims
-    assert ycfg["jepa_baseline"]["epochs"] == 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30
 
     # Target 2: acquisition settings
     acq = ycfg["acquisition"]

@@ -119,12 +119,12 @@ jepa_baseline:
   hidden_dim: 128
   lr: 0.002
   ema_momentum: 0.996
-  epochs: 15
+  epochs: 35
   batch_size: 256
 
 go_cbed_baseline:
   lr: 0.003
-  epochs: 15
+  epochs: 30
   beta_kl: 0.05
 
 conformal:

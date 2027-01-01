@@ -387,8 +387,8 @@ def test_v24_canonical_locked_yaml_and_wiring():
     assert conf["use_mondrian_tv"] is True
     assert conf["pac_delta"] == pytest.approx(0.012)
 
-    assert ycfg["jepa_baseline"]["epochs"] == 15
-    assert ycfg["go_cbed_baseline"]["epochs"] == 15
+    assert ycfg["jepa_baseline"]["epochs"] == 35
+    assert ycfg["go_cbed_baseline"]["epochs"] == 30
 
     # Target 1: v24 world_model settings + preserved v22 settings
     wm = ycfg["world_model"]

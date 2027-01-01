@@ -1,5 +1,7 @@
 # CEFW — Causal Edit-Flow World Model
 
+> **Evaluation Integrity Notice**: **Iterative T2D/AD-NS hyperparameter tuning has been halted** to prevent adaptive meta-overfitting on the locked benchmark datasets. Active work on this repository is now strictly focused on **peer-review evaluation integrity**: matched neural baseline epoch budgets, scale-normalized counterfactual error diagnostics (`delta_nrmse`), uncapped vs. capped ablations (`--disable-causal-caps`), standalone CEFW runtime accounting, and full 6-policy reporting.
+
 **CEFW** (*Causal Edit-Flow World Model*) is a zero-leakage active experimental design and counterfactual world-modeling framework for cross-disease CRISPR/perturbation target prioritization, evaluated on locked 15-seed **Type 2 Diabetes (T2D)** and **Alzheimer's Disease / Neurodegeneration (AD-NS)** benchmarks.
 
 Given an observed multi-tissue biological graph $G_0$ (PrimeKG + GTEx/eQTL/Open Targets overlays), CEFW:
@@ -9,24 +11,51 @@ Given an observed multi-tissue biological graph $G_0$ (PrimeKG + GTEx/eQTL/Open 
 
 ---
 
-## Live Canonical 15-Seed Dual-T4 Dashboard
+## Verified 15-Seed Dual-T4 Full 6-Policy Comparison
 
-> **Current Status**: **4 / 6 PASS** verified on Kaggle Dual-T4 (`v24`, commit `e005cd7`, PR #67). **v25** (this branch) targets **6 / 6 PASS** by (1) reverting `nonnull_logit_l2` (`0.02 -> 0.0`) to restore v22's `0.0521` raw model foundation and unlocking **centered LOTO sharpening (`loto_t_nn_min: 0.5`)** for underconfident AD-NS predictions (previously pinned at `T_nn = 1.000` on all 15 seeds), and (2) restoring v23's `0.8945` posterior-$\tau$ E-CSC core (`alpha=0.5, weight=4.0`) while continuing the monotonic diversity/temperature sweet spot (`canonical_diversity_rho: 0.55`, `canonical_temperature: 0.22`).
+All numbers below are verified 15-seed Dual-T4 runs comparing all 6 main policies (`Random`, `Entropy`, `BALD`, `GO-CBED`, `EMA-JEPA`, `CEFW`) under identical frozen scorers and RNG-seeded splits. `t50W` is cumulative Top-50 flip witnesses at round 5, `SL Size` is mean conformal shortlist size, and `ΔR@10` is `ens_recall_at_10 − jepa_recall_at_10`.
 
-| Metric | Target | v1 Baseline (`e6c5393`) | v24 Verified (`e005cd7`) | All-Time Best (Version) | Remaining Gap | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Conformal Coverage** (`min(T2D, AD-NS)`) | `>= 0.90` | `0.8457` | **`0.9143`** *(T2D `0.9543`, AD-NS `0.9143`)* | **`0.9257`** *(v23)* | `0.0000` *(+0.0143 margin)* | **PASS** |
-| **Base Scorer Val AUROC** (`mean`) | `>= 0.70` | `0.6568` | **`0.7002`** *(T2D `0.7400`, AD-NS `0.6603`)* | `0.7040` *(v10)* / `0.7002` *(locked v15+)* | `0.0000` *(+0.0002 margin)* | **PASS** |
-| **World-Model $\Delta\eta$ RMSE** (`mean`) | `<= 0.08` | `0.1489` | **`0.0544`** *(T2D `0.0673`, AD-NS `0.0416`)* | `0.0541` *(v17/v18)* | `0.0000` *(-0.0256 margin)* | **PASS** |
-| **Dual-T4 Mean Runtime** (`mean`) | `<= 1200s` | *CPU* (`891.13s` v4) | **`1110.50s`** *(T2D `1266.52s`, AD-NS `954.47s`)* | `1108.68s` *(v22; AD-NS `933.78s`)* | `0.00s` *(-89.50s margin)* | **PASS** |
-| **Cross-Disease $U_0$ Outcome ECE** (`mean`) | `<= 0.05` | `0.0951` | `0.0575` *(T2D `0.0439`, AD-NS `0.0711`)* | **`0.0521`** *(v22: T2D `0.0366`, AD-NS `0.0676`)* | `+0.0075` *(+0.0021 vs v22 best)* | **v25 Target 1** |
-| **Canonical AUSSC J@50** (`mean`) | `>= 0.90` | `0.8174` | `0.8889` *(T2D `0.7927`, AD-NS `0.9850`)* | `0.9083` *(v8)* / **`0.8945`** *(v23 post-v10)* | `-0.0111` *(-0.0055 vs v23 best)* | **v25 Target 2** |
+### Type 2 Diabetes (T2D) — 15-Seed Dual-T4
+
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW vs. Entropy** (Mean, $p$, W/T/L) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.5567` | `0.2805` | `+0.3965` | `0.5560` *(t50W `3.07`, SL `279.5`)* | `0.5675` *(t50W `5.40`, SL `284.3`)* | `0.5556` *(t50W `3.53`, SL `278.5`)* | `0.5658` *(t50W `0.67`, SL `279.1`)* | `0.5540` *(t50W `3.93`, SL `279.9`)* | **`0.6345`** / `0.7678` *(t50W `9.93`, SL `286.3`)* | **`+0.0670`**, `p=0.0011`, `13/0/2` |
+| **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.7711` | `0.0666` | `+0.4529` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7784`** / `0.8705` *(t50W `7.00`, SL `293.8`)* | **`+0.0269`**, `p=0.027`, `10/0/5` |
+| **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.7711` | `0.0671` | `+0.4553` | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7664` | `0.7549` | **`0.7963`** / `0.8557` *(t50W `3.80`, SL `293.4`)* | **`+0.0448`**, `p=0.00011`, `14/0/1` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.7711` | `0.0673` | `+0.5436` *(inflated by 15-ep JEPA cut)* | `0.7716` | `0.7515` *(t50W `5.60`, SL `292.2`)* | `0.7616` | `0.7697` | `0.7574` | **`0.7927`** / `0.7991` *(t50W `2.13`, SL `296.7`)* | **`+0.0412`**, `p=3.1e-5`, `13/1/1` |
+
+### Alzheimer's Disease / Neurodegeneration (AD-NS) — 15-Seed Dual-T4
+
+| Milestone & Regime | Round-0 J@50 | $\Delta\eta$ RMSE | $\Delta$R@10 vs. JEPA | Random | Entropy | BALD | GO-CBED | EMA-JEPA | **CEFW (AUSSC / Final J@50)** | **CEFW vs. Entropy** (Mean, $p$, W/T/L) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **v10** *(Uncapped, `jepa/go=25/30 ep`)* | `0.8783` | `0.0788` | `+0.2210` | `0.8955` *(t50W `2.07`, SL `283.0`)* | `0.9330` *(t50W `2.87`, SL `284.9`)* | `0.9231` *(t50W `2.33`, SL `284.0`)* | `0.9008` *(t50W `2.53`, SL `282.2`)* | `0.9025` *(t50W `1.27`, SL `283.1`)* | **`0.9603`** / `0.9895` *(t50W `3.07`, SL `283.6`)* | **`+0.0273`**, `p=0.0035`, `13/0/2` |
+| **v15** *(First Capped, `jepa/go=20/20 ep`)* | `0.9414` | `0.0419` | `+0.2802` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9525` | `0.9542` | **`0.9855`** / `0.9974` *(t50W `2.93`, SL `278.1`)* | **`+0.0154`**, `p=0.0026`, `11/4/0` |
+| **v21** *(Pre-PR #65, `jepa/go=20/20 ep`)* | `0.9414` | `0.0415` | `+0.2810` | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9542` | **`0.9854`** / `1.0000` *(t50W `2.73`, SL `279.2`)* | **`+0.0154`**, `p=0.0104`, `10/3/2` |
+| **v24** *(Pre-Remediation, `jepa/go=15/15 ep` — **mismatched baseline budget**)* | `0.9414` | `0.0416` | `+0.3575` *(inflated by 15-ep JEPA cut)* | `0.9534` | `0.9701` *(t50W `3.60`, SL `279.9`)* | `0.9647` | `0.9521` | `0.9531` | **`0.9850`** / `1.0000` *(t50W `2.93`, SL `278.8`)* | **`+0.0150`**, `p=0.0058`, `11/3/1` |
+
+---
+
+## Peer-Review Audit & Remediation
+
+This repository incorporates 4 mandatory scientific-integrity remediations raised during peer review:
+
+1. **Matched Baseline Epoch Budgets & Separate Standalone CEFW Runtime**:
+   - Restored `jepa_baseline.epochs: 35` and `go_cbed_baseline.epochs: 30` in `cefw_act/configs/canonical_locked.yaml` (undoing PR #65's 15-epoch cut that dropped EMA-JEPA R@10 from `0.4649 -> 0.3833` on T2D and `0.7120 -> 0.6353` on AD-NS, artificially inflating `ΔR@10`).
+   - Added per-stage wall-clock timing inside `_worker_canonical_seed` and top-level `timing_breakdown` (`cefw_standalone_elapsed_sec`, `cefw_standalone_fraction`) so CEFW's standalone runtime is cleanly reported separately from the combined 10-policy benchmark runtime (`elapsed_sec`).
+2. **Causal-Cap Round-0 Saturation Audit, `delta_nrmse`, & `--disable-causal-caps`**:
+   - Bounding causal readouts in v15 raised Round-0 `J@50` (`0.5567 -> 0.7711` on T2D; `0.8783 -> 0.9414` on AD-NS) and shrank `std(Δη_true)`, making raw `delta_rmse` non-comparable across capped vs. uncapped scorers.
+   - Both `evaluate_cefw_world_model` and `evaluate_cefw_ensemble` now report `delta_true_std` and scale-normalized `delta_nrmse = delta_rmse / std(Δη_true)`.
+   - `run_canonical_locked.py` now provides `--disable-causal-caps` (zeroing both `structural_gbdt_causal_residual_cap` and `sign_mlp_causal_logit_cap` and logging `"causal_caps_disabled"` in output metadata) for clean capped vs. uncapped audits without editing YAML configs.
+3. **Halted Iterative T2D/AD-NS Hyperparameter Tuning**:
+   - All `base_scorer`, `world_model`, `conformal`, and `acquisition` parameters in `canonical_locked.yaml` remain locked as-is with no further tuning against T2D or AD-NS.
+4. **Full 6-Policy & Conformal Efficiency Reporting**:
+   - `run_canonical_locked.py` now attaches a top-level `"summary"` via `summarize_canonical_run` with Round-0 `J@50`, `wm_audit_summary` (`delta_nrmse`, `delta_r10_vs_jepa`), full 6-policy statistics (`AUSSC J@50`, `Final J@50`, `t50W`, `SL Size`, `mean/min coverage`), and paired `CEFW − Entropy` significance (`mean_diff`, paired `t_pvalue`, `wilcoxon_pvalue`, `wins/ties/losses`).
 
 ---
 
 ## Documentation & Evaluation Links
 
-- **Full Results & Architecture History**: [`docs/RESULTS_AND_ARCHITECTURE_HISTORY.md`](docs/RESULTS_AND_ARCHITECTURE_HISTORY.md) — complete v1–v25 metric trajectory, Stage 1 & Stage 2 verification gates, architectural rationale (PR #43–#68), zero-leakage guarantees, and Dual-T4 GPU / `vmap` engineering.
+- **Full Results & Architecture History**: [`docs/RESULTS_AND_ARCHITECTURE_HISTORY.md`](docs/RESULTS_AND_ARCHITECTURE_HISTORY.md) — full 6-policy comparisons, peer-review audit & remediation details, v1–v24 historical record, Stage 1 & Stage 2 verification gates, and zero-leakage architecture.
 - **Kaggle Dual-T4 Evaluation Notebooks**:
   - T2D 15-Seed Canonical Benchmark: [`cefw-canonical-t2d-15-seed-t4x2`](https://www.kaggle.com/code/kishore00afk/cefw-canonical-t2d-15-seed-t4x2)
   - AD-NS 15-Seed Canonical Benchmark: [`cefw-canonical-ad-ns-15-seed-t4x2`](https://www.kaggle.com/code/kishore00afk/cefw-canonical-ad-ns-15-seed-t4x2)
@@ -56,5 +85,5 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3 -O -m pytest 
 # 4. Run locked 15-seed Dual-T4 canonical benchmark (requires dataset overlays & CUDA GPUs)
 PYTHONPATH=. python3 cefw_act/scripts/run_canonical_locked.py \
   --config cefw_act/configs/canonical_locked.yaml \
-  --disease t2d --num-seeds 15 --num-gpus 2
+  --disease t2d --seeds 42,123,2026 --out-name canon_t2d.json --num-gpus 2
 ```
