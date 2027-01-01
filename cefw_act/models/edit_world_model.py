@@ -1733,9 +1733,9 @@ def evaluate_cefw_world_model(
     if np.isnan(rho):
         rho = 0.0
     delta_rmse = float(np.sqrt(np.mean((dh_np - tdelta_true) ** 2)))
+    delta_res_std = float(np.std(tdelta_true - dh_np))
     delta_true_std = float(np.std(tdelta_true))
     delta_nrmse = float(delta_rmse / max(delta_true_std, 1e-8))
-    delta_res_std = float(np.std(tdelta_true - dh_np))
 
     # Non-trivial edit-anchored DELTA retrieval Recall@10 (removes node-identity shortcut!)
     nn_mask = val_data["tr_outcome"] != 0
@@ -1784,9 +1784,9 @@ def evaluate_cefw_world_model(
         "spearman_rho": round(rho, 4),
         "spearman_rho_expected": round(rho_exp, 4),
         "delta_rmse": round(delta_rmse, 4),
+        "delta_res_std": round(delta_res_std, 4),
         "delta_true_std": round(delta_true_std, 4),
         "delta_nrmse": round(delta_nrmse, 4),
-        "delta_res_std": round(delta_res_std, 4),
         "recall_at_10": round(delta_r10, 4),
         "state_recall_at_10": round(state_r10, 4),
         "effective_rank": round(erank, 2),
@@ -3521,9 +3521,9 @@ def evaluate_cefw_ensemble(
     rho = _safe_corr(spearmanr, mu_np, tdelta_true)
     rho_exp = _safe_corr(spearmanr, exp_d, tdelta_true)
     delta_rmse = float(np.sqrt(np.mean((mu_np - tdelta_true) ** 2)))
+    delta_res_std = float(np.std(tdelta_true - mu_np))
     delta_true_std = float(np.std(tdelta_true))
     delta_nrmse = float(delta_rmse / max(delta_true_std, 1e-8))
-    delta_res_std = float(np.std(tdelta_true - mu_np))
 
     # Member-averaged delta_R@10 and eRank (using member 0 for representation geometry audit)
     m0_vm = evaluate_cefw_world_model(ensemble.members[0], val_data, device, use_amp=use_amp, val_tensors=vt)
@@ -3553,9 +3553,9 @@ def evaluate_cefw_ensemble(
         "spearman_rho": round(rho, 4),
         "spearman_rho_expected": round(rho_exp, 4),
         "delta_rmse": round(delta_rmse, 4),
+        "delta_res_std": round(delta_res_std, 4),
         "delta_true_std": round(delta_true_std, 4),
         "delta_nrmse": round(delta_nrmse, 4),
-        "delta_res_std": round(delta_res_std, 4),
         "err_sigma_pearson": round(r_tot_nn, 4),
         "err_sigma_spearman": round(rho_tot_nn, 4),
         "err_sigma_ep_pearson": round(r_ep_nn, 4),

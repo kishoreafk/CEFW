@@ -524,7 +524,6 @@ def run_locked_episode(
         "final_new_2612_hits_at_50": logs[-1]["new_2612_hits_at_50"],
         "final_clinical_hits_at_50": logs[-1]["clinical_hits_at_50"],
         "final_witness_precision": logs[-1]["witness_precision"],
-        "cum_top50_witnesses": logs[-1]["cum_top50_witnesses"],
         "final_top50_witness_precision": logs[-1]["top50_witness_precision"],
         "final_witness_recall": logs[-1]["witness_recall"],
         "min_coverage": round(float(min(cov_curve)), 4),
@@ -540,217 +539,9 @@ def run_locked_episode(
     return ep, trace
 
 
-def apply_disable_causal_caps(cfg: dict, disable_causal_caps: bool) -> dict:
-    """Override base_scorer causal caps to 0.0 when --disable-causal-caps is set."""
-    if disable_causal_caps:
-        cfg.setdefault("base_scorer", {})
-        cfg["base_scorer"]["structural_gbdt_causal_residual_cap"] = 0.0
-        cfg["base_scorer"]["sign_mlp_causal_logit_cap"] = 0.0
-    return cfg
-
-
-def aggregate_timing_breakdown(
-    per_seed: dict,
-    elapsed_sec: float,
-    num_devices_used: int = 1,
-) -> dict:
-    """Aggregate per-stage timings and compute GPU-pool-scaled standalone CEFW runtime."""
-    seed_timings = [
-        sr["timing"]
-        for sr in per_seed.values()
-        if isinstance(sr, dict) and isinstance(sr.get("timing"), dict)
-    ]
-    n_workers = max(int(num_devices_used), 1)
-    stage_keys = (
-        "base_scorer_sec",
-        "cefw_wm_sec",
-        "loto_sec",
-        "jepa_train_sec",
-        "go_cbed_train_sec",
-        "u0_audit_sec",
-        "seed_total_sec",
-    )
-    if not seed_timings:
-        return {
-            "num_seeds": 0,
-            "num_devices_used": n_workers,
-            "elapsed_sec": round(float(elapsed_sec), 2),
-            "cefw_standalone_seed_sec": 0.0,
-            "cefw_standalone_total_seed_sec": 0.0,
-            "cefw_standalone_elapsed_sec": 0.0,
-            "stage_mean_sec": {k: 0.0 for k in stage_keys},
-            "policy_episode_mean_sec": {},
-        }
-
-    stage_mean_sec = {
-        k: round(float(np.mean([float(t.get(k, 0.0)) for t in seed_timings])), 4)
-        for k in stage_keys
-    }
-    all_pols: List[str] = []
-    for t in seed_timings:
-        for p in t.get("policy_episode_sec", {}).keys():
-            if p not in all_pols:
-                all_pols.append(p)
-    policy_episode_mean_sec = {
-        p: round(
-            float(
-                np.mean(
-                    [float(t.get("policy_episode_sec", {}).get(p, 0.0)) for t in seed_timings]
-                )
-            ),
-            4,
-        )
-        for p in all_pols
-    }
-    cefw_seed_secs = [
-        float(t.get("base_scorer_sec", 0.0))
-        + float(t.get("cefw_wm_sec", 0.0))
-        + float(t.get("loto_sec", 0.0))
-        + float(t.get("policy_episode_sec", {}).get("cefw_canonical", 0.0))
-        for t in seed_timings
-    ]
-    cefw_total_seed_sec = float(np.sum(cefw_seed_secs))
-    return {
-        "num_seeds": len(seed_timings),
-        "num_devices_used": n_workers,
-        "elapsed_sec": round(float(elapsed_sec), 2),
-        "cefw_standalone_seed_sec": round(float(np.mean(cefw_seed_secs)), 4),
-        "cefw_standalone_total_seed_sec": round(cefw_total_seed_sec, 4),
-        "cefw_standalone_elapsed_sec": round(cefw_total_seed_sec / n_workers, 2),
-        "stage_mean_sec": stage_mean_sec,
-        "policy_episode_mean_sec": policy_episode_mean_sec,
-    }
-
-
-def compute_canonical_summary(per_seed: dict, policies: Sequence[str]) -> dict:
-    """Compute cross-seed Round-0 J@50, WM audit, full policy, and paired CEFW vs Entropy summary."""
-    seed_results = [sr for sr in per_seed.values() if isinstance(sr, dict)]
-    if not seed_results:
-        return {
-            "round0_jaccard50_mean": None,
-            "wm_audit_summary": {},
-            "policy_summary": {},
-            "paired_cefw_vs_entropy": {},
-        }
-
-    j50_0_vals = [float(sr["j50_0"]) for sr in seed_results if "j50_0" in sr]
-    round0_j50_mean = round(float(np.mean(j50_0_vals)), 4) if j50_0_vals else None
-
-    def _mean_opt(vals: List[float]) -> Optional[float]:
-        return round(float(np.mean(vals)), 4) if vals else None
-
-    ens_rmse_vals = []
-    ens_std_vals = []
-    ens_nrmse_vals = []
-    ens_r10_vals = []
-    jepa_r10_vals = []
-    delta_r10_vals = []
-    for sr in seed_results:
-        wm = sr.get("wm_audit", {})
-        ev = wm.get("ens_val", {})
-        jv = wm.get("jepa_val", {})
-        if "delta_rmse" in ev:
-            ens_rmse_vals.append(float(ev["delta_rmse"]))
-        if ev.get("delta_true_std") is not None:
-            ens_std_vals.append(float(ev["delta_true_std"]))
-        if ev.get("delta_nrmse") is not None:
-            ens_nrmse_vals.append(float(ev["delta_nrmse"]))
-        if "recall_at_10" in ev:
-            ens_r10_vals.append(float(ev["recall_at_10"]))
-        if "recall_at_10" in jv:
-            jepa_r10_vals.append(float(jv["recall_at_10"]))
-        if "recall_at_10" in ev and "recall_at_10" in jv:
-            delta_r10_vals.append(float(ev["recall_at_10"]) - float(jv["recall_at_10"]))
-
-    wm_audit_summary = {
-        "ens_delta_rmse": _mean_opt(ens_rmse_vals),
-        "ens_delta_true_std": _mean_opt(ens_std_vals),
-        "ens_delta_nrmse": _mean_opt(ens_nrmse_vals),
-        "ens_recall_at_10": _mean_opt(ens_r10_vals),
-        "jepa_recall_at_10": _mean_opt(jepa_r10_vals),
-        "delta_r10_vs_jepa": _mean_opt(delta_r10_vals),
-    }
-
-    policy_summary = {}
-    for pol in policies:
-        eps = [
-            sr["policies"][pol]
-            for sr in seed_results
-            if isinstance(sr.get("policies"), dict) and pol in sr["policies"]
-        ]
-        if not eps:
-            continue
-
-        def _extract_t50w(ep: dict) -> float:
-            if "cum_top50_witnesses" in ep:
-                return float(ep["cum_top50_witnesses"])
-            rounds_list = ep.get("rounds", [])
-            if rounds_list and "cum_top50_witnesses" in rounds_list[-1]:
-                return float(rounds_list[-1]["cum_top50_witnesses"])
-            return 0.0
-
-        metrics_map = {
-            "aussc_jaccard50": [float(ep["aussc_jaccard50"]) for ep in eps],
-            "final_jaccard50": [float(ep["final_jaccard50"]) for ep in eps],
-            "cum_top50_witnesses": [_extract_t50w(ep) for ep in eps],
-            "final_top50_witness_precision": [float(ep["final_top50_witness_precision"]) for ep in eps],
-            "mean_shortlist_size": [float(ep["mean_shortlist_size"]) for ep in eps],
-            "mean_coverage": [float(ep["mean_coverage"]) for ep in eps],
-            "min_coverage": [float(ep["min_coverage"]) for ep in eps],
-        }
-        pol_entry = {}
-        for m_name, vals in metrics_map.items():
-            digits = 2 if m_name in ("cum_top50_witnesses", "mean_shortlist_size") else 4
-            pol_entry[f"{m_name}_mean"] = round(float(np.mean(vals)), digits)
-            pol_entry[f"{m_name}_std"] = round(float(np.std(vals)), digits)
-        policy_summary[pol] = pol_entry
-
-    cefw_vals = []
-    ent_vals = []
-    for sr in seed_results:
-        pols_dict = sr.get("policies", {})
-        if "cefw_canonical" in pols_dict and "entropy" in pols_dict:
-            cefw_vals.append(float(pols_dict["cefw_canonical"]["aussc_jaccard50"]))
-            ent_vals.append(float(pols_dict["entropy"]["aussc_jaccard50"]))
-
-    paired_cefw_vs_entropy: Dict[str, Optional[float] | int] = {}
-    if cefw_vals:
-        cefw_arr = np.asarray(cefw_vals, dtype=np.float64)
-        ent_arr = np.asarray(ent_vals, dtype=np.float64)
-        diffs = cefw_arr - ent_arr
-        n_seeds = int(len(diffs))
-        ttest_p: Optional[float] = None
-        if n_seeds >= 2:
-            if np.allclose(diffs, 0.0, atol=1e-12):
-                ttest_p = 1.0
-            else:
-                p_val = float(ttest_rel(cefw_arr, ent_arr).pvalue)
-                ttest_p = None if np.isnan(p_val) else p_val
-        wilcoxon_p: Optional[float] = None
-        if np.any(np.abs(diffs) > 1e-12):
-            w_val = float(wilcoxon(diffs).pvalue)
-            wilcoxon_p = None if np.isnan(w_val) else w_val
-        paired_cefw_vs_entropy = {
-            "n_seeds": n_seeds,
-            "mean_diff": round(float(np.mean(diffs)), 4),
-            "ttest_p": ttest_p,
-            "wilcoxon_p": wilcoxon_p,
-            "wins": int(np.sum(diffs > 1e-12)),
-            "ties": int(np.sum(np.abs(diffs) <= 1e-12)),
-            "losses": int(np.sum(diffs < -1e-12)),
-        }
-
-    return {
-        "round0_jaccard50_mean": round0_j50_mean,
-        "wm_audit_summary": wm_audit_summary,
-        "policy_summary": policy_summary,
-        "paired_cefw_vs_entropy": paired_cefw_vs_entropy,
-    }
-
-
 def resolve_canonical_config(cfg: dict, args: argparse.Namespace) -> Tuple[dict, dict]:
     """Resolve effective canonical parameters from YAML config with explicit CLI overrides."""
-    return resolve_yaml_first_config(
+    eff, overrides = resolve_yaml_first_config(
         cfg,
         args,
         specs=[
@@ -764,6 +555,190 @@ def resolve_canonical_config(cfg: dict, args: argparse.Namespace) -> Tuple[dict,
             ("go_beta_kl", ("go_cbed_baseline", "beta_kl"), 0.05, float, "go_beta_kl"),
         ],
     )
+    if bool(getattr(args, "disable_causal_caps", False)):
+        bs = cfg.setdefault("base_scorer", {})
+        bs["structural_gbdt_causal_residual_cap"] = 0.0
+        bs["sign_mlp_causal_logit_cap"] = 0.0
+        overrides["disable_causal_caps"] = True
+        overrides["structural_gbdt_causal_residual_cap"] = 0.0
+        overrides["sign_mlp_causal_logit_cap"] = 0.0
+    return eff, overrides
+
+
+def summarize_canonical_run(
+    per_seed: Dict[str, dict],
+    policies: Sequence[str],
+    elapsed_sec: float,
+) -> dict:
+    """Aggregate per-seed metrics, 6-policy statistics, paired CEFW-Entropy tests, and timings."""
+    seed_results = list(per_seed.values())
+
+    j50_0_vals = [float(sr["j50_0"]) for sr in seed_results if "j50_0" in sr]
+    round0_mean = round(float(np.mean(j50_0_vals)), 4) if j50_0_vals else 0.0
+    round0_std = round(float(np.std(j50_0_vals)), 4) if j50_0_vals else 0.0
+
+    ens_rmses: List[float] = []
+    ens_stds: List[float] = []
+    ens_nrmses: List[float] = []
+    ens_r10s: List[float] = []
+    jepa_r10s: List[float] = []
+    for sr in seed_results:
+        wm_audit = sr.get("wm_audit", {})
+        ens_v = wm_audit.get("ens_val", {})
+        jepa_v = wm_audit.get("jepa_val", {})
+        if "delta_rmse" in ens_v:
+            rmse_val = float(ens_v["delta_rmse"])
+            ens_rmses.append(rmse_val)
+            if "delta_true_std" in ens_v:
+                std_val = float(ens_v["delta_true_std"])
+                ens_stds.append(std_val)
+                if "delta_nrmse" in ens_v:
+                    ens_nrmses.append(float(ens_v["delta_nrmse"]))
+                else:
+                    ens_nrmses.append(float(rmse_val / max(std_val, 1e-8)))
+        if "recall_at_10" in ens_v:
+            ens_r10s.append(float(ens_v["recall_at_10"]))
+        if "recall_at_10" in jepa_v:
+            jepa_r10s.append(float(jepa_v["recall_at_10"]))
+
+    mean_ens_r10 = float(np.mean(ens_r10s)) if ens_r10s else 0.0
+    mean_jepa_r10 = float(np.mean(jepa_r10s)) if jepa_r10s else 0.0
+    wm_audit_summary = {
+        "ens_delta_rmse": round(float(np.mean(ens_rmses)), 4) if ens_rmses else 0.0,
+        "ens_delta_true_std": round(float(np.mean(ens_stds)), 4) if ens_stds else 0.0,
+        "ens_delta_nrmse": round(float(np.mean(ens_nrmses)), 4) if ens_nrmses else 0.0,
+        "ens_recall_at_10": round(mean_ens_r10, 4),
+        "jepa_recall_at_10": round(mean_jepa_r10, 4),
+        "delta_r10_vs_jepa": round(mean_ens_r10 - mean_jepa_r10, 4),
+    }
+
+    policy_summary: Dict[str, dict] = {}
+    for pol in policies:
+        eps = [
+            sr["policies"][pol]
+            for sr in seed_results
+            if "policies" in sr and pol in sr["policies"]
+        ]
+        if not eps:
+            continue
+        aussc = [float(ep["aussc_jaccard50"]) for ep in eps]
+        final_j50 = [float(ep["final_jaccard50"]) for ep in eps]
+        cum_t50w = [
+            float(ep["rounds"][-1]["cum_top50_witnesses"])
+            if ep.get("rounds")
+            else float(ep.get("cum_top50_witnesses", 0.0))
+            for ep in eps
+        ]
+        t50w_prec = [float(ep["final_top50_witness_precision"]) for ep in eps]
+        sl_size = [float(ep["mean_shortlist_size"]) for ep in eps]
+        mean_cov = [float(ep["mean_coverage"]) for ep in eps]
+        min_cov = [float(ep["min_coverage"]) for ep in eps]
+        policy_summary[pol] = {
+            "aussc_jaccard50_mean": round(float(np.mean(aussc)), 4),
+            "aussc_jaccard50_std": round(float(np.std(aussc)), 4),
+            "final_jaccard50_mean": round(float(np.mean(final_j50)), 4),
+            "final_jaccard50_std": round(float(np.std(final_j50)), 4),
+            "cum_top50_witnesses_mean": round(float(np.mean(cum_t50w)), 4),
+            "cum_top50_witnesses_std": round(float(np.std(cum_t50w)), 4),
+            "final_top50_witness_precision_mean": round(float(np.mean(t50w_prec)), 4),
+            "final_top50_witness_precision_std": round(float(np.std(t50w_prec)), 4),
+            "mean_shortlist_size_mean": round(float(np.mean(sl_size)), 2),
+            "mean_shortlist_size_std": round(float(np.std(sl_size)), 2),
+            "mean_coverage_mean": round(float(np.mean(mean_cov)), 4),
+            "mean_coverage_std": round(float(np.std(mean_cov)), 4),
+            "min_coverage_mean": round(float(np.mean(min_cov)), 4),
+            "min_coverage_std": round(float(np.std(min_cov)), 4),
+        }
+
+    cefw_vals: List[float] = []
+    ent_vals: List[float] = []
+    for sr in seed_results:
+        pols = sr.get("policies", {})
+        if "cefw_canonical" in pols and "entropy" in pols:
+            cefw_vals.append(float(pols["cefw_canonical"]["aussc_jaccard50"]))
+            ent_vals.append(float(pols["entropy"]["aussc_jaccard50"]))
+    cefw_arr = np.asarray(cefw_vals, dtype=np.float64)
+    ent_arr = np.asarray(ent_vals, dtype=np.float64)
+    diffs = cefw_arr - ent_arr
+    if len(diffs) == 0:
+        paired_cefw_vs_entropy = {
+            "n_seeds": 0,
+            "mean_diff": 0.0,
+            "t_pvalue": 1.0,
+            "wilcoxon_pvalue": 1.0,
+            "wins": 0,
+            "ties": 0,
+            "losses": 0,
+        }
+    else:
+        mean_diff = float(np.mean(diffs))
+        if len(diffs) < 2:
+            t_pval = 1.0
+        elif float(np.std(diffs, ddof=1)) < 1e-12:
+            t_pval = 1.0 if abs(mean_diff) < 1e-12 else 0.0
+        else:
+            raw_tp = float(ttest_rel(cefw_arr, ent_arr).pvalue)
+            t_pval = 1.0 if np.isnan(raw_tp) else raw_tp
+
+        if np.any(np.abs(diffs) > 1e-12):
+            try:
+                raw_wp = float(wilcoxon(diffs, alternative="two-sided").pvalue)
+                w_pval = 1.0 if np.isnan(raw_wp) else raw_wp
+            except ValueError:
+                w_pval = 1.0
+        else:
+            w_pval = 1.0
+
+        paired_cefw_vs_entropy = {
+            "n_seeds": int(len(diffs)),
+            "mean_diff": round(mean_diff, 4),
+            "t_pvalue": t_pval,
+            "wilcoxon_pvalue": w_pval,
+            "wins": int(np.sum(diffs > 1e-6)),
+            "ties": int(np.sum(np.abs(diffs) <= 1e-6)),
+            "losses": int(np.sum(diffs < -1e-6)),
+        }
+
+    timings = [sr["timing"] for sr in seed_results if isinstance(sr.get("timing"), dict)]
+    def _mean_t(key: str) -> float:
+        vals = [float(t[key]) for t in timings if key in t]
+        return round(float(np.mean(vals)), 4) if vals else 0.0
+
+    mean_policy_episode_sec: Dict[str, float] = {}
+    for pol in policies:
+        pvals = [
+            float(t["policy_episode_sec"][pol])
+            for t in timings
+            if isinstance(t.get("policy_episode_sec"), dict) and pol in t["policy_episode_sec"]
+        ]
+        if pvals:
+            mean_policy_episode_sec[pol] = round(float(np.mean(pvals)), 4)
+
+    sum_cefw_standalone = sum(float(t.get("cefw_standalone_seed_sec", 0.0)) for t in timings)
+    sum_total_seed = sum(float(t.get("total_seed_sec", 0.0)) for t in timings)
+    cefw_frac = float(sum_cefw_standalone / max(sum_total_seed, 1e-8)) if timings else 0.0
+    timing_breakdown = {
+        "mean_base_scorer_sec": _mean_t("base_scorer_sec"),
+        "mean_loto_sec": _mean_t("loto_sec"),
+        "mean_cefw_wm_sec": _mean_t("cefw_wm_sec"),
+        "mean_jepa_train_sec": _mean_t("jepa_train_sec"),
+        "mean_go_cbed_train_sec": _mean_t("go_cbed_train_sec"),
+        "mean_u0_audit_sec": _mean_t("u0_audit_sec"),
+        "mean_policy_episode_sec": mean_policy_episode_sec,
+        "mean_cefw_standalone_seed_sec": _mean_t("cefw_standalone_seed_sec"),
+        "mean_total_seed_sec": _mean_t("total_seed_sec"),
+        "cefw_standalone_fraction": round(cefw_frac, 4),
+        "cefw_standalone_elapsed_sec": round(float(elapsed_sec) * cefw_frac, 2),
+    }
+
+    return {
+        "round0_jaccard50_mean": round0_mean,
+        "round0_jaccard50_std": round0_std,
+        "wm_audit_summary": wm_audit_summary,
+        "policy_summary": policy_summary,
+        "paired_cefw_vs_entropy": paired_cefw_vs_entropy,
+        "timing_breakdown": timing_breakdown,
+    }
 
 
 def _worker_canonical_seed(
@@ -803,7 +778,7 @@ def _worker_canonical_seed(
     ego_raw_0 = make_ego_cache(oracle, cfg)
     ego_wm_0 = ego_raw_0
 
-    t_base_scorer = time.perf_counter()
+    t_base_0 = time.perf_counter()
     scorer = ChannelDecoupledSignedHGT(
         in_dim=oracle.feature_dim, hidden_dim=cfg["base_scorer"]["hidden_dim"],
         num_heads=cfg["base_scorer"]["num_heads"], num_rel_types=4,
@@ -827,7 +802,7 @@ def _worker_canonical_seed(
         tr_fit, tr_val_select, oracle.label_2609, cfg["base_scorer"], device,
     )
     t_scorer, t_scorer_info = fit_scorer_temperature(scorer, oracle, tr_temp_cal, device)
-    base_scorer_sec = time.perf_counter() - t_base_scorer
+    base_scorer_sec = time.perf_counter() - t_base_0
 
     ref_edges = oracle.get_full_reference_edges()
     cand_logits_full, _ = predict_logits(scorer, oracle.node_features, oracle.node_type, ref_edges, oracle.cand_genes, device)
@@ -860,7 +835,8 @@ def _worker_canonical_seed(
     loto_decoupled_center_temp = bool(
         cfg["world_model"].get("loto_decoupled_center_temp", False)
     )
-    t_loto = time.perf_counter()
+    loto_t_nn_min = cfg["world_model"].get("loto_t_nn_min", None)
+    t_loto_0 = time.perf_counter()
     t_out_loto, loto_audit = fit_loto_ensemble_outcome_temp(
         oracle, ego_raw_0, scorer, allowed, cfg["world_model"], device,
         seed=seed,
@@ -873,8 +849,9 @@ def _worker_canonical_seed(
         class_prior_bias=loto_class_prior_bias,
         decoupled_calibration=loto_decoupled_cal,
         decoupled_center_temp=loto_decoupled_center_temp,
+        decoupled_t_nn_min=float(loto_t_nn_min) if loto_t_nn_min is not None else None,
     )
-    loto_sec = time.perf_counter() - t_loto
+    loto_sec = time.perf_counter() - t_loto_0
 
     use_cosine_head = bool(cfg["world_model"].get("use_cosine_outcome_head", False))
     wide_delta = bool(cfg["world_model"].get("wide_delta_head", False))
@@ -888,7 +865,7 @@ def _worker_canonical_seed(
     nonnull_intrinsic = bool(cfg["world_model"].get("nonnull_intrinsic_only", False))
     mask_unseen_tissue_ego = bool(cfg["world_model"].get("mask_unseen_tissue_ego", False))
 
-    t_cefw_wm = time.perf_counter()
+    t_wm_0 = time.perf_counter()
     det_wm = CEFWWorldModel(
         ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4,
         use_cosine_outcome_head=use_cosine_head, wide_delta_head=wide_delta,
@@ -920,14 +897,14 @@ def _worker_canonical_seed(
         ens_wm, tr_wm, va_sel_wm, cfg["world_model"], device,
         base_seed=seed, beta_nll=beta_nll, cal_data=va_cal_wm,
     )
-    cefw_wm_sec = time.perf_counter() - t_cefw_wm
+    cefw_wm_sec = time.perf_counter() - t_wm_0
 
-    t_jepa = time.perf_counter()
+    t_jepa_0 = time.perf_counter()
     jepa = EMAGraphJEPA(ego_dim=ego_raw_0.ego_dim, embed_dim=64, hidden_dim=128, num_rel_types=4)
     jepa, jepa_val = train_ema_jepa_baseline(jepa, tr_wm, va_sel_wm, cfg["jepa_baseline"], device)
-    jepa_train_sec = time.perf_counter() - t_jepa
+    jepa_train_sec = time.perf_counter() - t_jepa_0
 
-    t_go = time.perf_counter()
+    t_go_0 = time.perf_counter()
     go_model = VariationalEIGProxy(ego_dim=ego_wm_0.ego_dim, latent_dim=32, hidden_dim=96, num_rel_types=4)
     go_model = train_go_cbed_proxy(
         go_model, tr_wm, ego_wm_0.get_ego_summaries(oracle.train_genes.tolist()),
@@ -936,21 +913,21 @@ def _worker_canonical_seed(
         observed_rels=obs_rels, observed_ancestries=obs_ancs,
     )
     go_init = {k: v.detach().cpu().clone() for k, v in go_model.state_dict().items()}
-    go_cbed_train_sec = time.perf_counter() - t_go
+    go_cbed_train_sec = time.perf_counter() - t_go_0
 
     outcome_logit_bias = loto_audit.get("logit_bias")
     decoupled_cal = loto_audit.get("decoupled_cal")
-    t_u0 = time.perf_counter()
+    t_u0_0 = time.perf_counter()
     u0_audit = audit_u0_per_study(
         ens_wm, ego_wm_0, oracle, scorer, va_cal_wm, t_out_loto, device,
         outcome_logit_bias=outcome_logit_bias,
         decoupled_cal=decoupled_cal,
     )
-    u0_audit_sec = time.perf_counter() - t_u0
+    u0_audit_sec = time.perf_counter() - t_u0_0
 
     pol_res, traces, policy_episode_sec = {}, {}, {}
     for pol in policies:
-        t_pol = time.perf_counter()
+        t_pol_0 = time.perf_counter()
         ep, tr = run_locked_episode(
             pol, oracle, scorer, det_wm, ens_wm, jepa, go_init,
             delta_res_std=max(det_val["delta_res_std"], 0.15),
@@ -965,12 +942,26 @@ def _worker_canonical_seed(
             outcome_logit_bias=outcome_logit_bias,
             decoupled_cal=decoupled_cal,
         )
-        policy_episode_sec[pol] = round(time.perf_counter() - t_pol, 4)
+        policy_episode_sec[pol] = time.perf_counter() - t_pol_0
         pol_res[pol] = ep
         if tr is not None:
             traces[pol] = tr
 
-    seed_total_sec = time.perf_counter() - ts
+    total_seed_sec = time.perf_counter() - ts
+    cefw_standalone_seed_sec = (
+        base_scorer_sec + loto_sec + cefw_wm_sec + policy_episode_sec.get("cefw_canonical", 0.0)
+    )
+    timing = {
+        "base_scorer_sec": round(base_scorer_sec, 4),
+        "loto_sec": round(loto_sec, 4),
+        "cefw_wm_sec": round(cefw_wm_sec, 4),
+        "jepa_train_sec": round(jepa_train_sec, 4),
+        "go_cbed_train_sec": round(go_cbed_train_sec, 4),
+        "u0_audit_sec": round(u0_audit_sec, 4),
+        "policy_episode_sec": {pol: round(sec, 4) for pol, sec in policy_episode_sec.items()},
+        "cefw_standalone_seed_sec": round(cefw_standalone_seed_sec, 4),
+        "total_seed_sec": round(total_seed_sec, 4),
+    }
 
     cc = pol_res["cefw_canonical"]
     ee = pol_res["entropy"]
@@ -1008,16 +999,7 @@ def _worker_canonical_seed(
             "u0_audit": u0_audit,
             "policies": pol_res,
             "conformal_traces": traces,
-            "timing": {
-                "base_scorer_sec": round(base_scorer_sec, 4),
-                "cefw_wm_sec": round(cefw_wm_sec, 4),
-                "loto_sec": round(loto_sec, 4),
-                "jepa_train_sec": round(jepa_train_sec, 4),
-                "go_cbed_train_sec": round(go_cbed_train_sec, 4),
-                "u0_audit_sec": round(u0_audit_sec, 4),
-                "policy_episode_sec": policy_episode_sec,
-                "seed_total_sec": round(seed_total_sec, 4),
-            },
+            "timing": timing,
         },
     }
 
@@ -1037,18 +1019,12 @@ def main() -> int:
     ap.add_argument("--loto-nll-weighting", choices=["unweighted", "matched"], default="unweighted")
     ap.add_argument("--loto-class-prior-bias", action=argparse.BooleanOptionalAction, default=None)
     ap.add_argument("--log-surr-corr", action="store_true", default=False)
-    ap.add_argument(
-        "--disable-causal-caps",
-        action="store_true",
-        default=False,
-        help="Override base_scorer causal residual/logit caps to 0.0 for uncapped diagnostic ablations.",
-    )
+    ap.add_argument("--disable-causal-caps", action="store_true", default=False)
     add_num_gpus_arg(ap)
     args = ap.parse_args()
 
     cfg_path = Path(args.config)
     cfg = yaml.safe_load(cfg_path.read_text())
-    apply_disable_causal_caps(cfg, bool(args.disable_causal_caps))
     eff, overrides = resolve_canonical_config(cfg, args)
     disease = args.disease
     seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
@@ -1120,30 +1096,27 @@ def main() -> int:
     elapsed = time.perf_counter() - t0
     rss_gb = psutil.Process(os.getpid()).memory_info().rss / (1024 ** 3)
     telemetry = gpu_telemetry_dict(pool_res)
-    timing_breakdown = aggregate_timing_breakdown(
-        per_seed, elapsed_sec=elapsed, num_devices_used=pool_res.num_devices_used
-    )
-    summary = compute_canonical_summary(per_seed, policies)
+    run_summary = summarize_canonical_run(per_seed, policies, elapsed)
     out = {
         "experiment": "canonical_locked_v4",
         "canonical_variant": "E-CSC (include_margin=False) + LOTO T_out (tissue_matched_neg=True) + rem_var_only (notau) + rho=0.5 + M=5 beta=0.3",
         "disease": disease,
         "masked_cols": masked_cols,
         "tissue_matched_neg": True,
+        "causal_caps_disabled": bool(args.disable_causal_caps),
         "primary_alpha": 0.10,
         "primary_gamma": eff["tv_gamma"],
         "loto_num_members": args.loto_num_members,
         "loto_epochs": eff["loto_epochs"],
         "loto_nll_weighting": args.loto_nll_weighting,
         "loto_class_prior_bias": eff["loto_class_prior_bias"],
-        "causal_caps_disabled": bool(args.disable_causal_caps),
         "seeds": seeds,
         "policies": policies,
         "elapsed_sec": round(elapsed, 2),
-        "timing_breakdown": timing_breakdown,
         "peak_rss_gb": round(rss_gb, 4),
         **telemetry,
-        "summary": summary,
+        "timing_breakdown": run_summary["timing_breakdown"],
+        "summary": run_summary,
         "per_seed": per_seed,
     }
     out_p = ROOT / "cefw_act/reports" / args.out_name
